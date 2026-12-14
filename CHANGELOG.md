@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- MilkDrop visualizer (*View › Visualizer › MilkDrop window*): opens
+  [OneDrop](https://github.com/all3f0r1/onedrop) in its own window, in sync
+  with what you hear. Needs OneDrop 0.55 or newer installed separately; not
+  available in the Flatpak and Snap packages, which cannot reach it.
+
 ## [1.4.2] — 2026-11-05
 
 ### Fixed

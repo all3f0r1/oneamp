@@ -42,6 +42,8 @@ Recommends:     pipewire-pulseaudio
 # Loaded via dlopen at runtime (see libappindicator-sys), not linked at
 # build time — soft dep so the tray icon degrades gracefully if absent.
 Recommends:     libayatana-appindicator-gtk3
+# The MilkDrop window runs OneDrop, found in PATH.
+Suggests:       onedrop >= 0.55
 
 %description
 OneAmp is a native audio player in Rust, faithful to Winamp 2.x - your .wsz
@@ -65,7 +67,7 @@ bus, multimedia keys, sleep timer.
 %setup -q
 
 %build
-# Cargo.lock pins all transitive deps including the onedrop git sources;
+# Cargo.lock pins all transitive deps;
 # network access is required during the release build to fetch them.
 export CARGO_HOME="%{_builddir}/cargo-home"
 cargo build --release --locked

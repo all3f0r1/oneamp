@@ -22,6 +22,9 @@ depends=(
     'mesa'
     'dbus'
 )
+optdepends=(
+    'onedrop>=0.55: MilkDrop visualizer window'
+)
 makedepends=(
     'cargo'
     'rust'
