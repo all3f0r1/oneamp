@@ -222,6 +222,7 @@ impl OneAmpApp {
             MainWindowAction::SetVisualizerMode(mode) => {
                 self.windows.main_window_mut().set_visualizer_mode(mode);
             }
+            MainWindowAction::ToggleMilkdrop => self.toggle_milkdrop(),
             MainWindowAction::SetSpectrumPeakHold(on) => {
                 self.config.visualizer_options.spectrum_peak_hold = on;
                 self.mark_dirty();

@@ -10,6 +10,7 @@ mod dialog_util;
 mod format_dialog;
 mod i18n;
 mod jump_dialog;
+mod milkdrop;
 mod platform;
 mod platform_detection;
 mod preset_name_dialog;

@@ -14,8 +14,8 @@
 //! of the incoming media reaches that point.
 
 use super::{
-    AudioCommand, AudioEvent, Capabilities, CommandId, Diagnostics, EngineConfig, EqStatus,
-    EventQueue, NextState, NextStatus, OutputPolicy, PipelineStatus, PlaybackInstance,
+    AudiblePcm, AudioCommand, AudioEvent, Capabilities, CommandId, Diagnostics, EngineConfig,
+    EqStatus, EventQueue, NextState, NextStatus, OutputPolicy, PipelineStatus, PlaybackInstance,
     PlaybackSnapshot, PlayerState, SourceFormat,
 };
 use crate::dsp::channels::ChannelLayout;
@@ -34,7 +34,7 @@ use crate::visualization::{
 use crate::worker::{DecoderWorker, SourceInfo, WorkerMsg};
 use crate::{AudioCaptureBuffer, MeterSnapshot, WaveformSnapshot};
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,8 @@ pub(super) struct Shared {
     pub spectrum: Arc<ArcSwap<Vec<f32>>>,
     pub waveform: Arc<ArcSwap<WaveformSnapshot>>,
     pub meter: Arc<ArcSwap<MeterSnapshot>>,
+    /// Where audible PCM goes while someone listens.
+    pub pcm: Arc<Mutex<Option<Sender<AudiblePcm>>>>,
     pub shutdown: Arc<AtomicBool>,
 }
 
@@ -313,11 +315,29 @@ struct Pipeline {
     written: u64,
     segments: VecDeque<Segment>,
     pending_out: Vec<f32>,
+    /// Stereo post-EQ frames ending at `written`, kept until audible.
+    /// Only fed while someone listens, so it may start late.
+    unheard: VecDeque<[f32; 2]>,
     finish_requested: bool,
     finished: bool,
 }
 
+/// Append interleaved frames as stereo: mono is doubled, channels past the
+/// second are left out.
+fn push_stereo(queue: &mut VecDeque<[f32; 2]>, samples: &[f32], channels: u16) {
+    let ch = usize::from(channels.max(1));
+    let right = usize::from(ch > 1);
+    queue.extend(samples.chunks_exact(ch).map(|f| [f[0], f[right]]));
+}
+
 impl Pipeline {
+    /// Take the frames that became audible since the last call.
+    fn take_heard(&mut self) -> Vec<f32> {
+        let ahead = self.written.saturating_sub(self.audible_out());
+        let ready = self.unheard.len().saturating_sub(ahead as usize);
+        self.unheard.drain(..ready).flatten().collect()
+    }
+
     fn audible_out(&self) -> u64 {
         let lat = (self.output.latency().as_secs_f64() * f64::from(self.rate)) as u64;
         let pending = (self.pending_out.len() / usize::from(self.out_channels.max(1))) as u64;
@@ -799,6 +819,7 @@ impl Core {
             p.chain.reset();
             p.segments.clear();
             p.pending_out.clear();
+            p.unheard.clear();
             p.finish_requested = false;
             p.finished = false;
         }
@@ -907,6 +928,7 @@ impl Core {
             p.chain.reset();
             p.segments.clear();
             p.pending_out.clear();
+            p.unheard.clear();
         }
         self.last_error = None;
         self.set_state(PlayerState::Preparing);
@@ -971,6 +993,7 @@ impl Core {
             p.chain.reset();
             p.segments.clear();
             p.pending_out.clear();
+            p.unheard.clear();
             p.finish_requested = false;
             p.finished = false;
         }
@@ -1064,6 +1087,7 @@ impl Core {
             written: 0,
             segments: VecDeque::new(),
             pending_out: Vec::new(),
+            unheard: VecDeque::new(),
             finish_requested: false,
             finished: false,
         });
@@ -1170,7 +1194,38 @@ impl Core {
         self.handle_end();
         self.maybe_prepare_next();
         self.track_audible();
+        self.publish_pcm();
         self.publish();
+    }
+
+    fn listening(&self) -> bool {
+        self.sh.pcm.lock().is_ok_and(|s| s.is_some())
+    }
+
+    /// Hand newly audible PCM to the listener. A slow listener loses blocks;
+    /// it never holds playback back.
+    fn publish_pcm(&mut self) {
+        let Some(p) = self.pipeline.as_mut() else {
+            return;
+        };
+        let Ok(mut sink) = self.sh.pcm.lock() else {
+            return;
+        };
+        let Some(tx) = sink.as_ref() else {
+            p.unheard.clear();
+            return;
+        };
+        let samples = p.take_heard();
+        if samples.is_empty() {
+            return;
+        }
+        let block = AudiblePcm {
+            samples,
+            rate: p.rate,
+        };
+        if let Err(TrySendError::Disconnected(_)) = tx.try_send(block) {
+            *sink = None;
+        }
     }
 
     fn poll_current(&mut self) {
@@ -1516,14 +1571,19 @@ impl Core {
             .and_then(|c| c.info.as_ref())
             .and_then(|i| i.source_bits);
         let crossfading = self.crossfading;
+        let listening = self.listening();
         let Some(p) = self.pipeline.as_mut() else {
             return;
         };
         let rate = p.rate;
+        let unheard = &mut p.unheard;
         let capture = &self.capture;
         let n = p.chain.process_with_tap(&mut chunk, |s, ch| {
             if let Ok(mut b) = capture.lock() {
                 b.update(s, rate, ch);
+            }
+            if listening {
+                push_stereo(unheard, s, ch);
             }
         });
         chunk.truncate(n);
@@ -1549,11 +1609,15 @@ impl Core {
 
     /// Ask the chain for its lookahead tail and the output to flush.
     fn request_finish(&mut self, action: EndAction) {
+        let listening = self.listening();
         if let Some(p) = self.pipeline.as_mut() {
             let in_ch = usize::from(p.layout.channels());
             let mut tail = vec![0.0; p.chain.latency_frames() * in_ch];
             let n = p.chain.process(&mut tail);
             tail.truncate(n);
+            if listening {
+                push_stereo(&mut p.unheard, &tail, p.out_channels);
+            }
             p.written += (n / usize::from(p.out_channels.max(1))) as u64;
             p.pending_out.extend_from_slice(&tail);
             p.finish_requested = true;

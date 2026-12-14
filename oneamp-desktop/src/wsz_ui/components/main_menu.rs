@@ -605,6 +605,7 @@ pub struct MenuContext {
     pub detached_windows: bool,
     pub visualizer_mode: VisualizerMode,
     pub visualizer_options: super::visualization::VisualizerOptions,
+    pub milkdrop_open: bool,
     pub user_scale: Option<f32>,
     pub output_devices: Vec<String>,
     pub current_output_device: Option<String>,
@@ -749,11 +750,13 @@ pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
             ctx.visualizer_mode == VisualizerMode::Off,
         )
         .with_separator(),
+        MenuItem::toggle("MilkDrop window", A::ToggleMilkdrop, ctx.milkdrop_open).with_separator(),
         MenuItem::toggle(
             "Spectrum peak hold",
             A::SetSpectrumPeakHold(!vopts.spectrum_peak_hold),
             vopts.spectrum_peak_hold,
-        ),
+        )
+        .with_separator(),
         MenuItem::parent("Spectrum falloff", falloff_menu),
         MenuItem::parent("Oscilloscope style", osc_style_menu),
     ];

@@ -201,6 +201,7 @@ impl WszWindowCoordinator {
         user_eq_presets: Vec<oneamp_core::equalizer_presets::EqualizerPreset>,
         playlist_display_format: &str,
         visualizer_options: crate::wsz_ui::components::visualization::VisualizerOptions,
+        milkdrop_open: bool,
     ) -> WindowActions {
         // Forward audio events to windows that need playback state
         if !events.is_empty() {
@@ -290,6 +291,7 @@ impl WszWindowCoordinator {
                 detached_windows: self.detached,
                 visualizer_mode: self.main_window.visualizer_mode(),
                 visualizer_options,
+                milkdrop_open,
                 user_scale,
                 output_devices,
                 current_output_device,

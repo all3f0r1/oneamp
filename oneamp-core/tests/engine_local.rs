@@ -508,3 +508,66 @@ fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
     assert_eq!(snap.eq.global, edited);
     assert_eq!(snap.eq.auto_for, None);
 }
+
+fn heard(rx: &crossbeam_channel::Receiver<oneamp_core::AudiblePcm>) -> Vec<f32> {
+    rx.try_iter().flat_map(|b| b.samples).collect()
+}
+
+#[test]
+fn listeners_get_the_pcm_when_it_is_audible() {
+    let (path, src) = wav_file("listen.wav", 21, 48000, 2, 48000 * 4);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    let rx = rig.engine.listen_pcm();
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path),
+        paused: false,
+    });
+    loaded(&mut rig);
+    let mut pcm = Vec::new();
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(60));
+        pcm.extend(heard(&rx));
+        // What the device has played so far, the limiter delay included.
+        let played = audible(&rig.collected.lock().unwrap()).len();
+        assert!(
+            pcm.len() <= played + latency(48000) * 2,
+            "ahead of the sound"
+        );
+        assert!(
+            pcm.len() + 4800 * 2 >= played,
+            "more than 100 ms late: {} of {played}",
+            pcm.len()
+        );
+    }
+    assert_eq!(pcm, src[..pcm.len()]);
+}
+
+#[test]
+fn listeners_never_get_audio_dropped_by_a_seek() {
+    let (path, src) = wav_file("listen-seek.wav", 22, 48000, 2, 48000 * 4);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    let rx = rig.engine.listen_pcm();
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path),
+        paused: false,
+    });
+    loaded(&mut rig);
+    std::thread::sleep(Duration::from_millis(200));
+    let pause = rig.send(AudioCommand::Pause);
+    rig.wait_for(
+        T,
+        |e| matches!(e, AudioEvent::CommandCompleted { id, .. } if *id == pause),
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let before = heard(&rx);
+    assert_eq!(before, src[..before.len()]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(heard(&rx).is_empty(), "nothing is audible while paused");
+
+    rig.send(AudioCommand::Seek(Duration::from_secs(2)));
+    rig.send(AudioCommand::Resume);
+    std::thread::sleep(Duration::from_millis(400));
+    let after = heard(&rx);
+    assert!(!after.is_empty());
+    assert_eq!(after, src[48000 * 2 * 2..][..after.len()]);
+}

@@ -383,6 +383,9 @@ pub struct OneAmpApp {
     /// thread; `dispatch_menu_events` collects its menu bindings.
     tray: Option<TrayService>,
 
+    /// The MilkDrop window, while open.
+    milkdrop: Option<crate::milkdrop::Milkdrop>,
+
     /// Combined `MenuId → MenuCommand` map populated by the macOS
     /// menu bar and the tray. Both subsystems' clicks emerge from the
     /// same global `MenuEvent::receiver()` channel; routing through
@@ -708,6 +711,7 @@ impl OneAmpApp {
             pending_next_path: None,
             mac_menu,
             tray,
+            milkdrop: None,
             menu_bindings,
             skin_font_data,
             fonts_dirty: true,
@@ -869,6 +873,36 @@ impl OneAmpApp {
             && let Err(e) = self.preset_manager.save(&path)
         {
             eprintln!("Failed to save preset store: {}", e);
+        }
+    }
+
+    /// Open the MilkDrop window on what is playing, or close it.
+    pub(super) fn toggle_milkdrop(&mut self) {
+        if self.milkdrop.take().is_some() {
+            return;
+        }
+        let Some(engine) = self.audio.engine() else {
+            return;
+        };
+        match crate::milkdrop::Milkdrop::open(engine.listen_pcm()) {
+            Ok(m) => {
+                if let Some(e) = self.playlist.current_entry() {
+                    m.show_title(crate::milkdrop::title_of(
+                        e.title.as_deref(),
+                        e.artist.as_deref(),
+                        &e.path,
+                    ));
+                }
+                self.milkdrop = Some(m);
+            }
+            Err(e) => {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    "OneDrop is not installed".to_string()
+                } else {
+                    format!("MilkDrop window failed: {e}")
+                };
+                self.push_toast(msg, std::time::Duration::from_millis(2500));
+            }
         }
     }
 
@@ -1419,6 +1453,11 @@ impl eframe::App for OneAmpApp {
         };
 
         self.windows.set_eq_auto(self.config.equalizer.auto);
+        // The user may have closed the window itself.
+        if self.milkdrop.as_mut().is_some_and(|m| !m.is_open()) {
+            self.milkdrop = None;
+        }
+        let milkdrop_open = self.milkdrop.is_some();
         let actions = self.windows.collect_actions(
             ctx,
             self.audio.engine(),
@@ -1453,6 +1492,7 @@ impl eframe::App for OneAmpApp {
                 .collect(),
             &self.config.playlist_display_format,
             self.config.visualizer_options,
+            milkdrop_open,
         );
 
         if let Some(action) = actions.main {

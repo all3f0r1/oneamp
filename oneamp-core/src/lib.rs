@@ -83,8 +83,8 @@ pub use settings::{AudioSettings, EqCurve, RepeatMode};
 pub use access::{Access, AccessProvider, RenewReason, StaticAccess};
 #[cfg(feature = "player")]
 pub use engine::{
-    AudioCommand, AudioEngine, AudioEvent, CommandId, EngineConfig, OutputPolicy, PlaybackInstance,
-    PlaybackSnapshot, PlayerState, SendError,
+    AudiblePcm, AudioCommand, AudioEngine, AudioEvent, CommandId, EngineConfig, OutputPolicy,
+    PlaybackInstance, PlaybackSnapshot, PlayerState, SendError,
 };
 #[cfg(feature = "http")]
 pub use http_client::HttpConfig;

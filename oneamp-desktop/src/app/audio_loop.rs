@@ -306,6 +306,13 @@ impl OneAmpApp {
                     if self.config.track_notifications_enabled {
                         self.notifications.notify_track(track);
                     }
+                    if let Some(m) = &self.milkdrop {
+                        m.show_title(crate::milkdrop::title_of(
+                            track.title.as_deref(),
+                            track.artist.as_deref(),
+                            &path,
+                        ));
+                    }
                     // EQ AUTO is resolved by the engine from the media id.
                     // A file that loads is available again.
                     if let Some(e) = self
@@ -329,6 +336,9 @@ impl OneAmpApp {
                         if let Some(entry) = entries.get_mut(idx) {
                             entry.title = Some(title.clone());
                         }
+                    }
+                    if let Some(m) = &self.milkdrop {
+                        m.show_title(title.clone());
                     }
                     if self.config.track_notifications_enabled {
                         self.notifications.notify_icy(title);

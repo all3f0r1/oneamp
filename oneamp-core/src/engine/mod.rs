@@ -27,9 +27,9 @@ use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::track::TrackInfo;
 use crate::{MeterSnapshot, ReplayGainMode, WaveformSnapshot};
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Sender, TrySendError};
-use std::sync::Arc;
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -391,6 +391,14 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// Stereo PCM the listener is hearing now; see [`AudioEngine::listen_pcm`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudiblePcm {
+    /// Interleaved left/right samples, full scale ±1.
+    pub samples: Vec<f32>,
+    pub rate: u32,
+}
+
 /// Handle to a running engine.
 pub struct AudioEngine {
     command_tx: Sender<(CommandId, AudioCommand)>,
@@ -402,6 +410,7 @@ pub struct AudioEngine {
     spectrum: Arc<ArcSwap<Vec<f32>>>,
     waveform: Arc<ArcSwap<WaveformSnapshot>>,
     meter: Arc<ArcSwap<MeterSnapshot>>,
+    pcm: Arc<Mutex<Option<Sender<AudiblePcm>>>>,
 }
 
 impl AudioEngine {
@@ -426,6 +435,7 @@ impl AudioEngine {
         let spectrum = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let waveform = Arc::new(ArcSwap::from_pointee(WaveformSnapshot::empty()));
         let meter = Arc::new(ArcSwap::from_pointee(MeterSnapshot::silent()));
+        let pcm = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shared = core::Shared {
             events: events.clone(),
@@ -433,6 +443,7 @@ impl AudioEngine {
             spectrum: spectrum.clone(),
             waveform: waveform.clone(),
             meter: meter.clone(),
+            pcm: pcm.clone(),
             shutdown: shutdown.clone(),
         };
         let thread_handle = thread::Builder::new()
@@ -449,6 +460,7 @@ impl AudioEngine {
             spectrum,
             waveform,
             meter,
+            pcm,
         })
     }
 
@@ -482,6 +494,17 @@ impl AudioEngine {
     /// The latest coherent state. Cheap (an `Arc` clone).
     pub fn snapshot(&self) -> Arc<PlaybackSnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Receive the PCM as it becomes audible: after the equalizer, before
+    /// volume and limiter. Nothing arrives while paused, and audio dropped by
+    /// a seek is never sent. There is one listener at a time: a new call
+    /// replaces it, dropping the receiver ends it. Blocks are lost when the
+    /// listener does not keep up.
+    pub fn listen_pcm(&self) -> Receiver<AudiblePcm> {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        *self.pcm.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
     }
 
     /// Latest 16-bin spectrum (empty before the first audio).

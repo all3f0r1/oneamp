@@ -151,6 +151,8 @@ pub enum MainWindowAction {
     /// User picked a visualizer mode from the Affichage → Visualiseur
     /// submenu. Same enum as the click-cycle on the visualizer zone.
     SetVisualizerMode(VisualizerMode),
+    /// Open or close the MilkDrop window (OneDrop).
+    ToggleMilkdrop,
     /// Toggle the spectrum analyzer's floating peak-hold marker.
     SetSpectrumPeakHold(bool),
     /// Set the spectrum analyzer's peak-fall speed.
