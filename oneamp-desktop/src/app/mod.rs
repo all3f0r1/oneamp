@@ -1414,6 +1414,7 @@ impl eframe::App for OneAmpApp {
             self.playlist.is_shuffle_enabled(),
             !matches!(self.state.repeat_mode, RepeatMode::Off),
             self.always_on_top,
+            self.state.volume.muted,
             self.config.crossfade.enabled,
             self.config.replaygain,
             self.config.mono_enabled,

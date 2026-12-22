@@ -2,12 +2,12 @@ mod input;
 mod paint;
 
 use super::components::{
-    BalanceSlider, ButtonManager, Clutterbar, DigitalDisplay, PlayState, PlayStateIndicator,
-    PositionSlider, TitlebarButtons, VolumeSlider, WinampButton,
-};
-use super::components::{
     BitrateDisplay, ChannelState, MainMenu, MenuContext, MonoStereoDisplay, Oscilloscope,
     SpectrumAnalyzer, TitleScroller, build_menu_items,
+};
+use super::components::{
+    ButtonManager, Clutterbar, DigitalDisplay, PlayState, PlayStateIndicator, Slider,
+    TitlebarButtons, WinampButton,
 };
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
@@ -44,6 +44,19 @@ impl VisualizerMode {
 #[derive(Debug, Clone)]
 pub enum MainWindowAction {
     Transport(Transport),
+    /// Go to this place of the track, in seconds.
+    Seek(f32),
+    /// Go this many seconds further, or back.
+    SeekBy(f32),
+    /// 1.0 is the level the files have.
+    SetVolume(f32),
+    /// To the next multiple of this many percent, up or down.
+    StepVolume(f32),
+    ToggleMute,
+    /// From -1.0, left, to 1.0, right.
+    SetBalance(f32),
+    /// To the next multiple of this many percent, to the right or left.
+    StepBalance(f32),
     /// Open a file dialog to add and play a track (Eject button).
     OpenFile,
     /// Open a folder picker and append every audio file found inside
@@ -180,9 +193,10 @@ pub enum MainWindowAction {
 pub struct WszMainWindow {
     pub(super) renderer: WszRenderer,
     pub(super) buttons: ButtonManager,
-    pub(super) position_slider: PositionSlider,
-    pub(super) volume_slider: VolumeSlider,
-    pub(super) balance_slider: BalanceSlider,
+    pub(super) position_slider: Slider,
+    pub(super) volume_slider: Slider,
+    pub(super) balance_slider: Slider,
+    pub(super) wheel: super::Wheel,
     pub(super) display: DigitalDisplay,
     pub(super) play_state: PlayStateIndicator,
     pub(super) spectrum: SpectrumAnalyzer,
@@ -246,9 +260,10 @@ impl WszMainWindow {
         Self {
             renderer: WszRenderer::new(skin, scale),
             buttons: ButtonManager::new(),
-            position_slider: PositionSlider::new(),
-            volume_slider: VolumeSlider::new(),
-            balance_slider: BalanceSlider::new(),
+            position_slider: Slider::position(),
+            volume_slider: Slider::volume(),
+            balance_slider: Slider::balance(),
+            wheel: Default::default(),
             display: DigitalDisplay::new(),
             play_state: PlayStateIndicator::new(),
             spectrum: SpectrumAnalyzer::new(),
@@ -354,8 +369,8 @@ impl WszMainWindow {
                     self.render_display(ui, offset);
                     self.bitrate_display.render(&mut self.renderer, ui, offset);
                 }
-                if self.position_slider.is_dragging && self.display.total_time > 0.0 {
-                    let (to, total) = (self.position_slider.progress, self.display.total_time);
+                if self.position_slider.is_held() {
+                    let (to, total) = (self.position_slider.value(), self.display.total_time);
                     self.title_scroller.show_message(format!(
                         "Seek to: {}/{} ({:.0}%)",
                         super::fmt_hms(to * total),
@@ -368,7 +383,7 @@ impl WszMainWindow {
                 self.render_buttons(ui, offset);
                 self.render_volume_slider(ui, offset);
                 self.render_balance_slider(ui, offset);
-                let action = self.handle_input(ui, ctx, offset, audio_engine);
+                let action = self.handle_input(ui, ctx, offset);
                 let drag_action = self.handle_window_drag(ui, ctx, offset);
                 // Drive the titlebar menu LAST. The popup itself paints
                 // in its own OS sub-viewport (see `MainMenu::render`), so
@@ -451,37 +466,6 @@ impl WszMainWindow {
         self.display.show_remaining = remaining;
     }
 
-    /// One-shot scroll-wheel seek on the position bar. Called from the
-    /// app's update loop when the pointer hovers over the slider rect
-    /// and a scroll delta is reported by egui. Returns the absolute
-    /// position in seconds the caller should send via `AudioCommand::Seek`,
-    /// or `None` if the engine has no seekable position yet (idle /
-    /// streaming radio).
-    ///
-    /// `step_secs` is the seek delta per "click" of the wheel — egui
-    /// reports `scroll_delta.y` in pixels with one notch being ≈50 px
-    /// on most mice; we threshold against that. Positive y = scroll up
-    /// = seek forward, matching the volume slider's convention where
-    /// up = louder.
-    pub fn try_wheel_seek(&self, scroll_y: f32, step_secs: f32) -> Option<f32> {
-        if self.display.total_time <= 0.5 {
-            return None;
-        }
-        if scroll_y.abs() < 1.0 {
-            return None;
-        }
-        // egui pre-multiplies scroll_delta by ~50 per notch. One notch
-        // → one step; anything bigger scales linearly so a fast flick
-        // covers more ground.
-        let notches = (scroll_y / 50.0).round();
-        if notches.abs() < 0.5 {
-            return None;
-        }
-        let new_pos = (self.display.current_time + notches * step_secs)
-            .clamp(0.0, self.display.total_time - 0.5);
-        Some(new_pos)
-    }
-
     /// Push the live snapshot of every menu-driven toggle/selection into
     /// the window. The titlebar menu rebuilds its `MenuItem` tree from
     /// this snapshot every time it opens, so toggles always reflect the
@@ -539,21 +523,14 @@ impl WszMainWindow {
                     self.mono_stereo.set_state(ChannelState::None);
                 }
                 AudioEvent::Position { position, duration } => {
-                    let (current, total) = (
-                        &position.as_secs_f32(),
-                        &duration.map_or(0.0, |d| d.as_secs_f32()),
-                    );
-                    self.display.set_time(*current, *total);
-                    if !self.position_slider.is_dragging {
-                        let progress = if *total > 0.0 { current / total } else { 0.0 };
-                        self.position_slider.set_progress(progress);
-                    }
+                    let current = position.as_secs_f32();
+                    let total = duration.map_or(0.0, |d| d.as_secs_f32());
+                    self.display.set_time(current, total);
+                    self.position_slider
+                        .follow(if total > 0.0 { current / total } else { 0.0 });
                 }
                 AudioEvent::VolumeUpdated(volume, muted) => {
-                    if !self.volume_slider.is_dragging {
-                        self.volume_slider
-                            .set_value(*volume / oneamp_core::MAX_VOLUME);
-                    }
+                    self.volume_slider.follow(*volume / oneamp_core::MAX_VOLUME);
                     let now = (*volume, *muted);
                     if self.volume.replace(now).is_some_and(|before| before != now) {
                         self.title_scroller.show_message(if *muted {
@@ -564,9 +541,7 @@ impl WszMainWindow {
                     }
                 }
                 AudioEvent::BalanceUpdated(balance) => {
-                    if !self.balance_slider.is_dragging {
-                        self.balance_slider.set_value(*balance);
-                    }
+                    self.balance_slider.follow((*balance + 1.0) / 2.0);
                     let before = self.balance.replace(*balance);
                     if before.is_some_and(|before| before != *balance) {
                         let percent = (balance.abs() * 100.0).round();

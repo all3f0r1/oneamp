@@ -1,16 +1,14 @@
 use super::components::display::DigitalDisplay;
-use super::components::sliders::VolumeSlider;
 use super::main_window::MainWindowAction;
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
+use oneamp_core::AudioEvent;
 use oneamp_core::wsz::skin::{SkinComponent, WszSkin};
-use oneamp_core::{AudioCommand, AudioEngine, AudioEvent};
 use std::sync::Arc;
 
 pub struct ShadeWindow {
     renderer: WszRenderer,
-    volume_slider: VolumeSlider,
     display: DigitalDisplay,
     is_playing: bool,
     is_paused: bool,
@@ -33,7 +31,6 @@ impl ShadeWindow {
     pub fn new(skin: Arc<WszSkin>, scale: f32) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
-            volume_slider: VolumeSlider::new(),
             display: DigitalDisplay::new(),
             is_playing: false,
             is_paused: false,
@@ -44,11 +41,7 @@ impl ShadeWindow {
 
     /// Draw the shade bar. Play / Pause clicks come back as actions so
     /// they share the app's transport semantics with every other surface.
-    pub fn show(
-        &mut self,
-        ctx: &Context,
-        audio_engine: Option<&AudioEngine>,
-    ) -> Option<MainWindowAction> {
+    pub fn show(&mut self, ctx: &Context) -> Option<MainWindowAction> {
         let scale = self.renderer.get_scale();
         let window_size = Vec2::new(275.0 * scale, 14.0 * scale);
 
@@ -65,8 +58,7 @@ impl ShadeWindow {
                 self.render_background(ui, window_offset);
                 self.render_display(ui, window_offset);
                 self.render_buttons(ui, window_offset);
-                self.render_volume(ui, window_offset);
-                self.handle_input(ui, window_offset, audio_engine);
+                self.handle_input(ui, window_offset);
             });
         self.pending_action.take()
     }
@@ -172,36 +164,7 @@ impl ShadeWindow {
         }
     }
 
-    fn render_volume(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        let scale = self.renderer.get_scale();
-        let vol_x = 200.0;
-        let vol_y = 5.0;
-
-        let bar_width = 50.0 * scale;
-        let bar_height = 4.0 * scale;
-        let filled_width = bar_width * self.volume_slider.value;
-
-        let pos = offset + Vec2::new(vol_x * scale, vol_y * scale);
-
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(pos, Vec2::new(bar_width, bar_height)),
-            0.0,
-            egui::Color32::from_rgb(60, 60, 60),
-        );
-
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(pos, Vec2::new(filled_width, bar_height)),
-            0.0,
-            egui::Color32::from_rgb(0, 255, 0),
-        );
-    }
-
-    fn handle_input(
-        &mut self,
-        ui: &mut egui::Ui,
-        offset: Pos2,
-        audio_engine: Option<&AudioEngine>,
-    ) {
+    fn handle_input(&mut self, ui: &mut egui::Ui, offset: Pos2) {
         let scale = self.renderer.get_scale();
 
         if let Some(mouse_pos) = ui.ctx().pointer_latest_pos() {
@@ -252,35 +215,6 @@ impl ShadeWindow {
                         break;
                     }
                 }
-
-                let vol_rect = egui::Rect::from_min_size(
-                    offset + Vec2::new(200.0 * scale, 5.0 * scale),
-                    Vec2::new(50.0 * scale, 4.0 * scale),
-                );
-
-                if vol_rect.contains(mouse_pos) {
-                    self.volume_slider.is_dragging = true;
-                }
-            }
-
-            if !is_pressed {
-                self.volume_slider.is_dragging = false;
-            }
-
-            if self.volume_slider.is_dragging {
-                let vol_rect = egui::Rect::from_min_size(
-                    offset + Vec2::new(200.0 * scale, 5.0 * scale),
-                    Vec2::new(50.0 * scale, 4.0 * scale),
-                );
-
-                let local_x = (mouse_pos.x - vol_rect.min.x).clamp(0.0, vol_rect.width());
-                self.volume_slider.value = local_x / vol_rect.width();
-
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::SetVolume(
-                        self.volume_slider.value * oneamp_core::MAX_VOLUME,
-                    ));
-                }
             }
 
             self.mouse_pressed = is_pressed;
@@ -307,9 +241,6 @@ impl ShadeWindow {
                         &duration.map_or(0.0, |d| d.as_secs_f32()),
                     );
                     self.display.set_time(*current, *total);
-                }
-                AudioEvent::VolumeUpdated(vol, _) if !self.volume_slider.is_dragging => {
-                    self.volume_slider.set_value(*vol / oneamp_core::MAX_VOLUME);
                 }
                 _ => {}
             }

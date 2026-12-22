@@ -14,7 +14,7 @@ pub use clutterbar::Clutterbar;
 pub use display::DigitalDisplay;
 pub use main_menu::{MainMenu, MenuContext, build_menu_items};
 pub use playpaus::{PlayState, PlayStateIndicator};
-pub use sliders::{BalanceSlider, PositionSlider, VolumeSlider};
+pub use sliders::Slider;
 pub use title_scroll::TitleScroller;
 pub use titlebar::{TitlebarAction, TitlebarButtons};
 pub use visualization::{

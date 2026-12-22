@@ -579,6 +579,7 @@ fn layout_panels<'a>(
 /// app once per frame.
 pub struct MenuContext {
     pub always_on_top: bool,
+    pub muted: bool,
     pub crossfade_enabled: bool,
     pub replaygain: oneamp_core::ReplayGainMode,
     pub mono_enabled: bool,
@@ -825,7 +826,8 @@ pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
     ];
 
     let audio_menu = vec![
-        MenuItem::toggle("Crossfade", A::ToggleCrossfade, ctx.crossfade_enabled),
+        MenuItem::toggle("Mute", A::ToggleMute, ctx.muted),
+        MenuItem::toggle("Crossfade", A::ToggleCrossfade, ctx.crossfade_enabled).with_separator(),
         MenuItem::parent("ReplayGain", replaygain_menu),
         MenuItem::toggle("Mono", A::ToggleMono, ctx.mono_enabled),
         MenuItem::toggle("Loudness", A::ToggleLoudness, ctx.loudness_enabled),

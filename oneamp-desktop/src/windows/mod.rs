@@ -167,6 +167,7 @@ impl WszWindowCoordinator {
         shuffle_on: bool,
         repeat_on: bool,
         always_on_top: bool,
+        muted: bool,
         crossfade_enabled: bool,
         replaygain: oneamp_core::ReplayGainMode,
         mono_enabled: bool,
@@ -245,6 +246,7 @@ impl WszWindowCoordinator {
         self.main_window
             .set_menu_context(crate::wsz_ui::components::MenuContext {
                 always_on_top,
+                muted,
                 crossfade_enabled,
                 replaygain,
                 mono_enabled,
@@ -274,7 +276,7 @@ impl WszWindowCoordinator {
         // Show shade window if in shade mode
         if self.shade_mode
             && let Some(ref mut shade) = self.shade_window
-            && let Some(action) = shade.show(ctx, audio_engine)
+            && let Some(action) = shade.show(ctx)
         {
             main_action = Some(action);
         }

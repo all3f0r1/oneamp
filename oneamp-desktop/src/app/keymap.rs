@@ -30,11 +30,6 @@ pub enum Scope {
 #[derive(Debug, Clone)]
 pub enum Command {
     Action(A),
-    VolumeUp { fine: bool },
-    VolumeDown { fine: bool },
-    SeekForward { long: bool },
-    SeekBack { long: bool },
-    Mute,
     JumpToFile,
     OpenUrl,
     FilterPlaylist,
@@ -158,51 +153,52 @@ fn common() -> Vec<Binding> {
         b(
             k(Key::ArrowUp),
             Global,
-            C::VolumeUp { fine: false },
+            C::Action(A::StepVolume(5.0)),
             "Volume up",
         ),
         b(
             shift(Key::ArrowUp),
             Global,
-            C::VolumeUp { fine: true },
+            C::Action(A::StepVolume(1.0)),
             "Volume up",
         ),
         b(
             k(Key::ArrowDown),
             Global,
-            C::VolumeDown { fine: false },
+            C::Action(A::StepVolume(-5.0)),
             "Volume down",
         ),
         b(
             shift(Key::ArrowDown),
             Global,
-            C::VolumeDown { fine: true },
+            C::Action(A::StepVolume(-1.0)),
             "Volume down",
         ),
         b(
             k(Key::ArrowRight),
             Global,
-            C::SeekForward { long: false },
+            C::Action(A::SeekBy(5.0)),
             "Seek +5 s (Shift +30 s)",
         ),
         b(
             shift(Key::ArrowRight),
             Global,
-            C::SeekForward { long: true },
+            C::Action(A::SeekBy(30.0)),
             "Seek +5 s (Shift +30 s)",
         ),
         b(
             k(Key::ArrowLeft),
             Global,
-            C::SeekBack { long: false },
+            C::Action(A::SeekBy(-5.0)),
             "Seek -5 s (Shift -30 s)",
         ),
         b(
             shift(Key::ArrowLeft),
             Global,
-            C::SeekBack { long: true },
+            C::Action(A::SeekBy(-30.0)),
             "Seek -5 s (Shift -30 s)",
         ),
+        b(k(Key::M), Global, C::Action(A::ToggleMute), "Mute"),
         b(k(Key::L), Global, C::Action(A::OpenFile), "Open file"),
         b(ctrl(Key::O), Global, C::Action(A::OpenFile), "Open file"),
         b(
@@ -429,7 +425,6 @@ pub fn bindings(profile: KeyProfile) -> Vec<Binding> {
                 "Stop after current",
             ),
             b(k(Key::R), Global, C::Action(A::CycleRepeat), "Repeat mode"),
-            b(k(Key::M), Global, C::Mute, "Mute"),
             b(
                 alt(Key::M),
                 Global,
@@ -541,7 +536,7 @@ mod tests {
         let r = |c, s| resolve(&t, c, s);
         assert!(matches!(
             r(k(Key::ArrowUp), Scope::Global),
-            Some(Command::VolumeUp { fine: false })
+            Some(Command::Action(A::StepVolume(5.0)))
         ));
         assert!(matches!(
             r(k(Key::ArrowUp), Scope::Playlist),

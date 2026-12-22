@@ -2,7 +2,6 @@ use super::{MainWindowAction, WszMainWindow, hit_rect};
 use crate::audio::Transport;
 use crate::wsz_ui::components::{TitlebarAction, WinampButton};
 use egui::{Context, Vec2};
-use oneamp_core::{AudioCommand, AudioEngine};
 
 /// Map a 0..1 horizontal position across the spectrum strip to the
 /// closest of the 10 EQ band indices. The strip is shown on a
@@ -78,7 +77,6 @@ impl WszMainWindow {
         ui: &mut egui::Ui,
         ctx: &Context,
         offset: egui::Pos2,
-        audio_engine: Option<&AudioEngine>,
     ) -> Option<MainWindowAction> {
         let scale = self.renderer.get_scale();
         let mut action = None;
@@ -86,6 +84,8 @@ impl WszMainWindow {
         if let Some(mouse_pos) = ui.ctx().pointer_latest_pos() {
             let is_pressed = ui.ctx().input(|i| i.pointer.primary_down());
             let click_just_started = is_pressed && !self.mouse_pressed;
+            // In skin pixels.
+            let at = ((mouse_pos - offset) / scale).to_pos2();
             let mut titlebar_consumed_click = false;
 
             // Update clutterbar visual state every frame; consumes the click
@@ -155,66 +155,43 @@ impl WszMainWindow {
                     action = Some(Self::button_action(button));
                 }
 
-                if self.position_slider.is_hovered(mouse_pos, offset, scale) {
-                    self.position_slider.is_dragging = true;
+                if self.can_seek() {
+                    self.position_slider.take(at);
                 }
-
-                if self.volume_slider.is_hovered(mouse_pos, offset, scale) {
-                    self.volume_slider.is_dragging = true;
-                }
-
-                if self.balance_slider.is_hovered(mouse_pos, offset, scale) {
-                    self.balance_slider.is_dragging = true;
-                }
+                self.volume_slider.take(at);
+                self.balance_slider.take(at);
             }
 
+            // The track goes on until the thumb is let go: one seek, not one
+            // per frame.
+            self.position_slider.drag(at);
+            if let Some(value) = self.volume_slider.drag(at) {
+                let volume = value * oneamp_core::MAX_VOLUME;
+                action = Some(MainWindowAction::SetVolume(volume));
+            }
+            if let Some(value) = self.balance_slider.drag(at) {
+                action = Some(MainWindowAction::SetBalance(value * 2.0 - 1.0));
+            }
             if !is_pressed {
-                // end_drag() captures the final position into pending_seek so
-                // we can fire a single Seek command on release rather than
-                // flooding the audio thread every frame.
-                self.position_slider.end_drag();
-                self.volume_slider.is_dragging = false;
-                self.balance_slider.is_dragging = false;
-            }
-
-            // Update visual progress every frame while dragging — no seek yet.
-            self.position_slider.handle_drag(mouse_pos, offset, scale);
-
-            if let Some(progress) = self.position_slider.take_pending_seek()
-                && let Some(engine) = audio_engine
-                && self.display.total_time > 0.0
-            {
-                let seek_time = progress * self.display.total_time;
-                let _ = engine.send_command(AudioCommand::seek_secs(seek_time));
-            }
-
-            if let Some(volume) = self.volume_slider.handle_drag(mouse_pos, offset, scale)
-                && let Some(engine) = audio_engine
-            {
-                // Slider position 0..1 spans 0..MAX_VOLUME.
-                let _ =
-                    engine.send_command(AudioCommand::SetVolume(volume * oneamp_core::MAX_VOLUME));
-            }
-
-            if let Some(balance) = self.balance_slider.handle_drag(mouse_pos, offset, scale)
-                && let Some(engine) = audio_engine
-            {
-                let _ = engine.send_command(AudioCommand::SetBalance(balance));
-            }
-
-            // Mouse-wheel seek when the pointer is over the position
-            // bar — 5 s per notch (matches the ←/→ hotkey step), one
-            // shot per scroll event. Scroll up = forward in time.
-            // Gated on the position slider being hovered so wheeling
-            // over the rest of the player still routes to the right
-            // widget (volume / balance / etc.) without surprise seeks.
-            if self.position_slider.is_hovered(mouse_pos, offset, scale) {
-                let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-                if let Some(new_pos) = self.try_wheel_seek(scroll_y, 5.0)
-                    && let Some(engine) = audio_engine
-                {
-                    let _ = engine.send_command(AudioCommand::seek_secs(new_pos));
+                if let Some(value) = self.position_slider.release() {
+                    let to = value * self.display.total_time;
+                    action = Some(MainWindowAction::Seek(to));
                 }
+                self.volume_slider.release();
+                self.balance_slider.release();
+            }
+
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(275.0, 116.0));
+            if window.contains(at)
+                && let Some(notches) = self.wheel.turned(ctx)
+            {
+                action = Some(if self.can_seek() && self.position_slider.contains(at) {
+                    MainWindowAction::SeekBy(notches * 5.0)
+                } else if self.balance_slider.contains(at) {
+                    MainWindowAction::StepBalance(notches * 10.0)
+                } else {
+                    MainWindowAction::StepVolume(notches * 5.0)
+                });
             }
 
             self.buttons
@@ -264,18 +241,26 @@ impl WszMainWindow {
                 "Click: change visualization\nShift+click: open the equalizer at this frequency",
             ),
             (48, 26, 51, 13, "Click: elapsed / remaining time"),
-            (16, 72, 248, 10, "Seek (mouse wheel: ±5 s)"),
-            (107, 57, 68, 13, "Volume"),
-            (177, 57, 38, 13, "Balance"),
+            (107, 57, 68, 13, "Volume (mouse wheel: ±5%)"),
+            (177, 57, 38, 13, "Balance (mouse wheel: ±10%)"),
             (253, 91, 13, 15, "About OneAmp"),
         ] {
             tip(t);
+        }
+        if self.can_seek() {
+            tip((16, 72, 248, 10, "Seek (mouse wheel: ±5 s)"));
         }
         for b in self.buttons.buttons() {
             let (x, y) = b.button_type.position();
             let (w, h) = b.button_type.size();
             tip((x, y, w, h, b.button_type.tip()));
         }
+    }
+
+    /// Whether there is a track with a known length: a radio station has
+    /// none, and shows no seek bar.
+    pub(super) fn can_seek(&self) -> bool {
+        (self.is_playing || self.is_paused) && self.display.total_time > 0.0
     }
 
     fn button_action(button: WinampButton) -> MainWindowAction {

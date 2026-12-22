@@ -1,4 +1,6 @@
 use super::{VisualizerMode, WszMainWindow};
+use crate::wsz_ui::components::Slider;
+use crate::wsz_ui::renderer::Part;
 use egui::Pos2;
 use oneamp_core::wsz::skin::SkinComponent;
 
@@ -94,45 +96,20 @@ impl WszMainWindow {
         }
     }
 
+    /// `posbar.bmp`: the rail (248×10), then the thumb (29×10) at rest and
+    /// held.
     pub(super) fn render_position_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        // Per WSZ_FORMAT.md: when stopped, the position bar is not drawn —
-        // the underlying main.bmp background shows through.
-        if !self.is_playing && !self.is_paused {
+        if !self.can_seek() {
             return;
         }
-        // posbar.bmp is a single 248×10 track + two 29×10 thumb sprites
-        // (unpressed at x=248, pressed at x=278). The thumb is composited on
-        // top of the static track at `progress * (248 - 29)`.
-        let posbar = match self
-            .renderer
-            .get_skin()
-            .get_bitmap(&SkinComponent::PosBar)
-            .cloned()
-        {
-            Some(a) => a,
-            None => return,
-        };
-        let (slider_x, slider_y) = self.position_slider.position();
-        let track_h = posbar.height.min(10);
-
-        if let Some(track) = posbar.extract_region(0, 0, 248, track_h) {
-            let pos = self.renderer.skin_to_screen(slider_x, slider_y, offset);
-            self.renderer.render_region(ui, &track, pos, "posbar_track");
-        }
-
-        if posbar.width >= 277 {
-            let thumb_x_in_atlas = if self.position_slider.is_dragging {
-                278
-            } else {
-                248
-            };
-            if let Some(thumb) = posbar.extract_region(thumb_x_in_atlas, 0, 29, track_h) {
-                let progress = self.position_slider.progress.clamp(0.0, 1.0);
-                let thumb_skin_x = slider_x + (progress * (248.0 - 29.0)) as u32;
-                let pos = self.renderer.skin_to_screen(thumb_skin_x, slider_y, offset);
-                self.renderer.render_region(ui, &thumb, pos, "posbar_thumb");
-            }
-        }
+        let slider = &self.position_slider;
+        let thumb = if slider.is_held() { 278 } else { 248 };
+        let parts = [
+            ((0, 0, 248, 10), (slider.x, slider.y)),
+            ((thumb, 0, 29, 10), (slider.thumb_x(), slider.y)),
+        ];
+        self.renderer
+            .draw(ui, offset, &SkinComponent::PosBar, &parts);
     }
 
     pub(super) fn render_buttons(&mut self, ui: &mut egui::Ui, offset: Pos2) {
@@ -173,89 +150,34 @@ impl WszMainWindow {
         }
     }
 
+    /// `volume.bmp`: 28 rails (68×13, one every 15 lines), from silence to
+    /// the loudest, then the thumb (14×11) held and at rest.
     pub(super) fn render_volume_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        // volume.bmp: 28 rail frames stacked at y=0,15,30,...,405 (68×13 each)
-        // + thumb at (15,422) unpressed / (0,422) pressed (14×11). Frame index
-        // = round(value × 27).
-        let atlas = match self
-            .renderer
-            .get_skin()
-            .get_bitmap(&SkinComponent::Volume)
-            .cloned()
-        {
-            Some(a) => a,
-            None => return,
-        };
-        if atlas.width < 68 || atlas.height < 13 {
-            return;
-        }
-
-        let (slider_x, slider_y) = self.volume_slider.position();
-        let frame = self.volume_slider.get_frame();
-
-        if let Some(rail) = atlas.extract_region(0, frame * 15, 68, 13) {
-            let pos = self.renderer.skin_to_screen(slider_x, slider_y, offset);
-            self.renderer.render_region(ui, &rail, pos, "volume_rail");
-        }
-
-        if atlas.height >= 433 {
-            let thumb_x_in_atlas = if self.volume_slider.is_dragging {
-                0
-            } else {
-                15
-            };
-            if let Some(thumb) = atlas.extract_region(thumb_x_in_atlas, 422, 14, 11) {
-                let value = self.volume_slider.value.clamp(0.0, 1.0);
-                let thumb_skin_x = slider_x + (value * (68.0 - 14.0)) as u32;
-                // Thumb is 11 px tall vs the 13-px rail — center it vertically (+1).
-                let pos = self
-                    .renderer
-                    .skin_to_screen(thumb_skin_x, slider_y + 1, offset);
-                self.renderer.render_region(ui, &thumb, pos, "volume_thumb");
-            }
-        }
+        let slider = &self.volume_slider;
+        let rail = (slider.value() * 27.0).round() as u32;
+        let parts = [
+            ((0, rail * 15, 68, 13), (slider.x, slider.y)),
+            (thumb_part(slider), (slider.thumb_x(), slider.y + 1)),
+        ];
+        self.renderer
+            .draw(ui, offset, &SkinComponent::Volume, &parts);
     }
 
+    /// `balance.bmp`: as `volume.bmp`, from the centre to either side; its
+    /// rails are the 38 pixels from the tenth on.
     pub(super) fn render_balance_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        // balance.bmp: same vertical stripe layout as volume but the visible
-        // portion is the central 38 px (cols 9..47). Thumb at (15,422) /
-        // (0,422). Frame index from |balance| (centered = filler).
-        let atlas = match self
-            .renderer
-            .get_skin()
-            .get_bitmap(&SkinComponent::Balance)
-            .cloned()
-        {
-            Some(a) => a,
-            None => return,
-        };
-        if atlas.width < 47 || atlas.height < 13 {
-            return;
-        }
-
-        let (slider_x, slider_y) = self.balance_slider.position();
-        let frame = self.balance_slider.get_frame();
-
-        if let Some(rail) = atlas.extract_region(9, frame * 15, 38, 13) {
-            let pos = self.renderer.skin_to_screen(slider_x, slider_y, offset);
-            self.renderer.render_region(ui, &rail, pos, "balance_rail");
-        }
-
-        if atlas.height >= 433 {
-            let thumb_x_in_atlas = if self.balance_slider.is_dragging {
-                0
-            } else {
-                15
-            };
-            if let Some(thumb) = atlas.extract_region(thumb_x_in_atlas, 422, 14, 11) {
-                let normalized = (self.balance_slider.value + 1.0) / 2.0;
-                let thumb_skin_x = slider_x + (normalized.clamp(0.0, 1.0) * (38.0 - 14.0)) as u32;
-                let pos = self
-                    .renderer
-                    .skin_to_screen(thumb_skin_x, slider_y + 1, offset);
-                self.renderer
-                    .render_region(ui, &thumb, pos, "balance_thumb");
-            }
-        }
+        let slider = &self.balance_slider;
+        let rail = ((slider.value() * 2.0 - 1.0).abs() * 27.0).round() as u32;
+        let parts = [
+            ((9, rail * 15, 38, 13), (slider.x, slider.y)),
+            (thumb_part(slider), (slider.thumb_x(), slider.y + 1)),
+        ];
+        self.renderer
+            .draw(ui, offset, &SkinComponent::Balance, &parts);
     }
+}
+
+/// The thumb in `volume.bmp` and `balance.bmp`.
+fn thumb_part(slider: &Slider) -> Part {
+    (if slider.is_held() { 0 } else { 15 }, 422, 14, 11)
 }

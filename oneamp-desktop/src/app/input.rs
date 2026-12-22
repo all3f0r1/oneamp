@@ -13,7 +13,52 @@ use crate::windows::{MainWindowAction, PlaylistAction};
 use eframe::egui;
 use oneamp_core::{AudioCommand, RepeatMode};
 
+/// The next multiple of `step` from `value` on, downwards if it is negative.
+fn next_multiple(value: f32, step: f32) -> f32 {
+    // Percents don't come out whole of a fraction: 0.55 is 55.000004 %.
+    ((value / step + 0.001).floor() + 1.0) * step
+}
+
+/// Each of these also takes the new value over at once, without waiting for
+/// the engine to report it: the next step, a frame later, starts from there.
 impl OneAmpApp {
+    pub(super) fn seek_to(&mut self, secs: f32) {
+        let (_, total) = self.state.position;
+        if total > 0.0 {
+            let secs = secs.clamp(0.0, total);
+            self.state.position.0 = secs;
+            self.audio.send_command(AudioCommand::seek_secs(secs));
+        }
+    }
+
+    /// Short of the end when going forward: a step too many doesn't skip to
+    /// the next track.
+    pub(super) fn seek_by(&mut self, secs: f32) {
+        let (now, total) = self.state.position;
+        self.seek_to((now + secs).min(total - 0.5));
+    }
+
+    /// Asking for a volume is asking to hear it: it ends the mute.
+    fn set_volume(&mut self, level: f32) {
+        let level = level.clamp(0.0, oneamp_core::MAX_VOLUME);
+        self.state.volume.level = level;
+        self.audio.send_command(AudioCommand::SetVolume(level));
+        if self.state.volume.muted {
+            self.set_mute(false);
+        }
+    }
+
+    fn set_mute(&mut self, muted: bool) {
+        self.state.volume.muted = muted;
+        self.audio.send_command(AudioCommand::SetMute(muted));
+    }
+
+    fn set_balance(&mut self, balance: f32) {
+        let balance = balance.clamp(-1.0, 1.0);
+        self.state.volume.balance = balance;
+        self.audio.send_command(AudioCommand::SetBalance(balance));
+    }
+
     /// Dispatch an action emitted by the main window
     pub(super) fn handle_main_window_action(
         &mut self,
@@ -22,6 +67,19 @@ impl OneAmpApp {
     ) {
         match action {
             MainWindowAction::Transport(t) => self.transport(t),
+            MainWindowAction::Seek(to) => self.seek_to(to),
+            MainWindowAction::SeekBy(by) => self.seek_by(by),
+            MainWindowAction::SetVolume(level) => self.set_volume(level),
+            MainWindowAction::StepVolume(step) => {
+                let percent = next_multiple(self.state.volume.level * 100.0, step);
+                self.set_volume(percent / 100.0);
+            }
+            MainWindowAction::ToggleMute => self.set_mute(!self.state.volume.muted),
+            MainWindowAction::SetBalance(balance) => self.set_balance(balance),
+            MainWindowAction::StepBalance(step) => {
+                let percent = next_multiple(self.state.volume.balance * 100.0, step);
+                self.set_balance(percent / 100.0);
+            }
             MainWindowAction::OpenFile => self.open_files_replace(),
             MainWindowAction::OpenFolder => self.add_folder(),
             MainWindowAction::ToggleShade => {
@@ -382,38 +440,6 @@ impl OneAmpApp {
         use keymap::Command as C;
         match cmd {
             C::Action(a) => self.handle_main_window_action(a, ctx),
-            C::VolumeUp { fine } | C::VolumeDown { fine } => {
-                let step = if fine { 0.01 } else { 0.05 };
-                let step = if matches!(cmd, C::VolumeUp { .. }) {
-                    step
-                } else {
-                    -step
-                };
-                // Optimistic local update so held-key repeats keep
-                // stepping before the engine echoes back.
-                let new_vol = (self.state.volume.level + step).clamp(0.0, oneamp_core::MAX_VOLUME);
-                self.state.volume.level = new_vol;
-                self.audio.send_command(AudioCommand::SetVolume(new_vol));
-            }
-            C::SeekForward { long } | C::SeekBack { long } => {
-                let step = if long { 30.0 } else { 5.0 };
-                let (cur, total) = self.state.position;
-                // Idle engine reports total = 0; stay shy of the end so
-                // the decoder isn't asked for a half frame.
-                if total > 0.5 {
-                    let new_pos = if matches!(cmd, C::SeekForward { .. }) {
-                        (cur + step).min(total - 0.5)
-                    } else {
-                        (cur - step).max(0.0)
-                    };
-                    self.audio.send_command(AudioCommand::seek_secs(new_pos));
-                }
-            }
-            C::Mute => {
-                let muted = !self.state.volume.muted;
-                self.state.volume.muted = muted;
-                self.audio.send_command(AudioCommand::SetMute(muted));
-            }
             C::JumpToFile => self.open_jump_dialog(),
             C::Preferences => self.preferences_open = true,
             C::OpenUrl => {
@@ -626,5 +652,32 @@ impl OneAmpApp {
             // you want the new file to actually start playing.
             self.start_import(dropped, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_multiple;
+
+    #[test]
+    fn steps_land_on_multiples() {
+        let walk = |from: f32, step: f32, n: usize| {
+            let mut level = from;
+            for _ in 0..n {
+                level = next_multiple(level * 100.0, step) / 100.0;
+            }
+            level
+        };
+        // Exactly 1.0: any other volume isn't bit-exact.
+        assert_eq!(walk(0.97, 5.0, 1), 1.0);
+        assert_eq!(walk(1.03, -5.0, 1), 1.0);
+        assert_eq!(walk(0.5, 5.0, 10), 1.0);
+        assert_eq!(walk(1.5, -1.0, 50), 1.0);
+        assert_eq!(walk(0.55, 5.0, 1), 0.6);
+        assert_eq!(walk(0.55, -5.0, 1), 0.5);
+        // Through the centre.
+        assert_eq!(walk(-0.1, 10.0, 1), 0.0);
+        assert_eq!(walk(0.1, -10.0, 1), 0.0);
+        assert_eq!(walk(0.0, -10.0, 1), -0.1);
     }
 }

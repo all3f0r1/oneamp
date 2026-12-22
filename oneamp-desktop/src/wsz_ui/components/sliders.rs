@@ -1,214 +1,196 @@
+//! The sliders of the main window: a thumb of the skin on its rail.
+
 use egui::Pos2;
 
-pub struct PositionSlider {
-    position: (u32, u32),
-    width: u32,
-    pub progress: f32,
-    pub is_dragging: bool,
-    /// Set to `Some(progress)` for one frame after the user releases the
-    /// thumb so the caller can fire a single seek command. Sending Seek
-    /// on every drag tick (60×/s) overwhelms the audio thread and clears
-    /// the output buffer faster than playback can refill it — playback
-    /// stalls until the user lets go. Drag-end semantics fix that.
-    pending_seek: Option<f32>,
+/// Volume left as it is, in percent: the one that keeps the sound exact.
+const UNTOUCHED: f32 = 100.0;
+/// Highest volume, in percent.
+const LOUDEST: f32 = oneamp_core::MAX_VOLUME * 100.0;
+
+pub struct Slider {
+    /// Upper left corner and size of the rail, in skin pixels.
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Width of the thumb.
+    thumb: u32,
+    /// Where the thumb is, from 0 at the left end to 1 at the right one.
+    value: f32,
+    /// Where a dragged thumb may be put.
+    snap: fn(f32) -> f32,
+    /// While the mouse holds the thumb: where on it, in skin pixels, and
+    /// the value it was taken at.
+    held: Option<(f32, f32)>,
 }
 
-impl PositionSlider {
-    pub fn new() -> Self {
+impl Slider {
+    const fn new(at: (u32, u32), size: (u32, u32), thumb: u32, snap: fn(f32) -> f32) -> Self {
         Self {
-            position: (16, 72),
-            width: 248,
-            progress: 0.0,
-            is_dragging: false,
-            pending_seek: None,
+            x: at.0,
+            y: at.1,
+            width: size.0,
+            height: size.1,
+            thumb,
+            value: 0.0,
+            snap,
+            held: None,
         }
     }
 
-    pub fn position(&self) -> (u32, u32) {
-        self.position
+    /// The seek bar.
+    pub fn position() -> Self {
+        Self::new((16, 72), (248, 10), 29, |value| value)
     }
 
-    pub fn height(&self) -> u32 {
-        10
+    pub fn volume() -> Self {
+        Self::new((107, 57), (68, 13), 14, |value| {
+            let percent = (value * LOUDEST).round();
+            let near = (percent - UNTOUCHED).abs() <= 2.0;
+            (if near { UNTOUCHED } else { percent }) / LOUDEST
+        })
     }
 
-    pub fn set_progress(&mut self, progress: f32) {
-        self.progress = progress.clamp(0.0, 1.0);
+    pub fn balance() -> Self {
+        Self::new((177, 57), (38, 13), 14, |value| {
+            let percent = (value * 200.0 - 100.0).round();
+            let near = percent.abs() < 10.0;
+            ((if near { 0.0 } else { percent }) + 100.0) / 200.0
+        })
     }
 
-    pub fn is_hovered(&self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) -> bool {
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_y = window_offset.y + self.position.1 as f32 * scale;
-        let slider_w = self.width as f32 * scale;
-        let slider_h = self.height() as f32 * scale;
-
-        mouse_pos.x >= slider_x
-            && mouse_pos.x <= slider_x + slider_w
-            && mouse_pos.y >= slider_y
-            && mouse_pos.y <= slider_y + slider_h
+    pub fn value(&self) -> f32 {
+        self.value
     }
 
-    /// Update visual progress while dragging. Does NOT emit a seek command —
-    /// call `take_pending_seek` after `set_dragging(false)` to get the final
-    /// position once the user releases.
-    pub fn handle_drag(&mut self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) {
-        if !self.is_dragging {
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Follow what the thumb stands for. It stays where the mouse has it
+    /// while it is held.
+    pub fn follow(&mut self, value: f32) {
+        if self.held.is_none() {
+            self.value = value.clamp(0.0, 1.0);
+        }
+    }
+
+    fn travel(&self) -> f32 {
+        (self.width - self.thumb) as f32
+    }
+
+    /// Left edge of the thumb, in skin pixels.
+    pub fn thumb_x(&self) -> u32 {
+        self.x + (self.value * self.travel()).round() as u32
+    }
+
+    /// Whether the rail is at this place of the window, in skin pixels.
+    pub fn contains(&self, at: Pos2) -> bool {
+        let (x, y) = (at.x - self.x as f32, at.y - self.y as f32);
+        (0.0..=self.width as f32).contains(&x) && (0.0..=self.height as f32).contains(&y)
+    }
+
+    /// Take the thumb, if the mouse is on the slider: as it lies under the
+    /// mouse, or by its middle when the mouse is next to it.
+    pub fn take(&mut self, at: Pos2) {
+        if !self.contains(at) {
             return;
         }
-
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_w = self.width as f32 * scale;
-
-        let local_x = (mouse_pos.x - slider_x).clamp(0.0, slider_w);
-        self.progress = local_x / slider_w;
+        let on_thumb = at.x - self.thumb_x() as f32;
+        let grip = if (0.0..=self.thumb as f32).contains(&on_thumb) {
+            at.x - self.x as f32 - self.value * self.travel()
+        } else {
+            self.thumb as f32 / 2.0
+        };
+        self.held = Some((grip, self.value));
     }
 
-    /// Mark the end of a drag so `take_pending_seek` returns the new
-    /// progress on the next call. No-op if no drag was in progress.
-    pub fn end_drag(&mut self) {
-        if self.is_dragging {
-            self.is_dragging = false;
-            self.pending_seek = Some(self.progress);
-        }
-    }
-
-    pub fn take_pending_seek(&mut self) -> Option<f32> {
-        self.pending_seek.take()
-    }
-}
-
-impl Default for PositionSlider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub struct VolumeSlider {
-    position: (u32, u32),
-    pub value: f32,
-    pub is_dragging: bool,
-}
-
-impl VolumeSlider {
-    pub fn new() -> Self {
-        Self {
-            position: (107, 57),
-            value: 1.0,
-            is_dragging: false,
-        }
-    }
-
-    pub fn position(&self) -> (u32, u32) {
-        self.position
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        (68, 13)
-    }
-
-    pub fn set_value(&mut self, value: f32) {
-        self.value = value.clamp(0.0, 1.0);
-    }
-
-    pub fn is_hovered(&self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) -> bool {
-        let (w, h) = self.size();
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_y = window_offset.y + self.position.1 as f32 * scale;
-
-        mouse_pos.x >= slider_x
-            && mouse_pos.x <= slider_x + w as f32 * scale
-            && mouse_pos.y >= slider_y
-            && mouse_pos.y <= slider_y + h as f32 * scale
-    }
-
-    pub fn handle_drag(&mut self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) -> Option<f32> {
-        if !self.is_dragging {
+    /// Follow the mouse; the new value when the held thumb moves.
+    pub fn drag(&mut self, at: Pos2) -> Option<f32> {
+        let (grip, _) = self.held?;
+        let along = (at.x - self.x as f32 - grip) / self.travel();
+        let value = (self.snap)(along.clamp(0.0, 1.0));
+        // Closer than any skin pixel: the rounding of the line above.
+        if (value - self.value).abs() < 1e-4 {
             return None;
         }
-
-        let (w, _) = self.size();
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_w = w as f32 * scale;
-
-        let local_x = (mouse_pos.x - slider_x).clamp(0.0, slider_w);
-        self.value = local_x / slider_w;
-
-        Some(self.value)
+        self.value = value;
+        Some(value)
     }
 
-    pub fn get_frame(&self) -> u32 {
-        (self.value * 27.0).round() as u32
+    /// Let go of the thumb; its value when it isn't where it was taken.
+    pub fn release(&mut self) -> Option<f32> {
+        let (_, before) = self.held.take()?;
+        (self.value != before).then_some(self.value)
     }
 }
 
-impl Default for VolumeSlider {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(slider: &Slider, x: f32) -> Pos2 {
+        Pos2::new(slider.x as f32 + x, slider.y as f32 + 2.0)
     }
-}
 
-pub struct BalanceSlider {
-    position: (u32, u32),
-    pub value: f32,
-    pub is_dragging: bool,
-}
-
-impl BalanceSlider {
-    pub fn new() -> Self {
-        Self {
-            position: (177, 57),
-            value: 0.0,
-            is_dragging: false,
+    #[test]
+    fn a_click_on_the_thumb_moves_nothing() {
+        for x in [0.0, 5.0, 28.0] {
+            let mut s = Slider::position();
+            s.follow(0.3333);
+            let thumb = (s.thumb_x() - s.x) as f32;
+            s.take(at(&s, thumb + x));
+            assert!(s.is_held());
+            assert_eq!(s.drag(at(&s, thumb + x)), None);
+            // What is playing doesn't pull the thumb away.
+            s.follow(0.9);
+            assert_eq!(s.release(), None);
+            assert_eq!(s.value(), 0.3333);
         }
     }
 
-    pub fn position(&self) -> (u32, u32) {
-        self.position
+    #[test]
+    fn the_thumb_stays_under_the_mouse() {
+        let mut s = Slider::position();
+        s.take(at(&s, 10.0));
+        // 219 pixels to travel; taken 10 pixels in.
+        assert_eq!(s.drag(at(&s, 10.0 + 109.5)), Some(0.5));
+        assert_eq!(s.drag(at(&s, 1000.0)), Some(1.0));
+        assert_eq!(s.release(), Some(1.0));
+
+        // Next to the thumb, its middle comes to the mouse.
+        s.take(at(&s, 14.5));
+        assert_eq!(s.drag(at(&s, 14.5)), Some(0.0));
+        assert_eq!(s.release(), Some(0.0));
+
+        // Out of the rail, nothing happens.
+        s.take(at(&s, -2.0));
+        assert!(!s.is_held());
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        (38, 13)
-    }
-
-    pub fn set_value(&mut self, value: f32) {
-        self.value = value.clamp(-1.0, 1.0);
-    }
-
-    pub fn is_hovered(&self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) -> bool {
-        let (w, h) = self.size();
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_y = window_offset.y + self.position.1 as f32 * scale;
-
-        mouse_pos.x >= slider_x
-            && mouse_pos.x <= slider_x + w as f32 * scale
-            && mouse_pos.y >= slider_y
-            && mouse_pos.y <= slider_y + h as f32 * scale
-    }
-
-    pub fn handle_drag(&mut self, mouse_pos: Pos2, window_offset: Pos2, scale: f32) -> Option<f32> {
-        if !self.is_dragging {
-            return None;
+    #[test]
+    fn the_untouched_volume_and_the_centre_are_easy_to_hit() {
+        let mut s = Slider::volume();
+        s.take(at(&s, 7.0));
+        let mut levels = Vec::new();
+        for x in 0..=108 {
+            s.drag(at(&s, 7.0 + x as f32 / 2.0));
+            levels.push(s.value() * oneamp_core::MAX_VOLUME);
         }
+        assert_eq!((levels[0], levels[108]), (0.0, 1.5));
+        // Exactly 1.0, not nearly: it is what leaves the sound alone.
+        assert_eq!(levels.iter().filter(|level| **level == 1.0).count(), 3);
 
-        let (w, _) = self.size();
-        let slider_x = window_offset.x + self.position.0 as f32 * scale;
-        let slider_w = w as f32 * scale;
-
-        let local_x = (mouse_pos.x - slider_x).clamp(0.0, slider_w);
-        let normalized = local_x / slider_w;
-        self.value = (normalized - 0.5) * 2.0;
-
-        Some(self.value)
-    }
-
-    pub fn get_frame(&self) -> u32 {
-        let normalized = (self.value + 1.0) / 2.0;
-        (normalized * 27.0).round() as u32
-    }
-}
-
-impl Default for BalanceSlider {
-    fn default() -> Self {
-        Self::new()
+        let mut s = Slider::balance();
+        s.follow(0.5);
+        s.take(at(&s, 19.0));
+        let mut balance = |x: f32| {
+            s.drag(at(&s, x));
+            s.value() * 2.0 - 1.0
+        };
+        assert_eq!(
+            [balance(20.0), balance(22.0), balance(0.0)],
+            [0.0, 0.25, -1.0]
+        );
     }
 }

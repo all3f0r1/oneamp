@@ -121,7 +121,8 @@ transport, letters jump in the playlist) is in *Preferences › Shortcuts*.
 | `Space` | Play / pause |
 | `S` / `R` | Shuffle / cycle repeat |
 | `Ctrl+V` | Stop after current track |
-| `Up` / `Down` | Volume (`Shift`: fine) |
+| `Up` / `Down` | Volume, 5 % (`Shift`: 1 %) |
+| `M` | Mute |
 | `Left` / `Right` | Seek 5 s (`Shift`: 30 s) |
 | `L` / `Ctrl+O` | Open file (replaces the playlist) |
 | `Shift+L` / `Ctrl+Shift+O` | Add folder |
@@ -141,6 +142,9 @@ transport, letters jump in the playlist) is in *Preferences › Shortcuts*.
 Playlist window: arrows / `Home` / `End` / `PgUp` / `PgDn` select
 (`Shift` extends), `Alt+Up` / `Alt+Down` move the selection, `Enter`
 plays, `Del` removes, `Q` queues, `Ctrl+A` selects all.
+
+The mouse wheel sets the volume from anywhere on the player, the balance
+over its slider, and seeks over the seek bar.
 
 Equalizer window: `1`–`0` raise and `Q`–`P` lower the ten bands, `` ` ``
 / `Tab` preamp, `N` EQ on / off, `A` AUTO.
