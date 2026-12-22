@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 const RING_SECS: f32 = 1.0;
 /// The engine produces more once occupancy falls below this.
 const REFILL_SECS: f32 = 0.5;
+/// The reader starts once this much is there: a few milliseconds of
+/// decoding, but the first packet after a seek can be 2 ms long, and
+/// playing it at once would only stutter. After a dropout it waits for
+/// `REFILL_SECS`.
+const START_SECS: f32 = 0.25;
 /// One-pole smoothing of volume changes in the callback.
 const VOLUME_SMOOTH_SECS: f32 = 0.005;
 /// Length of the fades around a pause, a seek, a track change and a
@@ -72,7 +77,7 @@ pub(crate) struct Shared {
     silent: AtomicBool,
     volume: AtomicU32,
     exact: AtomicBool,
-    /// Data written since the last clear/finish: an empty ring then is
+    /// More data is to come behind what is written: an empty ring then is
     /// an underrun, not an idle output.
     armed: AtomicBool,
     pub underruns: AtomicU64,
@@ -163,6 +168,11 @@ pub(crate) struct RingReader {
     live: bool,
     held: Vec<f32>,
     release: f32,
+    /// Samples to wait for before leaving silence, at a start, after a
+    /// dropout, and now.
+    start: usize,
+    refill: usize,
+    wanted: usize,
     /// The last block must reach the device as it is: untouched PCM at
     /// unity gain, or digital silence.
     pub last_exact: bool,
@@ -221,6 +231,9 @@ pub(crate) fn ring(
             live: false,
             held: vec![0.0; dev_ch_n],
             release: 0.0,
+            start: (dev_rate as f32 * dev_ch_n as f32 * START_SECS) as usize,
+            refill: threshold,
+            wanted: (dev_rate as f32 * dev_ch_n as f32 * START_SECS) as usize,
             last_exact: false,
         },
     ))
@@ -288,10 +301,10 @@ impl RingWriter {
             return 0;
         }
         self.convert_into_pending(&samples[..usable]);
+        self.shared.armed.store(true, Ordering::Release);
         if !self.push_pending() {
             self.overflow_waits += 1;
         }
-        self.shared.armed.store(true, Ordering::Relaxed);
         usable
     }
 
@@ -458,6 +471,7 @@ impl RingReader {
         let cut = Cut::unpack(self.shared.cut.load(Ordering::Acquire));
         if cut != self.cut {
             self.cut = cut;
+            self.wanted = self.start;
             if self.taken >= cut.at {
                 // Everything before the cut was already played.
                 self.let_go();
@@ -466,6 +480,9 @@ impl RingReader {
         let paused = self.shared.paused.load(Ordering::Relaxed);
         let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
         let exact = self.shared.exact.load(Ordering::Relaxed);
+        let armed = self.shared.armed.load(Ordering::Acquire);
+        // The writer stops at `refill`: more than that never comes.
+        let wanted = self.wanted.max(out.len()).min(self.refill);
         let mut unity = true;
         let mut real = 0;
         let mut starved = false;
@@ -481,15 +498,17 @@ impl RingReader {
                     leaving = false;
                 }
             }
-            if !paused && !leaving {
-                if self.fade == 0.0 {
-                    // Out of silence the volume has nothing to glide from,
-                    // and a track's first sample is played as it is.
-                    self.gain = target;
-                    if self.taken == cut.at && cut.entry == Entry::TrackStart {
-                        self.fade = 1.0;
-                    }
+            let mut playing = !paused && !leaving;
+            if playing && self.fade == 0.0 {
+                playing = !armed || self.cons.occupied_len() >= wanted;
+                // Out of silence the volume has nothing to glide from, and
+                // a track's first sample is played as it is.
+                self.gain = target;
+                if playing && self.taken == cut.at && cut.entry == Entry::TrackStart {
+                    self.fade = 1.0;
                 }
+            }
+            if playing {
                 self.fade = (self.fade + self.fade_step).min(1.0);
             }
             if self.fade > 0.0 && self.cons.occupied_len() >= self.channels {
@@ -528,8 +547,9 @@ impl RingReader {
                 releasing = true;
             }
         }
-        if starved && self.shared.armed.load(Ordering::Relaxed) {
+        if starved && armed {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            self.wanted = self.refill;
         }
         self.last_exact = !releasing && (real == 0 || (exact && unity));
         self.next_at = self.next_at.max(self.shared.now());
@@ -567,6 +587,7 @@ mod tests {
     fn maps_mono_to_stereo_device() {
         let (mut w, mut r) = ring(48000, 1, 48000, 2).unwrap();
         w.write(&[0.1, 0.2]);
+        w.finish();
         let mut out = [0.0; 4];
         r.render(&mut out);
         assert_eq!(out, [0.1, 0.1, 0.2, 0.2]);
@@ -597,12 +618,13 @@ mod tests {
     #[test]
     fn nothing_written_after_a_clear_is_lost() {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
-        w.write(&tone(0, 9_600));
+        w.write(&tone(0, 14_400));
         play(&mut r, 2_400);
         w.clear(Entry::TrackStart);
         // Written before the device asks for its next block.
         let new: Vec<f32> = (1..=4_800).flat_map(|n| [n as f32 / 1e4; 2]).collect();
         w.write(&new);
+        w.finish();
         let out = play(&mut r, 9_600);
         let at = out
             .windows(4)
@@ -616,6 +638,7 @@ mod tests {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
         w.set_volume(0.1);
         w.write(&[0.5; 960]);
+        w.finish();
         assert_eq!(play(&mut r, 1)[0], 0.05);
     }
 
@@ -671,18 +694,44 @@ mod tests {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
         // Dries up on a crest, comes back on the opposite one, and is
         // cleared once dry again.
-        w.write(&tone(0, 4_801));
-        let mut out = play(&mut r, 9_600);
-        w.write(&tone(240, 4_800));
-        out.extend(play(&mut r, 9_600));
+        w.write(&tone(0, 14_401));
+        let mut out = play(&mut r, 19_200);
+        w.write(&tone(240, 24_000));
+        out.extend(play(&mut r, 28_800));
         w.clear(Entry::MidTrack);
-        w.write(&tone(0, 4_801));
-        out.extend(play(&mut r, 4_801));
+        w.write(&tone(0, 14_401));
+        out.extend(play(&mut r, 14_401));
         w.clear(Entry::MidTrack);
         out.extend(play(&mut r, 4_800));
         let step = steepest_step(&out);
         assert!(step < 0.01, "a step of {step}");
         assert_eq!(w.diagnostics().underruns, 2);
+    }
+
+    #[test]
+    fn nothing_starts_on_a_few_milliseconds_of_audio() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        let track: Vec<f32> = (1..=48_000).flat_map(|n| [n as f32 / 1e5; 2]).collect();
+        let silence = |out: Vec<f32>| out.iter().all(|&s| s == 0.0);
+        // The rest of a packet a seek landed in.
+        w.write(&track[..2 * 97]);
+        assert!(silence(play(&mut r, 480)));
+        w.write(&track[2 * 97..2 * 14_400]);
+        assert_eq!(play(&mut r, 4_800), track[..2 * 4_800]);
+        assert_eq!(w.diagnostics().underruns, 0);
+        // A dropout takes more to end.
+        play(&mut r, 14_400);
+        assert_eq!(w.diagnostics().underruns, 1);
+        w.write(&track[..2 * 9_600]);
+        assert!(silence(play(&mut r, 4_800)));
+        w.write(&track[2 * 9_600..2 * 24_000]);
+        assert!(!silence(play(&mut r, 4_800)));
+        // The last few milliseconds of a track are not held back.
+        w.clear(Entry::TrackStart);
+        play(&mut r, 960);
+        w.write(&track[..2 * 97]);
+        w.finish();
+        assert_eq!(play(&mut r, 97), track[..2 * 97]);
     }
 
     #[test]
@@ -693,6 +742,7 @@ mod tests {
         // Loaded paused, then resumed.
         w.set_paused(true);
         w.write(&track);
+        w.finish();
         play(&mut r, 512);
         w.set_paused(false);
         assert_eq!(play(&mut r, 2_400), track);
@@ -702,6 +752,7 @@ mod tests {
         play(&mut r, 2_400);
         w.clear(Entry::TrackStart);
         w.write(&track);
+        w.finish();
         let out = play(&mut r, 4_800);
         let at = out.windows(4).position(|x| x == &track[..4]).unwrap();
         assert_eq!(&out[at..at + track.len()], &track[..]);
@@ -712,7 +763,7 @@ mod tests {
     fn silence_is_reported_once_the_fade_is_over() {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
         assert!(w.is_silent(), "nothing played yet");
-        w.write(&tone(0, 9_600));
+        w.write(&tone(0, 24_000));
         play(&mut r, 480);
         assert!(!w.is_silent());
         w.set_paused(true);
@@ -821,7 +872,7 @@ mod tests {
     #[test]
     fn latency_runs_down_between_two_blocks() {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
-        w.write(&tone(0, 9_600));
+        w.write(&tone(0, 24_000));
         assert_eq!(w.latency(), Duration::ZERO);
         r.set_latency(Duration::from_secs(60));
         play(&mut r, 4_800);

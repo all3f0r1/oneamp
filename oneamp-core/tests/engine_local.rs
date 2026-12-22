@@ -53,7 +53,7 @@ fn starts_at_a_position_without_playing_the_beginning() {
 #[test]
 fn load_paused_then_resume_and_seek_reaches_the_exact_frame() {
     let (path, src) = wav_file("seek.wav", 3, 44100, 2, 44100 * 2);
-    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(4.0));
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
     let load = rig.send(AudioCommand::Load {
         media: MediaDescriptor::file(&path),
         paused: true,
@@ -423,11 +423,11 @@ fn audible_position_tracks_what_the_device_consumed() {
     });
     rig.wait_state(T, PlayerState::Playing);
     std::thread::sleep(Duration::from_millis(800));
-    let consumed = rig.collected.lock().unwrap().len() as f64 / 2.0 / 48000.0;
+    let consumed = audible(&rig.collected.lock().unwrap()).len() as f64 / 2.0 / 48000.0;
     let snap = rig.engine.snapshot();
     let pos = snap.position.as_secs_f64();
-    // The device has consumed `consumed` s (incl. 2 ms of limiter
-    // pre-roll); the decoder is ~0.5 s+ ahead. Snapshot granularity 50 ms.
+    // The device has consumed `consumed` s; the decoder is ~0.5 s+ ahead.
+    // Snapshot granularity 50 ms.
     assert!(
         (pos - consumed).abs() < 0.08,
         "position {pos} vs consumed {consumed}"

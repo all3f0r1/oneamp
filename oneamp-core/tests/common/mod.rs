@@ -125,8 +125,8 @@ impl Rig {
         let (h, c, s) = (handle.clone(), collected.clone(), stop.clone());
         let collector = std::thread::spawn(move || {
             let mut buf = vec![0.0f32; 16384];
-            let start = Instant::now();
-            let mut consumed_secs = 0.0f64;
+            let mut last = Instant::now();
+            let mut due = 0.0f64;
             while !s.load(Ordering::Relaxed) {
                 match pace {
                     Pace::Free => {
@@ -140,18 +140,21 @@ impl Rig {
                     }
                     Pace::RealTime(factor) => {
                         std::thread::sleep(Duration::from_millis(5));
+                        // A device does not hurry to make up for a machine
+                        // that froze.
+                        due += last.elapsed().as_secs_f64().min(0.02) * factor;
+                        last = Instant::now();
                         let Some((rate, ch)) = h.format() else {
+                            due = 0.0;
                             continue;
                         };
-                        let due = start.elapsed().as_secs_f64() * factor;
-                        let frames = ((due - consumed_secs) * rate as f64) as usize;
+                        let frames = (due * f64::from(rate)) as usize;
                         let frames = frames.min(buf.len() / ch as usize);
                         if frames == 0 {
                             continue;
                         }
-                        let n = h.render(&mut buf[..frames * ch as usize]);
-                        consumed_secs += frames as f64 / rate as f64;
-                        let _ = n;
+                        h.render(&mut buf[..frames * ch as usize]);
+                        due -= frames as f64 / f64::from(rate);
                         c.lock()
                             .unwrap()
                             .extend_from_slice(&buf[..frames * ch as usize]);
