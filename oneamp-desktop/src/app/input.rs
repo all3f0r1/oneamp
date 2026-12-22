@@ -174,10 +174,8 @@ impl OneAmpApp {
                 self.mark_dirty();
             }
             MainWindowAction::SelectOutputDevice(name) => {
-                // Persist and push to the engine. The audio thread
-                // applies it on the next track load — the live Sink
-                // stays running so the user doesn't lose what they're
-                // currently playing while clicking through the menu.
+                // The engine moves the playback there at once, from the
+                // position being heard.
                 self.config.output_device_name = name.clone();
                 self.audio.send_command(AudioCommand::SetOutputDevice(name));
                 self.mark_dirty();

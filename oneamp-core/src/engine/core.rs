@@ -747,8 +747,7 @@ impl Core {
                 self.emit(AudioEvent::LoudnessUpdated(on));
             }
             SetOutputDevice(name) => {
-                self.settings.output_device = name.clone();
-                self.emit(AudioEvent::OutputDeviceUpdated(name));
+                self.set_output_device(name);
             }
             SetEqAuto(on) => {
                 self.settings.eq_auto.enabled = on;
@@ -776,6 +775,7 @@ impl Core {
             ApplySettings(s) => {
                 let s = s.sanitized();
                 let repeat_changed = s.repeat != self.settings.repeat;
+                self.set_output_device(s.output_device.clone());
                 self.settings = s;
                 if repeat_changed {
                     self.next = None;
@@ -805,6 +805,19 @@ impl Core {
             Shutdown => return false,
         }
         true
+    }
+
+    /// Playback moves to the device at once, from the audible position.
+    fn set_output_device(&mut self, name: Option<String>) {
+        if name == self.settings.output_device {
+            return;
+        }
+        self.settings.output_device = name.clone();
+        self.emit(AudioEvent::OutputDeviceUpdated(name));
+        if let Err(error) = self.reopen_output(false) {
+            let instance = self.current.as_ref().map(|m| m.instance);
+            self.emit(AudioEvent::Error { instance, error });
+        }
     }
 
     fn shown_id(&self) -> Option<MediaId> {

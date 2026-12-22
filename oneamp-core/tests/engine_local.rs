@@ -459,6 +459,35 @@ fn route_change_reopens_and_resumes_from_the_audible_frame() {
 }
 
 #[test]
+fn selecting_a_device_applies_to_what_is_playing() {
+    let p = tone_file("device.wav", 48000, 3.0);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&p),
+        paused: false,
+    });
+    rig.wait_state(T, PlayerState::Playing);
+    std::thread::sleep(Duration::from_millis(200));
+    let opened = |rig: &mut Rig| {
+        std::thread::sleep(Duration::from_millis(200));
+        while let Some(e) = rig.engine.try_recv_event() {
+            rig.events.push(e);
+        }
+        let is_open = |e: &&AudioEvent| matches!(e, AudioEvent::OutputChanged(_));
+        rig.events.iter().filter(is_open).count()
+    };
+    assert_eq!(opened(&mut rig), 1);
+    rig.send(AudioCommand::SetOutputDevice(Some("other".into())));
+    assert_eq!(opened(&mut rig), 2, "reopened on the selected device");
+    rig.send(AudioCommand::SetOutputDevice(Some("other".into())));
+    assert_eq!(opened(&mut rig), 2, "already there");
+    let snap = rig.engine.snapshot();
+    assert_eq!(snap.state, PlayerState::Playing);
+    let at = snap.position.as_secs_f64();
+    assert!((0.6..1.2).contains(&at), "goes on from {at}");
+}
+
+#[test]
 fn a_route_change_during_the_last_second_still_finishes() {
     let p = tone_file("last-second.wav", 48000, 0.8);
     let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
