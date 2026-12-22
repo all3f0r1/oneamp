@@ -84,7 +84,7 @@ impl OneAmpApp {
         c.playback.muted = self.state.volume.muted;
         c.playback.balance = self.state.volume.balance;
         c.playback.repeat_mode = self.state.repeat_mode.into();
-        c.playback.shuffle_enabled = self.state.shuffle_enabled;
+        c.playback.shuffle_enabled = self.playlist.is_shuffle_enabled();
         c.first_run = false;
         c.always_on_top = self.always_on_top;
         c.recent_files = self.recent.clone();

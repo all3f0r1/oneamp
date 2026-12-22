@@ -78,9 +78,6 @@ pub struct AppState {
 
     /// Repeat mode
     pub repeat_mode: RepeatMode,
-
-    /// Shuffle enabled
-    pub shuffle_enabled: bool,
 }
 
 impl Default for AppState {
@@ -92,7 +89,6 @@ impl Default for AppState {
             volume: VolumeState::default(),
             equalizer: EqualizerState::default(),
             repeat_mode: RepeatMode::Off,
-            shuffle_enabled: false,
         }
     }
 }
@@ -137,9 +133,6 @@ impl AppState {
             oneamp_core::AudioEvent::RepeatModeUpdated(mode) => {
                 self.repeat_mode = mode;
             }
-            oneamp_core::AudioEvent::ShuffleUpdated(enabled) => {
-                self.shuffle_enabled = enabled;
-            }
             _ => {}
         }
     }
@@ -153,11 +146,6 @@ impl AppState {
     /// Set repeat mode (state mirror; audio command is sent separately)
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
         self.repeat_mode = mode;
-    }
-
-    /// Toggle shuffle (state mirror; audio command is sent separately)
-    pub fn toggle_shuffle(&mut self) {
-        self.shuffle_enabled = !self.shuffle_enabled;
     }
 }
 
@@ -187,15 +175,5 @@ mod tests {
         let mut state = AppState::default();
         state.handle_audio_event(oneamp_core::AudioEvent::BalanceUpdated(-0.4));
         assert!((state.volume.balance + 0.4).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_handle_audio_event_shuffle() {
-        let mut state = AppState::default();
-        assert!(!state.shuffle_enabled);
-        state.handle_audio_event(oneamp_core::AudioEvent::ShuffleUpdated(true));
-        assert!(state.shuffle_enabled);
-        state.handle_audio_event(oneamp_core::AudioEvent::ShuffleUpdated(false));
-        assert!(!state.shuffle_enabled);
     }
 }

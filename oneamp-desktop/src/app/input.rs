@@ -57,9 +57,8 @@ impl OneAmpApp {
                 );
             }
             MainWindowAction::ToggleShuffle => {
-                self.state.toggle_shuffle();
-                self.audio
-                    .send_command(AudioCommand::SetShuffle(self.state.shuffle_enabled));
+                let on = !self.playlist.is_shuffle_enabled();
+                self.playlist.set_shuffle(on);
             }
             MainWindowAction::CycleRepeat => {
                 let new_mode = match self.state.repeat_mode {

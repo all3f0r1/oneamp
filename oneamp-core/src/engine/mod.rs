@@ -133,8 +133,6 @@ pub enum AudioCommand {
     SetRepeatMode(RepeatMode),
     /// At the end of the current media: stop instead of moving on.
     SetStopAfterCurrent(bool),
-    /// Acknowledged only: shuffle order is the queue owner's.
-    SetShuffle(bool),
     SetEqualizerEnabled(bool),
     SetEqualizerBand(usize, f32),
     SetEqualizerBands(Vec<f32>),
@@ -361,7 +359,6 @@ pub enum AudioEvent {
     StreamReconnected,
     StreamReconnectFailed,
     RepeatModeUpdated(RepeatMode),
-    ShuffleUpdated(bool),
     Error {
         instance: Option<PlaybackInstance>,
         error: PlayerError,

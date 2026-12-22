@@ -7,9 +7,9 @@
 //! sprawl. Keeping all of it in one place makes "where is the path
 //! that adds tracks from X?" answerable by reading a single file.
 
-use super::{AUDIO_EXTENSIONS, OneAmpApp};
+use super::{AUDIO_EXTENSIONS, OneAmpApp, track_path};
 use crate::windows::PlaylistAction;
-use oneamp_core::{AudioCommand, PlaylistEntry};
+use oneamp_core::{AudioCommand, PlaylistEntry, SortOrder};
 use std::path::{Path, PathBuf};
 
 /// Cap on recursion depth when walking a dropped or picked folder. Five
@@ -76,16 +76,7 @@ impl OneAmpApp {
             }
             PlaylistAction::SortByTitle => {
                 self.remember_for_undo();
-                // `sort_by_title()` now just delegates to
-                // `Playlist::sort_by(SortOrder::Title)`, which is the
-                // canonical sort: current track, queue, history,
-                // selection, and shift-click anchor all survive the
-                // reorder (by path). `OneAmpApp` can't be constructed in
-                // a unit test without an egui/eframe context, so that
-                // invariant is covered at the `Playlist` level instead —
-                // see `sort_by_preserves_current_queue_history_selection_and_anchor`
-                // in `oneamp-core/src/playlist.rs`.
-                self.playlist.sort_by_title();
+                self.playlist.sort_by(SortOrder::Title);
             }
             PlaylistAction::MoveTrack { from, to } => {
                 self.remember_for_undo();
@@ -262,7 +253,18 @@ impl OneAmpApp {
     /// Playback isn't touched.
     pub(super) fn undo_playlist(&mut self) {
         match self.undo.pop() {
-            Some(prev) => {
+            Some(mut prev) => {
+                // The list comes back, not the Shuffle button as it was
+                // nor the track that was playing then.
+                prev.set_shuffle(self.playlist.is_shuffle_enabled());
+                let playing = self.state.current_track.as_ref().map(track_path);
+                if let Some(i) = prev
+                    .entries()
+                    .iter()
+                    .position(|e| Some(&e.path) == playing.as_ref())
+                {
+                    prev.set_current(i);
+                }
                 self.playlist = prev;
                 self.push_toast("Undone", std::time::Duration::from_millis(1200));
             }

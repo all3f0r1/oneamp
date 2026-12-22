@@ -80,7 +80,7 @@ Events (`pollEvent(timeoutMs)`), each with a `type`: `commandCompleted`
 `error` (`instance`, `error`), `icyMetadata`, `streamReconnecting`,
 `streamReconnected`, `streamReconnectFailed`, `outputChanged`, `volume`,
 `balance`, `equalizer`, `preamp`, `eqAuto`, `replayGain`, `loudness`,
-`repeat`, `shuffle`, `outputDevice`, `eventsDropped`.
+`repeat`, `outputDevice`, `eventsDropped`.
 Errors: `{"category":"Network|Timeout|AccessExpired|AccessDenied|NotFound|ResourceChanged|InvalidResponse|Unsupported|Decode|Output|InvalidRequest|Cancelled|Internal","recoverable":bool,"message":"…"}`
 — messages never contain a credential.
 

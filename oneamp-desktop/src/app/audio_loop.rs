@@ -116,7 +116,7 @@ impl OneAmpApp {
                 self.state.playback = PlaybackState::Playing;
             }
             PlaybackState::Stopped => {
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
+                let current = self.playlist.start_entry().map(|e| e.path.clone());
                 if let Some(path) = current {
                     self.play_audio_path(path);
                 }
@@ -155,7 +155,7 @@ impl OneAmpApp {
             // play_audio_path on the current entry, which (re)issues a
             // fresh Play from position zero.
             PlaybackState::Playing | PlaybackState::Stopped => {
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
+                let current = self.playlist.start_entry().map(|e| e.path.clone());
                 if let Some(path) = current {
                     self.play_audio_path(path);
                 }
@@ -470,9 +470,6 @@ impl OneAmpApp {
     /// How `path` is being listened to, for ReplayGain Auto: album gain
     /// while an album plays in order, track gain otherwise.
     pub(super) fn listening_context_for(&self, path: &Path) -> oneamp_core::ListeningContext {
-        if self.state.shuffle_enabled {
-            return oneamp_core::ListeningContext::Mixed;
-        }
         self.playlist
             .entries()
             .iter()
@@ -485,14 +482,10 @@ impl OneAmpApp {
     /// Keep the engine's "next media" in step with the playlist. The
     /// engine prepares it ahead of time and joins it gaplessly (or
     /// crossfades) on its own; this only says *what* comes next. No next
-    /// under shuffle (the playlist rolls at advance time), for a
-    /// one-track playlist, or at the end with Repeat off — the engine
-    /// then finishes and `Finished` decides.
+    /// at the end with Repeat off — the engine then finishes and
+    /// `Finished` decides.
     pub(super) fn sync_next(&mut self) {
-        let wanted = if self.state.shuffle_enabled
-            || self.playlist.entries().len() < 2
-            || self.repeat_off_at_end()
-        {
+        let wanted = if self.repeat_off_at_end() {
             None
         } else {
             self.playlist

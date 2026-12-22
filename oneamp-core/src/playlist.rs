@@ -313,38 +313,33 @@ pub struct Playlist {
     entries: Vec<PlaylistEntry>,
     /// Current playing index
     current_index: Option<usize>,
-    /// Shuffle state. Skipped from serialization — the desktop owns the
-    /// authoritative shuffle flag in `AppConfig.playback.shuffle_enabled`
-    /// and pushes it to the audio engine via `AudioCommand::SetShuffle`.
-    /// The `Playlist`'s own shuffle bookkeeping is left in place for the
-    /// `next_track`/`previous_track` API surface but no longer round-trips
-    /// through `playlist.json`, which kept a stale duplicate before.
+    /// Shuffle on/off. Not saved with the list: the host keeps the setting
+    /// and applies it with [`Playlist::set_shuffle`].
     #[serde(skip)]
     shuffle_enabled: bool,
+    /// The current shuffle pass: every entry once, in playing order. Empty
+    /// while shuffle is off.
     #[serde(skip)]
     shuffle_order: Vec<usize>,
-    #[serde(skip)]
+    #[serde(skip, default = "random_seed")]
     shuffle_seed: u64,
-    /// Explicit "play next" queue (Winamp's jump-to-file queue). Holds entry
-    /// indices in the order the user requested. When non-empty, `next_entry`
-    /// pops the FRONT and makes it current, bypassing both sequential and
-    /// shuffle order. Skipped from serialization — the queue is transient
-    /// session state, like selection.
-    ///
-    /// Identity strategy: entries are referenced by their *index* into
-    /// `entries`. Because indices shift when the playlist mutates, the queue
-    /// is re-mapped on every structural change (removal/sort) exactly the
-    /// same way `selected` and `last_clicked` already are — entries above a
-    /// removed index shift down by 1, the removed entry drops out. This keeps
-    /// the queue pointing at the same logical tracks across mutation without
-    /// the overhead of storing/looking up paths.
+    /// Entries left behind in the current shuffle pass, however they came
+    /// to play (in order, queued, picked by hand). Never holds the current
+    /// one.
+    #[serde(skip)]
+    played: BTreeSet<usize>,
+    /// Where playback goes on when the current entry was removed from the
+    /// list: the index of the one that took its place.
+    #[serde(skip)]
+    resume_at: usize,
+    /// Explicit "play next" queue (Winamp's jump-to-file queue), in the
+    /// order the user asked. Goes before sequential and shuffle order.
+    /// Entries are referenced by index, like every field here, and follow
+    /// the same track through edits (see [`Playlist::remap`]).
     #[serde(skip)]
     queue: Vec<usize>,
-    /// Played-history stack of entry indices, most-recent last. Drives true
-    /// back-navigation in shuffle mode (`previous_entry` pops this) and
-    /// anti-repeat at the reshuffle/loop boundary. Capped to bound memory
-    /// (see [`Playlist::HISTORY_CAP`]). Re-mapped on mutation just like the
-    /// queue. Skipped from serialization — transient session state.
+    /// Entries left behind, most recent last: what "previous" goes back to
+    /// in shuffle. Capped to [`Playlist::HISTORY_CAP`].
     #[serde(skip)]
     history: Vec<usize>,
     /// UI selection (multi-select). Skipped from serialization — selection
@@ -372,7 +367,9 @@ impl Playlist {
             current_index: None,
             shuffle_enabled: false,
             shuffle_order: Vec::new(),
-            shuffle_seed: 0,
+            shuffle_seed: random_seed(),
+            played: BTreeSet::new(),
+            resume_at: 0,
             queue: Vec::new(),
             history: Vec::new(),
             selected: BTreeSet::new(),
@@ -380,10 +377,7 @@ impl Playlist {
         }
     }
 
-    /// Upper bound on the played-history stack. Bounds memory on very long
-    /// listening sessions while leaving plenty of room for realistic
-    /// back-navigation. We never grow past `min(entries.len().max(1), CAP)`,
-    /// dropping the oldest entry when full.
+    /// Bounds the memory "previous" takes on very long listening sessions.
     const HISTORY_CAP: usize = 1000;
 
     /// Add a file path as a new entry, dedup'd on path. Auto-loads metadata
@@ -429,56 +423,29 @@ impl Playlist {
         }
     }
 
-    /// Remove the entry at `index`, fixing up the selection set (entries
-    /// above `index` shift down by 1) and the shift-anchor. Out-of-range
-    /// indices are no-ops.
+    /// Remove the entry at `index`. When it is the current one, nothing is
+    /// current any more and playback goes on with the entry that took its
+    /// place. Out-of-range indices are no-ops.
     pub fn remove_track(&mut self, index: usize) {
         if index >= self.entries.len() {
             return;
         }
         self.entries.remove(index);
-
-        if let Some(current) = self.current_index {
-            if current == index {
-                self.current_index = if index < self.entries.len() {
-                    Some(index)
-                } else if !self.entries.is_empty() {
-                    Some(0)
-                } else {
-                    None
-                };
-            } else if current > index {
-                self.current_index = Some(current - 1);
-            }
+        if self.current_index == Some(index) {
+            self.resume_at = index;
+        } else if self.resume_at > index {
+            self.resume_at -= 1;
         }
-
-        self.selected.remove(&index);
-        self.selected = self
-            .selected
-            .iter()
-            .map(|&i| if i > index { i - 1 } else { i })
-            .collect();
-        if let Some(anchor) = self.last_clicked {
-            self.last_clicked = match anchor {
-                a if a == index => None,
-                a if a > index => Some(a - 1),
-                a => Some(a),
-            };
-        }
-
-        self.remap_after_removal(index);
-
-        if self.shuffle_enabled {
-            self.regenerate_shuffle();
-        }
+        self.remap(|i| match i.cmp(&index) {
+            std::cmp::Ordering::Less => Some(i),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(i - 1),
+        });
     }
 
     /// Move the entry at `from` to position `to`, sliding the entries in
-    /// between over by one. Backs playlist drag-reorder. Every stable
-    /// index reference (`current_index`, the selection set, the
-    /// shift-anchor, and the queue / history stacks) is remapped so they
-    /// keep pointing at the same logical tracks after the shuffle.
-    /// Out-of-range indices and `from == to` are no-ops.
+    /// between over by one. Backs playlist drag-reorder. Out-of-range
+    /// indices and `from == to` are no-ops.
     pub fn move_entry(&mut self, from: usize, to: usize) {
         let len = self.entries.len();
         if from >= len || to >= len || from == to {
@@ -486,197 +453,129 @@ impl Playlist {
         }
         let entry = self.entries.remove(from);
         self.entries.insert(to, entry);
-
-        // Map an old index onto its post-move slot. The moved entry lands
-        // on `to`; everything strictly between the old and new positions
-        // slides one step toward the vacated slot.
-        let remap = move |i: usize| -> usize {
-            if i == from {
+        self.remap(|i| {
+            Some(if i == from {
                 to
-            } else if from < to {
-                if i > from && i <= to { i - 1 } else { i }
-            } else if i >= to && i < from {
+            } else if from < i && i <= to {
+                i - 1
+            } else if to <= i && i < from {
                 i + 1
             } else {
                 i
-            }
-        };
+            })
+        });
+    }
 
-        self.current_index = self.current_index.map(remap);
-        self.last_clicked = self.last_clicked.map(remap);
-        self.selected = self.selected.iter().map(|&i| remap(i)).collect();
-        for i in self.queue.iter_mut() {
-            *i = remap(*i);
+    /// Make every reference to an entry follow it after an edit. `f` maps
+    /// an old index to the new one, or to `None` when the entry is gone.
+    fn remap(&mut self, f: impl Fn(usize) -> Option<usize>) {
+        self.current_index = self.current_index.and_then(&f);
+        self.last_clicked = self.last_clicked.and_then(&f);
+        for list in [&mut self.queue, &mut self.history, &mut self.shuffle_order] {
+            *list = list.iter().filter_map(|&i| f(i)).collect();
         }
-        for i in self.history.iter_mut() {
-            *i = remap(*i);
-        }
-
-        if self.shuffle_enabled {
-            self.regenerate_shuffle();
+        for set in [&mut self.selected, &mut self.played] {
+            *set = set.iter().filter_map(|&i| f(i)).collect();
         }
     }
 
-    /// Drop `index` from the queue and history and shift any surviving
-    /// references above it down by one, keeping both stacks pointing at the
-    /// same logical tracks after an entry is removed from `entries`.
-    fn remap_after_removal(&mut self, index: usize) {
-        self.queue.retain(|&i| i != index);
-        for i in self.queue.iter_mut() {
-            if *i > index {
-                *i -= 1;
-            }
-        }
-        self.history.retain(|&i| i != index);
-        for i in self.history.iter_mut() {
-            if *i > index {
-                *i -= 1;
-            }
-        }
-    }
-
-    /// Push the just-played `index` onto the history stack (most-recent
-    /// last), collapsing an immediate duplicate and capping the depth.
-    fn record_history(&mut self, index: usize) {
-        if self.history.last() == Some(&index) {
+    /// The current entry is being left for another one.
+    fn leave_current(&mut self) {
+        let Some(current) = self.current_index else {
             return;
-        }
-        self.history.push(index);
-        let cap = Self::HISTORY_CAP.min(self.entries.len().max(1));
-        while self.history.len() > cap {
-            self.history.remove(0);
+        };
+        self.played.insert(current);
+        if self.history.last() != Some(&current) {
+            if self.history.len() == Self::HISTORY_CAP {
+                self.history.remove(0);
+            }
+            self.history.push(current);
         }
     }
 
-    /// Mutating advance to the next track. None when the playlist is empty.
-    ///
-    /// Priority order:
-    /// 1. **Queue** — if the "play next" queue is non-empty, pop its FRONT
-    ///    and make it current, bypassing both sequential and shuffle order.
-    /// 2. **Shuffle** — pick the next track from the shuffle order, biasing
-    ///    away from recently-played tracks (anti-repeat) until the pool is
-    ///    exhausted, at which point it reshuffles and wraps.
-    /// 3. **Sequential** — linear advance with wrap-around to index 0.
-    ///
-    /// Whatever becomes current is recorded in the played-history stack so
-    /// `previous_entry` (in shuffle) and anti-repeat both see it.
+    /// Advance to the next track and return it. `None` when the playlist
+    /// is empty. In order of priority: the "play next" queue, the shuffle
+    /// pass, the list order. Past the last one it starts over; ask
+    /// [`Playlist::at_end`] first to stop there instead.
     pub fn next_entry(&mut self) -> Option<&PlaylistEntry> {
-        if self.entries.is_empty() {
-            return None;
-        }
-
-        // The track we're leaving belongs in history before we advance.
-        if let Some(current) = self.current_index {
-            self.record_history(current);
-        }
-
-        // 1. Queue takes absolute priority.
-        if !self.queue.is_empty() {
-            let next = self.queue.remove(0);
-            self.current_index = Some(next);
-            self.record_history(next);
-            return self.entries.get(next);
-        }
-
-        let next = if self.shuffle_enabled {
-            self.next_shuffle_index()
-        } else {
-            match self.current_index {
-                Some(current) => (current + 1) % self.entries.len(),
-                None => 0,
+        let step = self.next_step()?;
+        self.leave_current();
+        let next = match step {
+            Step::Queued(i) => {
+                self.queue.remove(0);
+                i
+            }
+            Step::Go(i) => i,
+            Step::NewPass { seed, first } => {
+                self.start_pass(seed);
+                first
             }
         };
-
+        self.played.remove(&next);
         self.current_index = Some(next);
-        self.record_history(next);
         self.entries.get(next)
     }
 
-    /// Pick the next shuffle index with anti-repeat. Walks the shuffle order
-    /// forward from the current track and skips entries that appear in the
-    /// recent history, so freshly-played tracks don't recur until the pool
-    /// is drained. When every candidate has been played recently (pool
-    /// exhausted) we reshuffle deterministically (advancing the seed) and
-    /// return the new first entry — the loop/reshuffle boundary.
-    fn next_shuffle_index(&mut self) -> usize {
+    /// What [`Playlist::next_entry`] would do. The one place that decides
+    /// what comes next: gapless playback prepares the track ahead of time,
+    /// so the answer must not change when the time comes.
+    fn next_step(&self) -> Option<Step> {
         let len = self.entries.len();
-        if self.shuffle_order.len() != len {
-            self.regenerate_shuffle();
-        }
-        let pos = self
-            .current_index
-            .and_then(|c| self.shuffle_order.iter().position(|&i| i == c))
-            .unwrap_or(0);
-
-        // Scan the remainder of the shuffle order for an unplayed track.
-        for step in 1..self.shuffle_order.len() {
-            let cand = self.shuffle_order[(pos + step) % self.shuffle_order.len()];
-            if !self.history.contains(&cand) {
-                return cand;
-            }
-        }
-
-        // Pool exhausted: reshuffle for a fresh pass and clear stale history
-        // so the next cycle has room to avoid repeats again. Advance the
-        // seed so the new order differs from the old one yet stays
-        // deterministic for a given starting seed.
-        self.shuffle_seed = self
-            .shuffle_seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.regenerate_shuffle();
-        self.history.clear();
-        self.shuffle_order.first().copied().unwrap_or(0)
-    }
-
-    /// True when `next_entry` would start a new pass instead of moving
-    /// on: nothing queued and the current track is the last one — the
-    /// final row in sequential order, or in shuffle the last track the
-    /// anti-repeat pool had left. With Repeat off this is where playback
-    /// stops rather than wrapping.
-    ///
-    /// ponytail: shuffle on a playlist longer than `HISTORY_CAP` never
-    /// reports the end (the capped history can't cover every track);
-    /// needs a per-pass played set if that matters.
-    pub fn at_end(&self) -> bool {
-        let Some(current) = self.current_index else {
-            return false;
-        };
-        if !self.queue.is_empty() {
-            return false;
-        }
-        if !self.shuffle_enabled {
-            return current + 1 >= self.entries.len();
-        }
-        self.shuffle_order.len() == self.entries.len()
-            && self
-                .shuffle_order
-                .iter()
-                .all(|i| *i == current || self.history.contains(i))
-    }
-
-    /// Index that `next_entry` would advance to, without mutating state.
-    /// Used by gapless preload to prefetch the upcoming track — it MUST
-    /// mirror `next_entry`'s priority order (queue, then shuffle, then
-    /// sequential), or the track gapless-preloads can diverge from the
-    /// one `next_entry` actually swaps to on transition.
-    pub fn peek_next_index(&self) -> Option<usize> {
-        if self.entries.is_empty() {
+        if len == 0 {
             return None;
         }
-
-        // 1. Queue takes absolute priority, same as `next_entry`.
-        if let Some(&next) = self.queue.first() {
-            return Some(next);
+        if let Some(&i) = self.queue.first() {
+            return Some(Step::Queued(i));
         }
+        if !self.shuffle_enabled {
+            let i = self.current_index.map_or(self.resume_at, |c| c + 1);
+            return Some(Step::Go(if i < len { i } else { 0 }));
+        }
+        if let Some(i) = self.unplayed_in_pass() {
+            return Some(Step::Go(i));
+        }
+        // A new pass must not open with the track that closes this one.
+        let seed = next_seed(self.shuffle_seed);
+        let first = shuffled(len, seed)
+            .into_iter()
+            .find(|&i| Some(i) != self.current_index)
+            .unwrap_or(0);
+        Some(Step::NewPass { seed, first })
+    }
 
+    /// Next entry of the shuffle pass that hasn't played yet: onwards from
+    /// the current one, then what was jumped over.
+    fn unplayed_in_pass(&self) -> Option<usize> {
+        let order = &self.shuffle_order;
+        let start = self
+            .current_index
+            .and_then(|c| order.iter().position(|&i| i == c))
+            .map_or(0, |p| p + 1);
+        order[start..]
+            .iter()
+            .chain(&order[..start])
+            .copied()
+            .find(|i| Some(*i) != self.current_index && !self.played.contains(i))
+    }
+
+    /// True when [`Playlist::next_entry`] would start over instead of
+    /// moving on: nothing queued, and the current track is the last of the
+    /// list or of the shuffle pass. With Repeat off this is where playback
+    /// stops.
+    pub fn at_end(&self) -> bool {
+        if self.entries.is_empty() || !self.queue.is_empty() {
+            return false;
+        }
         if self.shuffle_enabled {
-            return Some(self.peek_next_shuffle_index());
+            return self.unplayed_in_pass().is_none();
         }
+        self.current_index.map_or(self.resume_at, |c| c + 1) >= self.entries.len()
+    }
 
-        Some(match self.current_index {
-            Some(current) => (current + 1) % self.entries.len(),
-            None => 0,
+    /// Index [`Playlist::next_entry`] would advance to.
+    pub fn peek_next_index(&self) -> Option<usize> {
+        self.next_step().map(|step| match step {
+            Step::Queued(i) | Step::Go(i) | Step::NewPass { first: i, .. } => i,
         })
     }
 
@@ -703,90 +602,30 @@ impl Playlist {
         if together { Album } else { Mixed }
     }
 
-    /// Non-mutating version of `next_shuffle_index` for `peek_next_index`.
-    /// Unlike the mutating version, this never reshuffles or advances the
-    /// seed — a peek must not have side effects. When the anti-repeat pool
-    /// is exhausted (every candidate played recently), it reports what the
-    /// reshuffle's first pick *would* currently be, without committing to
-    /// it, since the real reshuffle only happens inside `next_entry`.
-    fn peek_next_shuffle_index(&self) -> usize {
-        let len = self.entries.len();
-        if self.shuffle_order.len() != len {
-            // Order is stale relative to the playlist; without mutating we
-            // can't regenerate it, so fall back to the current shuffle
-            // order's first unplayed entry, or index 0.
-            return self
-                .shuffle_order
-                .iter()
-                .find(|i| !self.history.contains(i))
-                .copied()
-                .or_else(|| self.shuffle_order.first().copied())
-                .unwrap_or(0);
-        }
-        let pos = self
-            .current_index
-            .and_then(|c| self.shuffle_order.iter().position(|&i| i == c))
-            .unwrap_or(0);
-
-        for step in 1..self.shuffle_order.len() {
-            let cand = self.shuffle_order[(pos + step) % self.shuffle_order.len()];
-            if !self.history.contains(&cand) {
-                return cand;
-            }
-        }
-
-        self.shuffle_order.first().copied().unwrap_or(0)
-    }
-
-    /// Mutating retreat to the previous track.
-    ///
-    /// In **shuffle** mode this walks BACK through the actual played history
-    /// (popping the history stack), so "previous" truly undoes the last
-    /// jump instead of picking another random track — matching Winamp. When
-    /// the history is exhausted it falls back to the shuffle-order neighbour.
-    ///
-    /// In **sequential** mode it's a plain linear retreat with wrap-around
-    /// (mirror of `next_entry`).
+    /// Go back to the previous track. In shuffle that is the one heard
+    /// before, as in Winamp, and [`Playlist::next_entry`] then returns to
+    /// the track this one leaves. In list order it is the one above, the
+    /// last one when at the top.
     pub fn previous_entry(&mut self) -> Option<&PlaylistEntry> {
-        if self.entries.is_empty() {
+        let len = self.entries.len();
+        if len == 0 {
             return None;
         }
-
-        if self.shuffle_enabled {
-            // history layout: [..older, prev, current]. Drop `current`, then
-            // the new tail is the track to go back to.
-            if self.history.last() == self.current_index.as_ref() {
-                self.history.pop();
-            }
-            if let Some(&prev) = self.history.last() {
-                self.current_index = Some(prev);
-                return self.entries.get(prev);
-            }
-            // No recorded history: fall back to the shuffle-order neighbour.
-            let pos = self
-                .current_index
-                .and_then(|c| self.shuffle_order.iter().position(|&i| i == c))
-                .unwrap_or(0);
-            let prev = if pos == 0 {
-                self.shuffle_order.len().saturating_sub(1)
-            } else {
-                pos - 1
-            };
-            let idx = self.shuffle_order.get(prev).copied().unwrap_or(0);
-            self.current_index = Some(idx);
-            return self.entries.get(idx);
-        }
-
-        let prev = match self.current_index {
-            Some(current) => {
-                if current == 0 {
-                    self.entries.len() - 1
-                } else {
-                    current - 1
-                }
-            }
-            None => self.entries.len() - 1,
+        let current = self.current_index;
+        let before = |i: usize| if i == 0 { len - 1 } else { i - 1 };
+        let prev = if self.shuffle_enabled {
+            std::iter::from_fn(|| self.history.pop())
+                .find(|&i| Some(i) != current)
+                .unwrap_or_else(|| {
+                    let order = &self.shuffle_order;
+                    let pos = current.and_then(|c| order.iter().position(|&i| i == c));
+                    order[before(pos.unwrap_or(0))]
+                })
+        } else {
+            self.leave_current();
+            before(current.unwrap_or(self.resume_at))
         };
+        self.played.remove(&prev);
         self.current_index = Some(prev);
         self.entries.get(prev)
     }
@@ -794,9 +633,8 @@ impl Playlist {
     // ---- Play queue ("play next") ------------------------------------
     //
     // The queue is an explicit, ordered list of entries the user wants
-    // played next, independent of sequential/shuffle order. Entries are
-    // referenced by index and re-mapped on playlist mutation (see the
-    // `queue` field docs). `next_entry` drains the FRONT of the queue.
+    // played next, independent of sequential/shuffle order. `next_entry`
+    // drains the FRONT of the queue.
 
     /// Append the entry at `index` to the play queue. Out-of-bounds indices
     /// are ignored; an already-queued entry is left untouched (no dups).
@@ -932,38 +770,22 @@ impl Playlist {
     /// Set the currently playing track by index. Out-of-range indices are
     /// silently ignored.
     pub fn set_current(&mut self, index: usize) {
-        if index < self.entries.len() {
-            self.current_index = Some(index);
+        if index >= self.entries.len() || self.current_index == Some(index) {
+            return;
         }
+        self.leave_current();
+        self.played.remove(&index);
+        self.current_index = Some(index);
     }
 
-    /// MISC → SORT (by title, case-insensitive). Thin delegate to the
-    /// canonical [`sort_by`](Self::sort_by) so the UI's `SortByTitle`
-    /// action goes through the one sort path that preserves *every*
-    /// index-backed pointer — currently-playing track, queue, history,
-    /// multi-selection and the shift-click anchor — by track identity.
-    /// It must never diverge from `sort_by`; do not reimplement here.
-    pub fn sort_by_title(&mut self) {
-        self.sort_by(SortOrder::Title);
-    }
-
-    /// Snapshot the entry paths a list of indices currently points at, used
-    /// to re-anchor the queue/history across a reorder (sort) where indices
-    /// alone would no longer be meaningful.
-    fn indices_to_paths(&self, indices: &[usize]) -> Vec<PathBuf> {
-        indices
-            .iter()
-            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
-            .collect()
-    }
-
-    /// Re-resolve a list of paths back to indices after the entry order has
-    /// changed. Paths no longer present are dropped.
-    fn paths_to_indices(&self, paths: &[PathBuf]) -> Vec<usize> {
-        paths
-            .iter()
-            .filter_map(|p| self.entries.iter().position(|e| &e.path == p))
-            .collect()
+    /// The entry Play starts: the current one, else what comes next (the
+    /// current one was removed, or nothing was ever played). It becomes
+    /// current.
+    pub fn start_entry(&mut self) -> Option<&PlaylistEntry> {
+        if self.current_index.is_none() {
+            return self.next_entry();
+        }
+        self.current_entry()
     }
 
     /// Add an entry to the playlist
@@ -986,7 +808,9 @@ impl Playlist {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.current_index = None;
+        self.resume_at = 0;
         self.shuffle_order.clear();
+        self.played.clear();
         self.queue.clear();
         self.history.clear();
         self.selected.clear();
@@ -1026,28 +850,19 @@ impl Playlist {
         self.current_index
     }
 
-    /// Set current index
-    pub fn set_current_index(&mut self, index: Option<usize>) {
-        if let Some(idx) = index {
-            if idx < self.entries.len() {
-                self.current_index = Some(idx);
-            }
-        } else {
-            self.current_index = None;
-        }
-    }
-
     /// Get current entry
     pub fn current_entry(&self) -> Option<&PlaylistEntry> {
         self.current_index.and_then(|idx| self.entries.get(idx))
     }
 
-    /// Enable or disable shuffle
+    /// Enable or disable shuffle. Turning it on starts a new pass, in an
+    /// order of its own, from the current track.
     pub fn set_shuffle(&mut self, enabled: bool) {
-        self.shuffle_enabled = enabled;
-        if enabled {
-            self.regenerate_shuffle();
+        if enabled == self.shuffle_enabled {
+            return;
         }
+        self.shuffle_enabled = enabled;
+        self.start_pass(next_seed(self.shuffle_seed));
     }
 
     /// Check if shuffle is enabled
@@ -1055,165 +870,60 @@ impl Playlist {
         self.shuffle_enabled
     }
 
-    /// Set shuffle seed for reproducibility
+    /// Start a shuffle pass in the order `seed` gives, for a reproducible
+    /// one. Every playlist otherwise begins with a random seed.
     pub fn set_shuffle_seed(&mut self, seed: u64) {
+        self.start_pass(seed);
+    }
+
+    fn start_pass(&mut self, seed: u64) {
         self.shuffle_seed = seed;
-        if self.shuffle_enabled {
-            self.regenerate_shuffle();
-        }
+        self.played.clear();
+        self.regenerate_shuffle();
     }
 
-    /// Regenerate shuffle order
+    /// Deal the order again, for a list that has just grown. What was
+    /// already played in this pass stays played.
     fn regenerate_shuffle(&mut self) {
-        let len = self.entries.len();
-        if len == 0 {
-            self.shuffle_order.clear();
-            return;
-        }
-
-        // Create indices
-        let mut indices: Vec<usize> = (0..len).collect();
-
-        // Simple Fisher-Yates shuffle with seed
-        let mut seed = self.shuffle_seed;
-        for i in (1..len).rev() {
-            // Simple LCG for pseudo-random numbers
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let j = (seed as usize) % (i + 1);
-            indices.swap(i, j);
-        }
-
-        self.shuffle_order = indices;
-    }
-
-    /// Get next track index (considering shuffle and repeat)
-    pub fn next_index(&self, repeat_all: bool) -> Option<usize> {
-        let current = self.current_index?;
-        let len = self.entries.len();
-
-        if len == 0 {
-            return None;
-        }
-
-        if self.shuffle_enabled {
-            // Find current position in shuffle order
-            let shuffle_pos = self.shuffle_order.iter().position(|&idx| idx == current)?;
-            let next_shuffle_pos = shuffle_pos + 1;
-
-            if next_shuffle_pos < self.shuffle_order.len() {
-                Some(self.shuffle_order[next_shuffle_pos])
-            } else if repeat_all {
-                // Wrap around to beginning
-                self.shuffle_order.first().copied()
-            } else {
-                None
-            }
+        self.shuffle_order = if self.shuffle_enabled {
+            shuffled(self.entries.len(), self.shuffle_seed)
         } else {
-            // Sequential playback
-            let next = current + 1;
-            if next < len {
-                Some(next)
-            } else if repeat_all {
-                Some(0)
-            } else {
-                None
-            }
-        }
+            Vec::new()
+        };
     }
 
-    /// Get previous track index (considering shuffle)
-    pub fn previous_index(&self) -> Option<usize> {
-        let current = self.current_index?;
-
-        if self.shuffle_enabled {
-            // Find current position in shuffle order
-            let shuffle_pos = self.shuffle_order.iter().position(|&idx| idx == current)?;
-
-            if shuffle_pos > 0 {
-                Some(self.shuffle_order[shuffle_pos - 1])
-            } else {
-                // Wrap to end
-                self.shuffle_order.last().copied()
-            }
-        } else {
-            // Sequential playback
-            if current > 0 {
-                Some(current - 1)
-            } else {
-                // Wrap to end
-                Some(self.entries.len().saturating_sub(1))
-            }
-        }
-    }
-
-    /// Sort playlist by specified order
+    /// Sort the entries. The current track, the queue, the history and the
+    /// selection stay on the same tracks.
     pub fn sort_by(&mut self, order: SortOrder) {
-        let current_path = self
-            .current_index
-            .and_then(|i| self.entries.get(i))
-            .map(|e| e.path.clone());
-        let queue_paths = self.indices_to_paths(&self.queue);
-        let history_paths = self.indices_to_paths(&self.history);
-        let selected_paths: Vec<PathBuf> = self
-            .selected
-            .iter()
-            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
-            .collect();
-        let last_clicked_path = self
-            .last_clicked
-            .and_then(|i| self.entries.get(i))
-            .map(|e| e.path.clone());
-
+        let lower = |s: &Option<String>| s.as_deref().unwrap_or_default().to_lowercase();
+        let e = &self.entries;
+        let path = |i: usize| e[i].path.clone();
+        // New position → old index.
+        let mut from: Vec<usize> = (0..e.len()).collect();
         match order {
             SortOrder::Title => {
-                self.entries.sort_by(|a, b| {
-                    a.display_name()
-                        .to_lowercase()
-                        .cmp(&b.display_name().to_lowercase())
-                        .then_with(|| a.path.cmp(&b.path))
-                });
+                from.sort_by_cached_key(|&i| (e[i].display_name().to_lowercase(), path(i)));
             }
-            SortOrder::Artist => {
-                self.entries.sort_by(|a, b| {
-                    let a_artist = a.artist.as_deref().unwrap_or("").to_lowercase();
-                    let b_artist = b.artist.as_deref().unwrap_or("").to_lowercase();
-                    a_artist.cmp(&b_artist).then_with(|| a.path.cmp(&b.path))
-                });
-            }
-            SortOrder::Album => {
-                self.entries.sort_by(|a, b| {
-                    let a_album = a.album.as_deref().unwrap_or("").to_lowercase();
-                    let b_album = b.album.as_deref().unwrap_or("").to_lowercase();
-                    a_album.cmp(&b_album).then_with(|| a.path.cmp(&b.path))
-                });
-            }
-            SortOrder::Path => {
-                self.entries.sort_by(|a, b| a.path.cmp(&b.path));
-            }
-            SortOrder::Duration => {
-                self.entries.sort_by(|a, b| {
-                    let a_dur = a.duration.unwrap_or(0.0);
-                    let b_dur = b.duration.unwrap_or(0.0);
-                    a_dur
-                        .partial_cmp(&b_dur)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.path.cmp(&b.path))
-                });
-            }
+            SortOrder::Artist => from.sort_by_cached_key(|&i| (lower(&e[i].artist), path(i))),
+            SortOrder::Album => from.sort_by_cached_key(|&i| (lower(&e[i].album), path(i))),
+            SortOrder::Path => from.sort_by(|&a, &b| e[a].path.cmp(&e[b].path)),
+            SortOrder::Duration => from.sort_by(|&a, &b| {
+                let secs = |i: usize| e[i].duration.unwrap_or(0.0);
+                secs(a)
+                    .total_cmp(&secs(b))
+                    .then_with(|| e[a].path.cmp(&e[b].path))
+            }),
         }
-
-        if let Some(path) = current_path {
-            self.current_index = self.entries.iter().position(|e| e.path == path);
+        // Old index → new position.
+        let mut to = vec![0; from.len()];
+        for (new, &old) in from.iter().enumerate() {
+            to[old] = new;
         }
-        self.queue = self.paths_to_indices(&queue_paths);
-        self.history = self.paths_to_indices(&history_paths);
-        self.selected = self.paths_to_indices(&selected_paths).into_iter().collect();
-        self.last_clicked =
-            last_clicked_path.and_then(|path| self.entries.iter().position(|e| e.path == path));
-
-        if self.shuffle_enabled {
-            self.regenerate_shuffle();
-        }
+        let mut sorted: Vec<(usize, PlaylistEntry)> =
+            to.iter().copied().zip(self.entries.drain(..)).collect();
+        sorted.sort_by_key(|&(new, _)| new);
+        self.entries = sorted.into_iter().map(|(_, entry)| entry).collect();
+        self.remap(|i| Some(to[i]));
     }
 
     /// Search entries by query (searches title, artist, album)
@@ -1427,6 +1137,44 @@ impl Playlist {
     }
 }
 
+/// What advancing to the next track does.
+enum Step {
+    /// Take the head of the "play next" queue.
+    Queued(usize),
+    Go(usize),
+    /// The shuffle pass is over: deal a new one and start with `first`.
+    NewPass {
+        seed: u64,
+        first: usize,
+    },
+}
+
+/// Every index below `len` once, in the order `seed` gives (Fisher-Yates
+/// with the SplitMix64 generator).
+fn shuffled(len: usize, mut seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    for i in (1..len).rev() {
+        seed = next_seed(seed);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        order.swap(i, (z % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
+/// SplitMix64's step from one state to the next.
+fn next_seed(seed: u64) -> u64 {
+    seed.wrapping_add(0x9E37_79B9_7F4A_7C15)
+}
+
+/// A seed no other run has: std's hasher keys come from the system.
+fn random_seed() -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::RandomState::new().hash_one(())
+}
+
 /// Two entries of one album: same album tag (trimmed, case-insensitive)
 /// and either the same folder or the same artist.
 fn same_album(a: &PlaylistEntry, b: &PlaylistEntry) -> bool {
@@ -1581,22 +1329,23 @@ mod tests {
     }
 
     #[test]
-    fn test_next_previous() {
-        let mut playlist = Playlist::new("Test".to_string());
-
-        for i in 0..5 {
-            playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
+    fn next_and_previous_follow_the_list_and_wrap() {
+        let mut p = playlist_of(3);
+        let mut go = |forward: bool| {
+            let e = if forward {
+                p.next_entry()
+            } else {
+                p.previous_entry()
+            };
+            e.unwrap().path.clone().into_os_string()
+        };
+        // Nothing played yet: the list starts at its first entry.
+        for want in ["0.mp3", "1.mp3", "2.mp3", "0.mp3"] {
+            assert_eq!(go(true), want);
         }
-
-        playlist.set_current_index(Some(0));
-
-        // Test sequential next
-        assert_eq!(playlist.next_index(false), Some(1));
-        playlist.set_current_index(Some(1));
-        assert_eq!(playlist.next_index(false), Some(2));
-
-        // Test previous
-        assert_eq!(playlist.previous_index(), Some(0));
+        for want in ["2.mp3", "1.mp3", "0.mp3"] {
+            assert_eq!(go(false), want);
+        }
     }
 
     #[test]
@@ -1606,9 +1355,9 @@ mod tests {
         for i in 0..3 {
             playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
         }
-        playlist.set_current_index(Some(1));
+        playlist.set_current(1);
         assert!(!playlist.at_end());
-        playlist.set_current_index(Some(2));
+        playlist.set_current(2);
         assert!(playlist.at_end());
         // A queued track still has to play.
         playlist.queue_track(0);
@@ -1622,7 +1371,7 @@ mod tests {
             playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
         }
         playlist.set_shuffle(true);
-        playlist.set_current_index(Some(0));
+        playlist.set_current(0);
         let mut played = vec![0];
         while !playlist.at_end() {
             playlist.next_entry();
@@ -1639,7 +1388,7 @@ mod tests {
         for i in 0..5 {
             playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
         }
-        playlist.set_current_index(Some(1));
+        playlist.set_current(1);
 
         let peeked = playlist.peek_next_index();
         playlist.next_entry();
@@ -1654,7 +1403,7 @@ mod tests {
         for i in 0..5 {
             playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
         }
-        playlist.set_current_index(Some(0));
+        playlist.set_current(0);
         // Queue index 4 to play next — sequential order would say 1.
         playlist.queue_track(4);
 
@@ -1666,25 +1415,123 @@ mod tests {
         assert_eq!(peeked, advanced, "gapless preload must match next_entry");
     }
 
+    /// Gapless playback prepares the peeked track, so the peek must hold
+    /// through whole passes and across the join between two of them.
     #[test]
-    fn peek_next_index_matches_next_entry_shuffle() {
-        let mut playlist = Playlist::new("Test".to_string());
-        for i in 0..8 {
-            playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
+    fn shuffle_plays_every_track_once_per_pass_and_the_peek_is_right() {
+        for (len, passes) in [(1, 3), (2, 5), (8, 5), (1500, 1)] {
+            let mut p = playlist_of(len);
+            p.set_shuffle(true);
+            p.set_current(0);
+            let mut orders = Vec::new();
+            for _ in 0..passes {
+                let mut pass = vec![p.current_index().unwrap()];
+                while !p.at_end() {
+                    let peeked = p.peek_next_index();
+                    p.next_entry();
+                    assert_eq!(p.current_index(), peeked);
+                    pass.push(peeked.unwrap());
+                    assert!(pass.len() <= len, "the pass of {len} never ends");
+                }
+                let last = p.current_index();
+                let peeked = p.peek_next_index();
+                p.next_entry();
+                assert_eq!(p.current_index(), peeked);
+                assert!(len == 1 || p.current_index() != last, "same track twice");
+                orders.push(pass.clone());
+                pass.sort_unstable();
+                assert!(pass.into_iter().eq(0..len), "every track, once");
+            }
+            if len == 8 {
+                orders.dedup();
+                assert_eq!(orders.len(), passes, "each pass has its own order");
+            }
         }
-        playlist.set_shuffle(true);
-        playlist.set_shuffle_seed(42);
-        playlist.set_current_index(Some(0));
+    }
 
-        for _ in 0..6 {
-            let peeked = playlist.peek_next_index();
-            playlist.next_entry();
-            let advanced = playlist.current_index;
-            assert_eq!(
-                peeked, advanced,
-                "gapless preload must match next_entry in shuffle mode"
-            );
-        }
+    #[test]
+    fn shuffle_order_differs_from_one_time_to_the_next() {
+        let order = |p: &mut Playlist| {
+            p.set_shuffle(false);
+            p.set_shuffle(true);
+            p.shuffle_order.clone()
+        };
+        let mut p = playlist_of(20);
+        let first = order(&mut p);
+        assert_ne!(first, order(&mut p), "turned off and on again");
+        assert_ne!(first, order(&mut playlist_of(20)), "another launch");
+        assert_ne!(first, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn next_after_previous_returns_to_the_same_track_in_shuffle() {
+        let mut p = playlist_of(10);
+        p.set_shuffle(true);
+        p.set_current(3);
+        p.next_entry();
+        p.next_entry();
+        let (left, upcoming) = (p.current_index(), p.peek_next_index());
+        p.previous_entry();
+        p.previous_entry();
+        assert_eq!(p.current_index(), Some(3));
+        p.next_entry();
+        p.next_entry();
+        assert_eq!((p.current_index(), p.peek_next_index()), (left, upcoming));
+        // A track picked by hand is one to go back from too.
+        let picked = (left.unwrap() + 1) % 10;
+        p.set_current(picked);
+        p.previous_entry();
+        assert_eq!(p.current_index(), left);
+        // So are the ones heard before shuffle was turned on.
+        p.set_shuffle(false);
+        p.set_current(6);
+        p.previous_entry();
+        assert_eq!(p.current_index(), Some(5));
+        p.set_shuffle(true);
+        p.previous_entry();
+        assert_eq!(p.current_index(), Some(6));
+    }
+
+    #[test]
+    fn editing_the_list_does_not_change_what_shuffle_plays_next() {
+        let mut p = playlist_of(10);
+        p.set_shuffle(true);
+        p.set_current(4);
+        let upcoming = |p: &Playlist| p.entries[p.peek_next_index().unwrap()].path.clone();
+        let next = upcoming(&p);
+        p.move_entry(0, 9);
+        p.move_entry(7, 2);
+        assert_eq!(upcoming(&p), next);
+        p.sort_by(SortOrder::Path);
+        assert_eq!(upcoming(&p), next);
+        let other = (0..10)
+            .find(|&i| Some(i) != p.current_index && p.entries[i].path != next)
+            .unwrap();
+        p.remove_track(other);
+        assert_eq!(upcoming(&p), next);
+    }
+
+    /// The playing track goes on after its row is removed; what follows is
+    /// the track that took its place, not the one after it.
+    #[test]
+    fn removing_the_current_track_does_not_skip_the_next_one() {
+        let mut p = playlist_of(5);
+        p.set_current(1);
+        p.remove_track(1);
+        assert_eq!(p.current_index(), None);
+        assert_eq!(
+            p.entries[p.peek_next_index().unwrap()].path,
+            Path::new("2.mp3")
+        );
+        p.remove_track(0);
+        assert_eq!(p.next_entry().unwrap().path, Path::new("2.mp3"));
+
+        // The last one: the list ends there.
+        p.set_current(2);
+        p.remove_track(2);
+        assert!(p.at_end());
+        assert_eq!(p.start_entry().unwrap().path, Path::new("2.mp3"));
+        assert_eq!(p.start_entry().unwrap().path, Path::new("2.mp3"));
     }
 
     #[test]
@@ -1776,7 +1623,7 @@ mod tests {
             Some(20.0),
         ));
 
-        playlist.set_current_index(Some(2));
+        playlist.set_current(2);
         playlist.queue_track(0);
         playlist.set_selected(2);
 
@@ -1790,13 +1637,10 @@ mod tests {
         assert_eq!(playlist.selected_index(), Some(1));
     }
 
-    /// Exercises the *UI* sort path (`sort_by_title`, which the
-    /// `SortByTitle` action calls) and additionally pins the history
-    /// stack and the shift-click anchor — pointers the sibling test
-    /// above doesn't touch. All five must survive by track identity;
-    /// previously `sort_by_title` cleared the selection and anchor.
+    /// The history and the shift-click anchor, which the test above
+    /// doesn't touch, follow their tracks too.
     #[test]
-    fn sort_by_title_preserves_history_and_anchor_via_delegate() {
+    fn sort_preserves_history_and_anchor() {
         let mut playlist = Playlist::new("Test".to_string());
 
         // Pre-sort indices: 0=charlie, 1=alpha, 2=bravo, 3=delta.
@@ -1815,7 +1659,7 @@ mod tests {
             ));
         }
 
-        playlist.set_current_index(Some(2)); // bravo
+        playlist.set_current(2); // bravo
         playlist.queue_track(3); // delta
         playlist.history.push(0); // charlie
         playlist.set_selected(1); // alpha
@@ -1823,8 +1667,7 @@ mod tests {
         assert_eq!(playlist.selected, BTreeSet::from([1, 3]));
         assert_eq!(playlist.last_clicked, Some(3));
 
-        // Route through the delegate the UI actually calls.
-        playlist.sort_by_title();
+        playlist.sort_by(SortOrder::Title);
 
         // Post-sort order: alpha, bravo, charlie, delta.
         assert_eq!(playlist.entries[0].path, PathBuf::from("alpha.mp3"));
@@ -1882,7 +1725,7 @@ mod tests {
     #[test]
     fn queue_takes_priority_over_sequential() {
         let mut p = playlist_of(5);
-        p.set_current_index(Some(0));
+        p.set_current(0);
         p.queue_track(4);
         p.queue_track(2);
 
@@ -1933,7 +1776,7 @@ mod tests {
         let mut p = playlist_of(8);
         p.set_shuffle_seed(42);
         p.set_shuffle(true);
-        p.set_current_index(Some(0));
+        p.set_current(0);
 
         // Advance a few times and capture the actual play order.
         let mut played = vec![p.current_index().unwrap()];
@@ -1955,7 +1798,7 @@ mod tests {
         let mut p = playlist_of(6);
         p.set_shuffle_seed(7);
         p.set_shuffle(true);
-        p.set_current_index(Some(0));
+        p.set_current(0);
 
         // Walk one full cycle; within a single pass no track should repeat.
         let mut seen = std::collections::HashSet::new();

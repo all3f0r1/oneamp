@@ -160,9 +160,6 @@ impl OneAmpApp {
             && !imp.started_playback
         {
             imp.started_playback = true;
-            if self.playlist.current_index().is_none() {
-                self.playlist.set_current_index(Some(idx));
-            }
             if !imp.was_playing || imp.force_play {
                 self.handle_playlist_action(crate::windows::PlaylistAction::PlayTrack(idx));
             }

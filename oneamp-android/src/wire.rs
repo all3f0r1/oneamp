@@ -290,7 +290,6 @@ pub fn event_json(e: &AudioEvent) -> Value {
         StreamReconnected => json!({"type": "streamReconnected"}),
         StreamReconnectFailed => json!({"type": "streamReconnectFailed"}),
         RepeatModeUpdated(m) => json!({"type": "repeat", "mode": format!("{m:?}").to_lowercase()}),
-        ShuffleUpdated(on) => json!({"type": "shuffle", "enabled": on}),
         Error { instance, error } => json!({
             "type": "error", "instance": instance.map(|i| i.0), "error": error_json(error),
         }),

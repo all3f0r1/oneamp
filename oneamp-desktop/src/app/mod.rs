@@ -572,9 +572,7 @@ impl OneAmpApp {
         // Initialize audio controller
         let audio = AudioController::new();
 
-        // Initialize state from config — including persisted balance and
-        // shuffle, which the previous build allocated config fields for
-        // but never actually applied at boot.
+        // Initialize state from config.
         let state = AppState {
             playback: crate::app::state::PlaybackState::Stopped,
             current_track: None,
@@ -591,7 +589,6 @@ impl OneAmpApp {
                 current_preset: config.equalizer.current_preset.clone(),
             },
             repeat_mode: config.playback.repeat_mode.into(),
-            shuffle_enabled: config.playback.shuffle_enabled,
         };
 
         // Restore the previous listening session: playlist, current
@@ -607,7 +604,10 @@ impl OneAmpApp {
             unavailable += usize::from(e.unavailable);
         }
         playlist.add_entries(entries);
-        playlist.set_current_index(saved_session.current);
+        if let Some(i) = saved_session.current {
+            playlist.set_current(i);
+        }
+        playlist.set_shuffle(config.playback.shuffle_enabled);
         for &q in &saved_session.queue {
             playlist.queue_track(q);
         }
@@ -662,7 +662,6 @@ impl OneAmpApp {
         audio.send_command(AudioCommand::ApplySettings(Box::new(
             config.audio_settings(),
         )));
-        audio.send_command(AudioCommand::SetShuffle(config.playback.shuffle_enabled));
 
         let always_on_top = config.always_on_top;
         // Migration: OneAmp ≤ 1.0.5 exposed 0.25-step scale values in
@@ -1430,7 +1429,7 @@ impl eframe::App for OneAmpApp {
             current_view,
             selected_view,
             &queued_view,
-            self.state.shuffle_enabled,
+            self.playlist.is_shuffle_enabled(),
             !matches!(self.state.repeat_mode, RepeatMode::Off),
             self.always_on_top,
             self.config.crossfade.enabled,

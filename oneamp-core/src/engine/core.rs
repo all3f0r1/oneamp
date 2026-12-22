@@ -664,7 +664,6 @@ impl Core {
                 }
                 self.dirty = true;
             }
-            SetShuffle(on) => self.emit(AudioEvent::ShuffleUpdated(on)),
             SetEqualizerEnabled(on) => {
                 self.settings.eq_enabled = on;
                 self.apply_params();
