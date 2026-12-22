@@ -188,6 +188,10 @@ impl Media {
         self.info.as_ref().map_or(44100, |i| i.rate)
     }
 
+    fn seekable(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.seekable)
+    }
+
     fn duration_secs(&self) -> Option<f64> {
         let info = self.info.as_ref()?;
         info.track.duration.map(|d| d.as_secs_f64()).or_else(|| {
@@ -235,6 +239,7 @@ impl Media {
                     notices.push(Notice::Seeked);
                 }
                 WorkerMsg::SeekFailed { epoch: e, error } if e == epoch => {
+                    self.carry_secs = self.decoded_secs;
                     notices.push(Notice::SeekFailed(error));
                 }
                 WorkerMsg::End { epoch: e } if e == epoch => {
@@ -413,6 +418,9 @@ struct Core {
     last_error: Option<PlayerError>,
     /// Transitions waiting to become audible.
     pending_loaded: VecDeque<(u64, PlaybackInstance, TrackInfo)>,
+    /// For each of these transitions, the media it leaves: written to the
+    /// output to its end, but still to be heard. The first one is `shown`.
+    leaving: VecDeque<Media>,
     /// The media the snapshot and position describe.
     shown: Option<(PlaybackInstance, TrackInfo)>,
     end_action: Option<EndAction>,
@@ -426,6 +434,8 @@ struct Core {
     fft: Arc<dyn rustfft::Fft<f32>>,
     meter: PeakRmsMeter,
     last_position: Instant,
+    /// The position jumped: say so now, playing or not.
+    position_due: bool,
     last_snapshot: Instant,
     last_viz: Instant,
     seq: u64,
@@ -467,6 +477,7 @@ impl Core {
             instance_seq: 0,
             last_error: None,
             pending_loaded: VecDeque::new(),
+            leaving: VecDeque::new(),
             shown: None,
             end_action: None,
             crossfading: false,
@@ -479,6 +490,7 @@ impl Core {
             fft: planner.plan_fft_forward(FFT_SIZE),
             meter: PeakRmsMeter::new(44100.0),
             last_position: Instant::now(),
+            position_due: false,
             last_snapshot: Instant::now(),
             last_viz: Instant::now(),
             seq: 0,
@@ -839,6 +851,7 @@ impl Core {
         self.next_failed = false;
         self.close_pipeline();
         self.pending_loaded.clear();
+        self.leaving.clear();
         self.shown = None;
         self.end_action = None;
         self.crossfading = false;
@@ -860,6 +873,7 @@ impl Core {
         self.next_desc = None;
         self.next_failed = false;
         self.pending_loaded.clear();
+        self.leaving.clear();
         self.end_action = None;
         self.crossfading = false;
         self.stop_after_current = false;
@@ -1001,46 +1015,43 @@ impl Core {
     }
 
     fn seek(&mut self, id: CommandId, pos: Duration) {
-        let Some(cur) = self.current.as_ref() else {
+        let Some(heard) = self.leaving.front().or(self.current.as_ref()) else {
             return self.complete(id, None, Err(PlayerError::invalid("nothing loaded")));
         };
-        let instance = cur.instance;
-        let Some(info) = cur.info.as_ref() else {
-            return self.complete(
-                id,
-                Some(instance),
-                Err(PlayerError::invalid(
-                    "media still preparing; set start_position instead",
-                )),
-            );
+        let instance = heard.instance;
+        let refused = if heard.info.is_none() {
+            Some(PlayerError::invalid(
+                "media still preparing; set start_position instead",
+            ))
+        } else if !heard.seekable() {
+            Some(PlayerError::unsupported("this media cannot seek"))
+        } else if pos < heard.desc.timeline_offset {
+            Some(PlayerError::invalid(
+                "position is before the delivered part of the media; request a new delivery",
+            ))
+        } else {
+            None
         };
-        if !info.seekable {
-            return self.complete(
-                id,
-                Some(instance),
-                Err(PlayerError::unsupported("this media cannot seek")),
-            );
+        if let Some(error) = refused {
+            return self.complete(id, Some(instance), Err(error));
         }
-        if pos < cur.desc.timeline_offset {
-            return self.complete(
-                id,
-                Some(instance),
-                Err(PlayerError::invalid(
-                    "position is before the delivered part of the media; request a new delivery",
-                )),
-            );
+        self.return_to_heard();
+        self.position_due = true;
+        // Where to go on once there is an output again.
+        if let Some((_, _, at)) = self.reopen.as_mut() {
+            *at = pos.as_secs_f64();
         }
+        let cur = self.current.as_mut().expect("checked");
         if cur.failed.is_some() {
             return self.retry_current(pos, Some(id));
         }
-        let rate = info.rate;
         let frame =
-            ((pos - cur.desc.timeline_offset).as_secs_f64() * f64::from(rate)).round() as u64;
-        let cur = self.current.as_mut().expect("checked");
+            ((pos - cur.desc.timeline_offset).as_secs_f64() * f64::from(cur.rate())).round() as u64;
         let epoch = cur.worker.seek(frame);
         cur.seeking = Some((epoch, Some(id)));
         cur.queued.clear();
         cur.carry.clear();
+        cur.carry_secs = pos.as_secs_f64();
         cur.worker_ended = false;
         cur.fails_with = None;
         if let Some(c) = cur.conv.as_mut() {
@@ -1062,10 +1073,33 @@ impl Core {
                 Entry::MidTrack
             });
         }
-        self.pending_loaded.clear();
         if !self.paused {
             self.set_state(PlayerState::Buffering);
         }
+    }
+
+    /// The end of a media can still be on its way to the listener when its
+    /// successor is already the current one. A command about what is heard
+    /// makes the first current again; its successor is prepared anew.
+    fn return_to_heard(&mut self) {
+        let Some(mut heard) = self.leaving.pop_front() else {
+            return;
+        };
+        let after = self.leaving.pop_front().or_else(|| self.current.take());
+        self.leaving.clear();
+        self.pending_loaded.clear();
+        self.next = None;
+        self.next_failed = false;
+        self.next_desc = match self.settings.repeat {
+            RepeatMode::One => None,
+            _ => after.map(|m| m.desc),
+        };
+        self.crossfading = false;
+        heard.gain.update(&self.params());
+        let id = heard.id().clone();
+        self.current = Some(heard);
+        self.resolve_eq(Some(&id));
+        self.dirty = true;
     }
 
     fn set_next(&mut self, desc: Option<MediaDescriptor>) {
@@ -1237,7 +1271,9 @@ impl Core {
         self.apply_volume();
         let track = track.expect("ready");
         let id = track.id.clone();
+        self.announce(u64::MAX);
         self.shown = Some((instance, track.clone()));
+        self.position_due = true;
         self.emit(AudioEvent::TrackLoaded { instance, track });
         self.resolve_eq(Some(&id));
         Ok(())
@@ -1272,8 +1308,19 @@ impl Core {
     /// After a new output replaced a lost one: what was queued in the
     /// old one is gone, so a seekable media goes back to what was being
     /// heard; a live one just continues.
-    fn resync_after_reopen(&mut self, pos: f64) {
-        self.pending_loaded.clear();
+    fn resync_after_reopen(&mut self, mut pos: f64) {
+        match self.leaving.front().map(Media::seekable) {
+            Some(true) => self.return_to_heard(),
+            // Its end is lost: on with what follows, from the start.
+            Some(false) => {
+                self.announce(u64::MAX);
+                pos = self
+                    .current
+                    .as_ref()
+                    .map_or(0.0, |c| c.desc.start_position.as_secs_f64());
+            }
+            None => {}
+        }
         // The end was queued in the old output: it is reached again.
         self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
@@ -1292,6 +1339,7 @@ impl Core {
             cur.seeking = Some((epoch, None));
             cur.queued.clear();
             cur.carry.clear();
+            cur.carry_secs = pos;
             cur.worker_ended = false;
             cur.fails_with = None;
             if let Some(c) = cur.conv.as_mut() {
@@ -1350,6 +1398,7 @@ impl Core {
                         instance,
                         position: Duration::from_secs_f64(pos.max(0.0)),
                     });
+                    self.position_due = true;
                     if !self.paused {
                         self.set_state(PlayerState::Playing);
                     }
@@ -1360,6 +1409,7 @@ impl Core {
                     // The worker went back to decoding where it was; let
                     // the caller know the target was not reached.
                     self.complete(cmd.unwrap_or(CommandId(0)), Some(instance), Err(e.clone()));
+                    self.position_due = true;
                     self.report(e, false);
                     if !self.paused {
                         self.set_state(PlayerState::Playing);
@@ -1494,7 +1544,10 @@ impl Core {
     }
 
     fn position_secs(&mut self) -> f64 {
-        let fallback = self.current.as_ref().map_or(0.0, |c| c.carry_secs);
+        let fallback = match self.reopen {
+            Some((_, _, at)) => at,
+            None => self.current.as_ref().map_or(0.0, |c| c.carry_secs),
+        };
         let shown = self.shown.as_ref().map(|s| s.0);
         match self.pipeline.as_mut().and_then(|p| p.audible()) {
             Some((inst, secs)) if Some(inst) == shown => secs,
@@ -1741,6 +1794,7 @@ impl Core {
                     }
                 }
                 EndAction::Finished => {
+                    self.announce(u64::MAX);
                     self.current = None;
                     self.next = None;
                     self.pipeline = None;
@@ -1819,7 +1873,7 @@ impl Core {
             .pipeline
             .as_ref()
             .map_or(0, |p| p.written + p.chain.latency_frames() as u64);
-        self.current = Some(next);
+        self.leaving.extend(self.current.replace(next));
         self.next_desc = None;
         self.next_failed = false;
         if !self.crossfading {
@@ -1870,12 +1924,19 @@ impl Core {
         };
         let out = p.audible_out();
         let _ = p.audible();
+        self.announce(out);
+    }
+
+    /// Announce the media whose first frame is among the `out` first ones
+    /// of the output.
+    fn announce(&mut self, out: u64) {
         while self
             .pending_loaded
             .front()
             .is_some_and(|(at, _, _)| *at <= out)
         {
             let (_, instance, track) = self.pending_loaded.pop_front().expect("front");
+            self.leaving.pop_front();
             self.shown = Some((instance, track.clone()));
             self.emit(AudioEvent::TrackLoaded { instance, track });
             self.dirty = true;
@@ -1888,7 +1949,10 @@ impl Core {
     fn publish(&mut self) {
         let now = Instant::now();
         let playing = matches!(self.state, PlayerState::Playing | PlayerState::Buffering);
-        if playing && now.duration_since(self.last_position) >= POSITION_EVERY {
+        if self.position_due
+            || (playing && now.duration_since(self.last_position) >= POSITION_EVERY)
+        {
+            self.position_due = false;
             self.last_position = now;
             let position = Duration::from_secs_f64(self.position_secs());
             let duration = self.shown.as_ref().and_then(|s| s.1.duration);
@@ -1972,7 +2036,10 @@ impl Core {
         let shown = self.shown.clone();
         let cur = self.current.as_ref();
         let info = cur.and_then(|c| c.info.as_ref());
-        let decoded = cur.map_or(0.0, |c| c.decoded_secs);
+        let decoded = cur.map_or(0.0, |c| match c.seeking {
+            Some(_) => c.carry_secs,
+            None => c.decoded_secs,
+        });
         let p = self.pipeline.as_ref();
         let chain = p.map(|p| p.chain.active()).unwrap_or_default();
         let mut processing = PipelineStatus {

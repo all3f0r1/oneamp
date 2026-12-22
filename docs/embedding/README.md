@@ -211,6 +211,12 @@ memory device consumed. The end of the last media is announced 100 ms
 after it was heard, by the same report: a host that never tells its
 latency loses what its own buffer still holds then.
 
+A `Position` event comes about every 100 ms while playing, and at once,
+playing or not, when a media starts or a seek moves it: first where the
+seek goes, then where it arrived. A seek is about the media being heard.
+Within a second or so of a gapless transition that is still the previous
+one: it becomes current again, and its successor is prepared anew.
+
 Seeks use the demuxer's accurate mode and drop the samples between the
 packet it lands on and the target; the reported position is the frame
 reached (the end of the media for a target past it). There is no "last

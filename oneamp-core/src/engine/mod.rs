@@ -317,11 +317,14 @@ pub enum AudioEvent {
     Buffering,
     /// The media ended and nothing was set to follow it.
     Finished,
-    /// Audible position (merged: only the latest is queued).
+    /// Audible position (merged: only the latest is queued). About every
+    /// 100 ms while playing; at once, playing or not, when a media starts
+    /// or a seek moves it.
     Position {
         position: Duration,
         duration: Option<Duration>,
     },
+    /// A seek arrived.
     Seeked {
         instance: PlaybackInstance,
         position: Duration,

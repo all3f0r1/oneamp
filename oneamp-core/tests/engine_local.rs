@@ -102,6 +102,94 @@ fn load_paused_then_resume_and_seek_reaches_the_exact_frame() {
 }
 
 #[test]
+fn a_seek_says_at_once_where_it_goes() {
+    let (path, _) = wav_file("where.wav", 40, 48000, 2, 48000 * 3);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    let at = |ms: u64| {
+        move |e: &AudioEvent| match e {
+            AudioEvent::Position { position, duration } => {
+                assert_eq!(*duration, Some(Duration::from_secs(3)));
+                *position == Duration::from_millis(ms)
+            }
+            _ => false,
+        }
+    };
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path).starting_at(Duration::from_millis(500)),
+        paused: true,
+    });
+    rig.wait_for(T, at(500));
+    // Not playing: nothing else would say it.
+    rig.send(AudioCommand::Seek(Duration::from_secs(2)));
+    rig.wait_for(T, at(2000));
+    rig.wait_for(T, |e| matches!(e, AudioEvent::Seeked { .. }));
+    assert_eq!(rig.engine.snapshot().position, Duration::from_secs(2));
+}
+
+/// The end of a media is still being heard when its successor is already
+/// being decoded.
+fn hearing_the_end_of_a(name: &str) -> (Rig, Vec<f32>, Vec<f32>, oneamp_core::PlaybackInstance) {
+    let (a, sa) = wav_file(&format!("{name}-a.wav"), 41, 48000, 2, 96000);
+    let (b, sb) = wav_file(&format!("{name}-b.wav"), 42, 48000, 2, 48000);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&a),
+        paused: false,
+    });
+    rig.send(AudioCommand::SetNext(Some(MediaDescriptor::file(&b))));
+    let first = loaded(&mut rig);
+    rig.wait_for(
+        T,
+        |e| matches!(e, AudioEvent::Position { position, .. } if position.as_millis() >= 1700),
+    );
+    assert_eq!(rig.engine.snapshot().instance, Some(first));
+    (rig, sa, sb, first)
+}
+
+#[test]
+fn a_seek_at_the_end_of_a_media_stays_in_it() {
+    let (mut rig, sa, sb, first) = hearing_the_end_of_a("end-seek");
+    rig.send(AudioCommand::Seek(Duration::from_secs(1)));
+    let AudioEvent::Seeked { instance, position } =
+        rig.wait_for(T, |e| matches!(e, AudioEvent::Seeked { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!((instance, position), (first, Duration::from_secs(1)));
+    let second = loaded(&mut rig);
+    assert_ne!(first, second);
+    rig.finished(T);
+    let out = audible(&rig.take());
+    // Heard again from there, past the fade that starts it, then joined
+    // to its successor as before.
+    let again = &sa[(48000 + 960) * 2..];
+    let later = &out[1700 * 48 * 2..];
+    let at = find(later, &again[..2000]).expect("the end of the first media");
+    let later = &later[at..];
+    assert_eq!(later[..again.len()], again[..]);
+    assert_eq!(later[again.len()..][..sb.len()], sb[..]);
+}
+
+#[test]
+fn a_new_output_at_the_end_of_a_media_goes_on_with_it() {
+    let (mut rig, sa, sb, first) = hearing_the_end_of_a("end-output");
+    rig.send(AudioCommand::SetOutputDevice(Some("another".into())));
+    let AudioEvent::Seeked { instance, position } =
+        rig.wait_for(T, |e| matches!(e, AudioEvent::Seeked { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(instance, first);
+    assert!((1700..2000).contains(&position.as_millis()), "{position:?}");
+    assert_ne!(first, loaded(&mut rig));
+    rig.finished(T);
+    let out = audible(&rig.take());
+    let end = &sa[sa.len() - 2000..];
+    let at = find(&out, end).expect("the end of the first media");
+    assert_eq!(out[at + end.len()..][..sb.len()], sb[..]);
+}
+
+#[test]
 fn seeking_to_the_last_seconds_and_past_the_end_works() {
     let (path, src) = wav_file("tail.wav", 4, 48000, 1, 48000 * 3);
     let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
