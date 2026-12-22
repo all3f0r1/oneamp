@@ -164,10 +164,7 @@ impl AppConfig {
                     .map(|(k, p)| (k.clone(), p.curve()))
                     .collect(),
             },
-            // The menu only offers a mode (Off/Track/Album/Auto); picking
-            // one is what enables ReplayGain, as before.
-            replaygain_enabled: self.replaygain_mode != oneamp_core::ReplayGainMode::Off,
-            replaygain_mode: self.replaygain_mode,
+            replaygain: self.replaygain,
             loudness: self.loudness_enabled,
             mono: self.mono_enabled,
             crossfade: oneamp_core::settings::CrossfadeSettings {
@@ -220,19 +217,10 @@ pub struct AppConfig {
     /// menu. Updated on every `Play` command; persisted across sessions.
     #[serde(default)]
     pub recent_files: RecentFiles,
-    /// Opt-in ReplayGain track-level gain normalization. Off by default
-    /// so users without RG-tagged libraries see zero behaviour change.
-    /// Toggled from the clutterbar Options menu; the audio thread reads
-    /// `REPLAYGAIN_TRACK_GAIN` from each loaded track and stacks it on
-    /// the user's preamp setting.
+    /// ReplayGain reference (Audio → ReplayGain). Off until one is
+    /// chosen, so tagged files play as they were mastered.
     #[serde(default)]
-    pub replaygain_enabled: bool,
-    /// Which ReplayGain reference the audio thread normalizes to when
-    /// `replaygain_enabled` is on: per-track, per-album, or auto
-    /// (album-with-track-fallback). Defaults to `Track`, matching the
-    /// historical behaviour. Chosen from Audio → ReplayGain.
-    #[serde(default)]
-    pub replaygain_mode: oneamp_core::ReplayGainMode,
+    pub replaygain: oneamp_core::ReplayGainMode,
     /// Downmix stereo to mono on the fly (Audio → Mono). Off by default.
     /// Mirrors Winamp's mono toggle — useful on single-speaker setups or
     /// to check a mix's mono compatibility.
@@ -402,8 +390,7 @@ impl Default for AppConfig {
             bundled_skin_name: None,
             always_on_top: false,
             recent_files: RecentFiles::default(),
-            replaygain_enabled: false,
-            replaygain_mode: oneamp_core::ReplayGainMode::default(),
+            replaygain: oneamp_core::ReplayGainMode::Off,
             mono_enabled: false,
             loudness_enabled: false,
             output_device_name: None,
@@ -573,8 +560,7 @@ impl AppConfig {
         pull!(bundled_skin_name);
         pull!(always_on_top);
         pull!(recent_files);
-        pull!(replaygain_enabled);
-        pull!(replaygain_mode);
+        pull!(replaygain);
         pull!(mono_enabled);
         pull!(output_device_name);
         pull!(track_notifications_enabled);
@@ -771,7 +757,7 @@ mod tests {
         assert!(cfg.equalizer.enabled);
         assert_eq!(cfg.equalizer.gains, vec![3.0; 10]);
         // Untouched fields keep defaults.
-        assert!(!cfg.replaygain_enabled);
+        assert_eq!(cfg.replaygain, oneamp_core::ReplayGainMode::Off);
         assert_eq!(
             cfg.playlist_display_format,
             default_playlist_format(),

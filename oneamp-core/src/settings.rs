@@ -117,10 +117,9 @@ pub struct AudioSettings {
     /// The global (hand-set) curve.
     pub eq: EqCurve,
     pub eq_auto: EqAutoSettings,
-    /// Kept separately from the mode so turning ReplayGain off and on
-    /// restores the chosen mode.
-    pub replaygain_enabled: bool,
-    pub replaygain_mode: ReplayGainMode,
+    pub replaygain: ReplayGainMode,
+    /// Raise a media no further than its peak allows, rather than have
+    /// the limiter work on it.
     pub replaygain_prevent_clipping: bool,
     pub loudness: bool,
     pub mono: bool,
@@ -141,9 +140,8 @@ impl Default for AudioSettings {
             eq_enabled: false,
             eq: EqCurve::default(),
             eq_auto: EqAutoSettings::default(),
-            replaygain_enabled: false,
-            replaygain_mode: ReplayGainMode::Track,
-            replaygain_prevent_clipping: false,
+            replaygain: ReplayGainMode::Off,
+            replaygain_prevent_clipping: true,
             loudness: false,
             mono: false,
             multichannel: MultichannelMode::FoldToStereo,
@@ -214,15 +212,6 @@ impl AudioSettings {
         self
     }
 
-    /// The effective ReplayGain mode.
-    pub fn replaygain(&self) -> ReplayGainMode {
-        if self.replaygain_enabled {
-            self.replaygain_mode
-        } else {
-            ReplayGainMode::Off
-        }
-    }
-
     /// Chain parameters for a media, applying `curve` (an auto preset or
     /// the global curve). Volume follows the player's split: the part
     /// above unity in the chain, the rest left to the output.
@@ -232,7 +221,7 @@ impl AudioSettings {
             eq_enabled: self.eq_enabled,
             eq_gains_db: curve.gains_db,
             preamp_db: curve.preamp_db,
-            replaygain: self.replaygain(),
+            replaygain: self.replaygain,
             replaygain_prevent_clipping: self.replaygain_prevent_clipping,
             volume: if self.muted {
                 1.0
@@ -306,21 +295,21 @@ mod tests {
     }
 
     #[test]
-    fn volume_split_and_replaygain_toggle() {
+    fn volume_above_unity_goes_through_the_chain() {
         let s = AudioSettings {
             volume: 1.4,
-            replaygain_enabled: false,
-            replaygain_mode: ReplayGainMode::Album,
             ..Default::default()
         };
-        let p = s.dsp_params(&s.eq);
-        assert_eq!(p.volume, 1.4);
+        assert_eq!(s.dsp_params(&s.eq).volume, 1.4);
         assert_eq!(s.device_volume(), 1.0);
+    }
+
+    #[test]
+    fn nothing_touches_the_sound_until_it_is_asked_for() {
+        let s = AudioSettings::from_json("{}").unwrap();
+        let p = s.dsp_params(&s.eq);
         assert_eq!(p.replaygain, ReplayGainMode::Off);
-        let on = AudioSettings {
-            replaygain_enabled: true,
-            ..s
-        };
-        assert_eq!(on.replaygain(), ReplayGainMode::Album);
+        assert!(!p.eq_enabled && !p.loudness && !p.mono);
+        assert_eq!((p.volume, p.balance, p.preamp_db), (1.0, 0.0, 0.0));
     }
 }

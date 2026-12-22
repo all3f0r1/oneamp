@@ -102,11 +102,7 @@ impl OneAmpApp {
                             }
                             ui.add_space(6.0);
                             use oneamp_core::ReplayGainMode as Rg;
-                            let rg = if self.config.replaygain_enabled {
-                                self.config.replaygain_mode
-                            } else {
-                                Rg::Off
-                            };
+                            let rg = self.config.replaygain;
                             egui::ComboBox::from_label("ReplayGain")
                                 .selected_text(format!("{rg:?}"))
                                 .show_ui(ui, |ui| {

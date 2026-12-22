@@ -36,10 +36,10 @@ pub const MAX_VOLUME: f32 = 1.5;
 /// Which ReplayGain figure (if any) is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ReplayGainMode {
-    /// No ReplayGain.
-    Off,
-    /// Track gain only (per-track normalisation). The default.
+    /// No ReplayGain: the media plays as it was mastered.
     #[default]
+    Off,
+    /// Track gain only (per-track normalisation).
     Track,
     /// Album gain only; no gain when the album figure is missing
     /// (falling back to track gain would defeat album normalisation).
@@ -129,8 +129,9 @@ pub struct DspParams {
     pub preamp_db: f32,
     pub replaygain: ReplayGainMode,
     /// Cap the ReplayGain so the media's own peak stays at or under full
-    /// scale. Off by default: the limiter already catches overs, and
-    /// capping makes peaky tracks quieter than their neighbours.
+    /// scale. On by default: a quiet track with high peaks then plays a
+    /// little under its neighbours, with its dynamics intact, instead of
+    /// at their level with every peak pushed into the limiter.
     pub replaygain_prevent_clipping: bool,
     /// Linear volume applied inside the chain, ahead of the limiter
     /// (0..=[`MAX_VOLUME`]). The player keeps attenuation in the output
@@ -153,7 +154,7 @@ impl Default for DspParams {
             eq_gains_db: [0.0; 10],
             preamp_db: 0.0,
             replaygain: ReplayGainMode::Off,
-            replaygain_prevent_clipping: false,
+            replaygain_prevent_clipping: true,
             volume: 1.0,
             balance: 0.0,
             mono: false,
@@ -699,10 +700,6 @@ mod tests {
         assert!((p.active().replaygain_db + 6.02).abs() < 0.01);
 
         // +6 dB on a track peaking at 0.9: capped to 1/0.9.
-        p.set_params(&DspParams {
-            replaygain_prevent_clipping: true,
-            ..params
-        });
         p.set_media_gain(
             MediaGain {
                 track_gain_db: Some(6.0),

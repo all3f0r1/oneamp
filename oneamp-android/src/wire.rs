@@ -284,7 +284,9 @@ pub fn event_json(e: &AudioEvent) -> Value {
         EqAutoApplied(id) => json!({"type": "eqAuto", "mediaId": id.as_ref().map(|i| i.as_str())}),
         VolumeUpdated(v, muted) => json!({"type": "volume", "value": v, "muted": muted}),
         BalanceUpdated(b) => json!({"type": "balance", "value": b}),
-        ReplayGainUpdated(on) => json!({"type": "replayGain", "enabled": on}),
+        ReplayGainUpdated(m) => {
+            json!({"type": "replayGain", "mode": format!("{m:?}").to_lowercase()})
+        }
         LoudnessUpdated(on) => json!({"type": "loudness", "enabled": on}),
         OutputDeviceUpdated(d) => json!({"type": "outputDevice", "name": d}),
         OutputChanged(info) => json!({"type": "outputChanged", "output": info}),

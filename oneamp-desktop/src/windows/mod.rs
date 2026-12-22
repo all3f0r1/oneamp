@@ -168,7 +168,7 @@ impl WszWindowCoordinator {
         repeat_on: bool,
         always_on_top: bool,
         crossfade_enabled: bool,
-        replaygain_mode: oneamp_core::ReplayGainMode,
+        replaygain: oneamp_core::ReplayGainMode,
         mono_enabled: bool,
         loudness_enabled: bool,
         track_notifications_enabled: bool,
@@ -251,7 +251,7 @@ impl WszWindowCoordinator {
             .set_menu_context(crate::wsz_ui::components::MenuContext {
                 always_on_top,
                 crossfade_enabled,
-                replaygain_mode,
+                replaygain,
                 mono_enabled,
                 loudness_enabled,
                 track_notifications_enabled,

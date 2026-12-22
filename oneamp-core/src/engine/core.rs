@@ -723,21 +723,10 @@ impl Core {
                 };
                 self.dirty = true;
             }
-            SetReplayGainEnabled(on) => {
-                self.settings.replaygain_enabled = on;
-                self.apply_params();
-                self.emit(AudioEvent::ReplayGainUpdated(on));
-            }
             SetReplayGainMode(mode) => {
-                // Selecting a mode implies on; Off implies off.
-                self.settings.replaygain_enabled = mode != crate::ReplayGainMode::Off;
-                if mode != crate::ReplayGainMode::Off {
-                    self.settings.replaygain_mode = mode;
-                }
+                self.settings.replaygain = mode;
                 self.apply_params();
-                self.emit(AudioEvent::ReplayGainUpdated(
-                    self.settings.replaygain_enabled,
-                ));
+                self.emit(AudioEvent::ReplayGainUpdated(mode));
             }
             SetReplayGainPreventClipping(on) => {
                 self.settings.replaygain_prevent_clipping = on;
@@ -797,9 +786,7 @@ impl Core {
                     self.settings.muted,
                 ));
                 self.emit(AudioEvent::BalanceUpdated(self.settings.balance));
-                self.emit(AudioEvent::ReplayGainUpdated(
-                    self.settings.replaygain_enabled,
-                ));
+                self.emit(AudioEvent::ReplayGainUpdated(self.settings.replaygain));
                 self.emit(AudioEvent::LoudnessUpdated(self.settings.loudness));
                 self.emit(AudioEvent::RepeatModeUpdated(self.settings.repeat));
                 self.complete(id, None, Ok(()));

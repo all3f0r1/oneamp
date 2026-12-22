@@ -37,7 +37,7 @@ export async function createOneAmpNode(context, {
     setEqBand: (band, db) => send({ type: 'eqBand', band, db }),
     setPreamp: (db) => send({ type: 'preamp', db }),
     setVolume: (value) => send({ type: 'volume', value }),
-    setReplayGain: (mode, preventClipping = false) => send({ type: 'replayGain', mode, preventClipping }),
+    setReplayGain: (mode, preventClipping = true) => send({ type: 'replayGain', mode, preventClipping }),
     setMediaGain: (gain) => send({ type: 'mediaGain', ...gain }),
     // Whole `DspParams` document. The JSON is encoded here because the
     // AudioWorkletGlobalScope has no TextEncoder, but applying it still

@@ -16,8 +16,7 @@ fn main() {
     let settings = AudioSettings {
         eq_enabled: true,
         eq: EqCurve::from_slice(&[4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0], -3.0),
-        replaygain_enabled: true,
-        replaygain_mode: ReplayGainMode::Auto,
+        replaygain: ReplayGainMode::Auto,
         ..Default::default()
     };
     let json = settings.to_json();

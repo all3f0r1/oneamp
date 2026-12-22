@@ -102,10 +102,7 @@ pub enum MainWindowAction {
     SaveEqAutoPreset,
     /// Forget the playing track's auto-load preset.
     RemoveEqAutoPreset,
-    /// Pick the ReplayGain reference (Off / Track / Album / Auto) from
-    /// the Audio → ReplayGain submenu. The app persists the mode, keeps
-    /// `replaygain_enabled` in sync (Off ⇒ disabled), and pushes
-    /// `SetReplayGainMode` to the engine.
+    /// Pick the ReplayGain reference (Off / Track / Album / Auto).
     SetReplayGainMode(oneamp_core::ReplayGainMode),
     /// Audio → ReplayGain → "Analyze untagged files": measure playlist
     /// files that carry no ReplayGain tags, in the background.

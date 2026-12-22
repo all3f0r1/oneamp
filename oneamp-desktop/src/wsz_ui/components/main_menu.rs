@@ -595,7 +595,7 @@ fn layout_panels<'a>(
 pub struct MenuContext {
     pub always_on_top: bool,
     pub crossfade_enabled: bool,
-    pub replaygain_mode: oneamp_core::ReplayGainMode,
+    pub replaygain: oneamp_core::ReplayGainMode,
     pub mono_enabled: bool,
     pub loudness_enabled: bool,
     pub track_notifications_enabled: bool,
@@ -822,22 +822,22 @@ pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
         MenuItem::toggle(
             "Off",
             A::SetReplayGainMode(Rg::Off),
-            ctx.replaygain_mode == Rg::Off,
+            ctx.replaygain == Rg::Off,
         ),
         MenuItem::toggle(
             "Track",
             A::SetReplayGainMode(Rg::Track),
-            ctx.replaygain_mode == Rg::Track,
+            ctx.replaygain == Rg::Track,
         ),
         MenuItem::toggle(
             "Album",
             A::SetReplayGainMode(Rg::Album),
-            ctx.replaygain_mode == Rg::Album,
+            ctx.replaygain == Rg::Album,
         ),
         MenuItem::toggle(
             "Auto (album → track)",
             A::SetReplayGainMode(Rg::Auto),
-            ctx.replaygain_mode == Rg::Auto,
+            ctx.replaygain == Rg::Auto,
         ),
         MenuItem::action("Analyze untagged files", A::AnalyzeReplayGain).with_separator(),
     ];

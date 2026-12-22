@@ -260,8 +260,9 @@ makes the edited curve global.
 
 ReplayGain modes: `Off`, `Track`, `Album`, `Auto` (album gain in an album
 context, track gain for mixed listening; with an unknown context, album
-when present else track). `replaygain_prevent_clipping` caps the gain by
-the media's peak.
+when present else track). `Off` by default. `replaygain_prevent_clipping`
+(on by default) caps the gain by the media's peak, so that raising a quiet
+media never brings the limiter in.
 
 ## Channels and outputs
 

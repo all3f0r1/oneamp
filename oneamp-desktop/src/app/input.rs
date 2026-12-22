@@ -141,11 +141,7 @@ impl OneAmpApp {
                 }
             }
             MainWindowAction::SetReplayGainMode(mode) => {
-                // The mode submenu is the richer control: it also drives
-                // the on/off flag so the legacy `SetReplayGainEnabled`
-                // path and the menu's ✓ stay consistent. Off ⇒ disabled.
-                self.config.replaygain_mode = mode;
-                self.config.replaygain_enabled = mode != oneamp_core::ReplayGainMode::Off;
+                self.config.replaygain = mode;
                 self.audio
                     .send_command(AudioCommand::SetReplayGainMode(mode));
                 self.mark_dirty();

@@ -139,7 +139,6 @@ pub enum AudioCommand {
     SetEqualizerPreamp(f32),
     /// Enable/disable and length in seconds (0.5..=30).
     SetCrossfade(bool, f32),
-    SetReplayGainEnabled(bool),
     SetReplayGainMode(ReplayGainMode),
     SetReplayGainPreventClipping(bool),
     SetMono(bool),
@@ -343,7 +342,7 @@ pub enum AudioEvent {
     /// (volume, muted) (merged).
     VolumeUpdated(f32, bool),
     BalanceUpdated(f32),
-    ReplayGainUpdated(bool),
+    ReplayGainUpdated(ReplayGainMode),
     LoudnessUpdated(bool),
     OutputDeviceUpdated(Option<String>),
     /// An output was opened (load, format change, reopen after a fault).
