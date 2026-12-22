@@ -140,13 +140,6 @@ impl OneAmpApp {
                         Some(crate::preset_name_dialog::PresetNameDialog::new());
                 }
             }
-            MainWindowAction::ToggleReplayGain => {
-                self.config.replaygain_enabled = !self.config.replaygain_enabled;
-                self.audio.send_command(AudioCommand::SetReplayGainEnabled(
-                    self.config.replaygain_enabled,
-                ));
-                self.mark_dirty();
-            }
             MainWindowAction::SetReplayGainMode(mode) => {
                 // The mode submenu is the richer control: it also drives
                 // the on/off flag so the legacy `SetReplayGainEnabled`

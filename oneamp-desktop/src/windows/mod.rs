@@ -168,7 +168,6 @@ impl WszWindowCoordinator {
         repeat_on: bool,
         always_on_top: bool,
         crossfade_enabled: bool,
-        replaygain_enabled: bool,
         replaygain_mode: oneamp_core::ReplayGainMode,
         mono_enabled: bool,
         loudness_enabled: bool,
@@ -239,17 +238,7 @@ impl WszWindowCoordinator {
         self.main_window.set_repeat_on(repeat_on);
         self.main_window.set_equalizer_visible(self.show_equalizer);
         self.main_window.set_playlist_visible(self.show_playlist);
-        self.main_window.set_always_on_top(always_on_top);
-        self.main_window.set_crossfade_enabled(crossfade_enabled);
-        self.main_window.set_replaygain_enabled(replaygain_enabled);
-        self.main_window.set_loudness_enabled(loudness_enabled);
-        self.main_window
-            .set_track_notifications_enabled(track_notifications_enabled);
         self.main_window.set_visualizer_options(visualizer_options);
-        self.main_window
-            .set_output_device_state(output_devices.clone(), current_output_device.clone());
-        self.main_window.set_recent_paths(recent_paths.clone());
-
         // Snapshot every menu-driven flag in one shot so the titlebar
         // menu's `build_menu_items` reads consistent state for the frame
         // it paints.
@@ -313,15 +302,12 @@ impl WszWindowCoordinator {
             playlist_action = pl_action;
         } else if !self.shade_mode {
             // Sub-windows dock under the main player in the order EQ → Playlist.
-            // Each one shifts the next dock_y down by its own height (which
-            // shrinks to 14 px when shaded), so a shaded EQ doesn't leave a
-            // dead band before the playlist.
             let mut next_dock_y = 116u32;
             if self.show_equalizer
                 && let Some(ref mut win) = self.equalizer_window
             {
                 let action = win.show(ctx, audio_engine, next_dock_y);
-                next_dock_y += win.height_skin();
+                next_dock_y += EqualizerWindow::HEIGHT;
                 match action {
                     Some(super::wsz_ui::equalizer_window::EqualizerAction::Close) => {
                         self.show_equalizer = false;
@@ -416,12 +402,7 @@ impl WszWindowCoordinator {
         if !self.shade_mode {
             let mut next_top = main_y_end;
             if self.show_equalizer {
-                let eq_h = self
-                    .equalizer_window
-                    .as_ref()
-                    .map(|w| w.height_skin())
-                    .unwrap_or(116);
-                let eq_y_end = next_top + (eq_h as f32) * scale;
+                let eq_y_end = next_top + EqualizerWindow::HEIGHT as f32 * scale;
                 if pos.y < eq_y_end {
                     self.active_subwindow = ActiveSubWindow::Equalizer;
                     return;
@@ -457,12 +438,7 @@ impl WszWindowCoordinator {
         let mut eq_menu_overflow = 0u32;
         if !self.shade_mode {
             if self.show_equalizer {
-                let eq_h = self
-                    .equalizer_window
-                    .as_ref()
-                    .map(|w| w.height_skin())
-                    .unwrap_or(116);
-                extra_h += eq_h as f32;
+                extra_h += EqualizerWindow::HEIGHT as f32;
                 eq_menu_overflow = self
                     .equalizer_window
                     .as_ref()
@@ -486,15 +462,10 @@ impl WszWindowCoordinator {
         // isn't already enough.
         let nominal_total = main_h + extra_h;
         let menu_required_total = if eq_menu_overflow > 0 {
-            // EQ docks at y = main_h. Its floor sits at main_h + eq_h.
+            // EQ docks at y = main_h.
             // The menu extends `eq_menu_overflow` past that floor, so
             // the OS viewport needs to be at least menu_bottom tall.
-            let eq_h = self
-                .equalizer_window
-                .as_ref()
-                .map(|w| w.height_skin() as f32)
-                .unwrap_or(116.0);
-            main_h + eq_h + eq_menu_overflow as f32
+            main_h + (EqualizerWindow::HEIGHT + eq_menu_overflow) as f32
         } else {
             0.0
         };
@@ -689,10 +660,7 @@ impl WszWindowCoordinator {
         let h = match win {
             Win::Main if self.shade_mode => 14,
             Win::Main => 116,
-            Win::Equalizer => self
-                .equalizer_window
-                .as_ref()
-                .map_or(116, |w| w.height_skin()),
+            Win::Equalizer => EqualizerWindow::HEIGHT,
             Win::Playlist => self
                 .playlist_window
                 .as_ref()
@@ -1121,22 +1089,16 @@ impl WszWindowCoordinator {
         }
 
         // Sub-windows are docked below the main window in the order
-        // EQ → Playlist (matching `collect_actions`). When shaded, each
-        // shrinks to its 14-px strip.
+        // EQ → Playlist (matching `collect_actions`).
         let mut next_top = main_h as u32;
         if !self.shade_mode && self.show_equalizer {
-            let eq_h = self
-                .equalizer_window
-                .as_ref()
-                .map(|w| w.height_skin())
-                .unwrap_or(116);
             if let Some((x, y)) = to_skin(pointer, next_top)
                 && (0..275).contains(&x)
-                && (0..eq_h as i32).contains(&y)
+                && (0..EqualizerWindow::HEIGHT as i32).contains(&y)
             {
-                return eq_window_hot_area(x, y, eq_h == 14);
+                return eq_window_hot_area(x, y);
             }
-            next_top += eq_h;
+            next_top += EqualizerWindow::HEIGHT;
         }
         if !self.shade_mode && self.show_playlist {
             let pl_h = self
@@ -1148,7 +1110,7 @@ impl WszWindowCoordinator {
                 && (0..275).contains(&x)
                 && (0..pl_h as i32).contains(&y)
             {
-                return playlist_window_hot_area(x, y, pl_h, pl_h == 14);
+                return playlist_window_hot_area(x, y, pl_h);
             }
         }
 
@@ -1250,15 +1212,10 @@ fn main_window_hot_area(x: i32, y: i32, shade: bool) -> HotArea {
 }
 
 /// Pick a `HotArea` for a pointer at sub-window-local `(x, y)` inside the
-/// equalizer window. `shade` collapses every region except the title
-/// strip's close button.
-fn eq_window_hot_area(x: i32, y: i32, shade: bool) -> HotArea {
-    // Close button shares the same skin coords in normal + shade mode.
+/// equalizer window.
+fn eq_window_hot_area(x: i32, y: i32) -> HotArea {
     if hit(x, y, 264, 3, 9, 9) {
         return HotArea::EqClose;
-    }
-    if shade {
-        return HotArea::EqNormal;
     }
     // Title bar drag area.
     if (0..14).contains(&y) {
@@ -1279,15 +1236,10 @@ fn eq_window_hot_area(x: i32, y: i32, shade: bool) -> HotArea {
 /// Pick a `HotArea` for a pointer at sub-window-local `(x, y)` inside the
 /// playlist window. `pl_h` is the current dynamic height in skin space —
 /// the resize handle sits at (`pl_h - 27`, 257) once the user pulls the
-/// window taller. `shade` collapses everything except the close button.
-fn playlist_window_hot_area(x: i32, y: i32, pl_h: u32, shade: bool) -> HotArea {
-    // Close button hot area is `(PL_WIDTH-11, 3, 9, 9)` — shared between
-    // normal and shade rendering.
+/// window taller.
+fn playlist_window_hot_area(x: i32, y: i32, pl_h: u32) -> HotArea {
     if hit(x, y, 275 - 11, 3, 9, 9) {
         return HotArea::PClose;
-    }
-    if shade {
-        return HotArea::PNormal;
     }
     // Title bar (top 20 px including the cornerpieces).
     if (0..20).contains(&y) {

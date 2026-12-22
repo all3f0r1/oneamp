@@ -1,86 +1,13 @@
 use super::{
     AUTO_BUTTON, EQ_BUTTON, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqualizerAction, EqualizerWindow,
-    PRESETS_BUTTON, SHADE_RAIL, SLIDER_TOP_Y, ShadeDrag, SkinRect, THUMB_HEIGHT, TRACK_HEIGHT,
-    TRACK_X, db_to_thumb_offset, thumb_offset_to_db,
+    PRESETS_BUTTON, SLIDER_TOP_Y, SkinRect, THUMB_HEIGHT, TRACK_HEIGHT, TRACK_X,
+    db_to_thumb_offset, thumb_offset_to_db,
 };
 use egui::{Pos2, Rect};
 use oneamp_core::eqf;
 use oneamp_core::{AudioCommand, AudioEngine};
 
 impl EqualizerWindow {
-    /// Handle pointer interaction with the shade-mode mini volume/balance
-    /// rails. Starts a drag on click-inside, continues every frame until
-    /// release, and dispatches `SetVolume` / `SetBalance` on each move so
-    /// the engine and the strip sprite stay in sync.
-    ///
-    /// Returns `None` for now — the close button is handled by the caller
-    /// because it shares the strip-wide click response.
-    pub(super) fn handle_shade_input(
-        &mut self,
-        ui: &mut egui::Ui,
-        offset: Pos2,
-        audio_engine: Option<&AudioEngine>,
-    ) -> Option<EqualizerAction> {
-        let mouse_pos = ui.ctx().pointer_latest_pos()?;
-        let is_pressed = ui.ctx().input(|i| i.pointer.primary_down());
-
-        if !is_pressed {
-            self.shade_drag = None;
-            return None;
-        }
-
-        let vol_rect = SkinRect {
-            x: SHADE_RAIL.vol_x,
-            y: SHADE_RAIL.y,
-            w: SHADE_RAIL.vol_w,
-            h: 7,
-        }
-        .screen_rect(&self.renderer, offset);
-        let bal_rect = SkinRect {
-            x: SHADE_RAIL.bal_x,
-            y: SHADE_RAIL.y,
-            w: SHADE_RAIL.bal_w,
-            h: 7,
-        }
-        .screen_rect(&self.renderer, offset);
-
-        // Pick a drag target on click-just-started. Once latched, stay on
-        // that rail even if the pointer drifts off — matches the rest of
-        // the codebase's slider behaviour.
-        if self.shade_drag.is_none() {
-            if vol_rect.contains(mouse_pos) {
-                self.shade_drag = Some(ShadeDrag::Volume);
-            } else if bal_rect.contains(mouse_pos) {
-                self.shade_drag = Some(ShadeDrag::Balance);
-            }
-        }
-
-        match self.shade_drag {
-            Some(ShadeDrag::Volume) => {
-                let normalized =
-                    ((mouse_pos.x - vol_rect.min.x) / vol_rect.width()).clamp(0.0, 1.0);
-                self.volume_value = normalized;
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::SetVolume(
-                        normalized * oneamp_core::MAX_VOLUME,
-                    ));
-                }
-            }
-            Some(ShadeDrag::Balance) => {
-                let normalized =
-                    ((mouse_pos.x - bal_rect.min.x) / bal_rect.width()).clamp(0.0, 1.0);
-                let balance = normalized * 2.0 - 1.0;
-                self.balance_value = balance;
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::SetBalance(balance));
-                }
-            }
-            None => {}
-        }
-
-        None
-    }
-
     /// Refresh the visual press state of the EQ/AUTO/PRESETS overlays.
     /// Runs at the top of `show()` so the rendered sprite matches the
     /// current pointer state in the SAME frame; without this, the press

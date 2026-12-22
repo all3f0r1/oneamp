@@ -102,9 +102,6 @@ pub enum MainWindowAction {
     SaveEqAutoPreset,
     /// Forget the playing track's auto-load preset.
     RemoveEqAutoPreset,
-    /// Toggle ReplayGain track-level gain normalization. The app flips
-    /// the persisted flag and pushes `SetReplayGainEnabled` through.
-    ToggleReplayGain,
     /// Pick the ReplayGain reference (Off / Track / Album / Auto) from
     /// the Audio → ReplayGain submenu. The app persists the mode, keeps
     /// `replaygain_enabled` in sync (Off ⇒ disabled), and pushes
@@ -120,9 +117,9 @@ pub enum MainWindowAction {
     /// the persisted flag and pushes `SetLoudnessEnabled` through to
     /// the audio engine.
     ToggleLoudness,
-    /// Switch the cpal audio output device. `None` means "host default";
-    /// `Some(name)` matches a row from `oneamp_core::list_output_devices`.
-    /// Takes effect on the next track load (no live-switch in v1).
+    /// Move the playback to another output device, at once. `None` means
+    /// "host default"; `Some(name)` matches a row from
+    /// `oneamp_core::list_output_devices`.
     SelectOutputDevice(Option<String>),
     /// Toggle the per-track `org.freedesktop.Notifications` toast. The app
     /// flips the persisted flag; no engine command — the notifier reads
@@ -206,35 +203,6 @@ pub struct WszMainWindow {
     /// Active visualizer in the (24,43) 76×16 zone. Cycled by clicking the
     /// zone (Winamp behaviour). Off hides the spectrum sprites.
     pub(super) visualizer_mode: VisualizerMode,
-    /// Open state of the Options popup that the clutterbar `O` letter
-    /// triggers. Closed by clicking outside or selecting an entry.
-    pub(super) options_menu_open: bool,
-    /// Mirror of the app's "always on top" config, used to draw the
-    /// checkmark on the Options menu. Synced via `set_always_on_top`.
-    pub(super) always_on_top: bool,
-    /// Mirror of the app's "crossfade" config — drives the matching
-    /// checkmark in the Options menu. Synced via `set_crossfade_enabled`.
-    pub(super) crossfade_enabled: bool,
-    /// Mirror of the app's "ReplayGain" config — drives the matching
-    /// checkmark in the Options menu. Synced via `set_replaygain_enabled`.
-    pub(super) replaygain_enabled: bool,
-    /// Mirror of the app's "Loudness" config — drives the matching
-    /// checkmark. Synced via `set_loudness_enabled`.
-    pub(super) loudness_enabled: bool,
-    /// Mirror of the app's "Track notifications" config — drives the
-    /// matching checkmark. Synced via `set_track_notifications_enabled`.
-    pub(super) track_notifications_enabled: bool,
-    /// Enumerated cpal output devices (typically PulseAudio sinks /
-    /// PipeWire nodes). Refreshed each frame the Options menu is open;
-    /// rendered as radio-button rows in the menu's "Audio output" group.
-    pub(super) output_devices: Vec<String>,
-    /// Currently-selected output device name; `None` = host default.
-    /// Used to render the ✓ on the matching device row.
-    pub(super) current_output_device: Option<String>,
-    /// Recently-played file paths surfaced as clickable rows inside the
-    /// Options menu. Synced from `AppConfig::recent_files` once per
-    /// frame via `set_recent_paths`.
-    pub(super) recent_paths: Vec<PathBuf>,
     /// Hierarchical popup spawned by the top-left logo (titlebar menu
     /// button). Owns its open/closed state across frames; rendering
     /// runs after every other paint so the submenu chain sits on top
@@ -297,15 +265,6 @@ impl WszMainWindow {
             titlebar: TitlebarButtons::new(),
             clutterbar: Clutterbar::new(),
             visualizer_mode: VisualizerMode::Spectrum,
-            options_menu_open: false,
-            always_on_top: false,
-            crossfade_enabled: false,
-            replaygain_enabled: false,
-            loudness_enabled: false,
-            track_notifications_enabled: false,
-            output_devices: Vec::new(),
-            current_output_device: None,
-            recent_paths: Vec::new(),
             main_menu: MainMenu::new(),
             menu_context: None,
             is_playing: false,
@@ -414,7 +373,6 @@ impl WszMainWindow {
                 self.render_balance_slider(ui, offset);
                 let action = self.handle_input(ui, ctx, offset, audio_engine);
                 let drag_action = self.handle_window_drag(ui, ctx, offset);
-                let options_action = self.render_options_menu(ui, offset);
                 // Drive the titlebar menu LAST. The popup itself paints
                 // in its own OS sub-viewport (see `MainMenu::render`), so
                 // this call doesn't touch the parent `ui` — it just
@@ -423,7 +381,7 @@ impl WszMainWindow {
                 // handled by the OS (the popup is `AlwaysOnTop`).
                 let menu_action = self.drive_main_menu(ctx);
                 self.render_tips(ui, offset);
-                action.or(drag_action).or(options_action).or(menu_action)
+                action.or(drag_action).or(menu_action)
             });
 
         inner.inner
@@ -452,57 +410,12 @@ impl WszMainWindow {
         self.buttons.set_toggle(WinampButton::PlToggle, on);
     }
 
-    /// Mirror the app-level Always-on-Top flag so the Options menu can
-    /// render the matching checkmark.
-    pub fn set_always_on_top(&mut self, on: bool) {
-        self.always_on_top = on;
-    }
-
     /// Soft-focus setter pushed in by the coordinator. The titlebar's
     /// `active` flag combines this with the OS focus signal so the main
     /// player goes inactive when the user clicks into a docked sub-window
     /// even though the OS still considers our viewport focused.
     pub fn set_soft_focused(&mut self, focused: bool) {
         self.soft_focused = focused;
-    }
-
-    /// Mirror the app-level crossfade flag so the Options menu can render
-    /// the matching checkmark.
-    pub fn set_crossfade_enabled(&mut self, on: bool) {
-        self.crossfade_enabled = on;
-    }
-
-    /// Mirror the app-level ReplayGain flag so the Options menu can render
-    /// the matching checkmark.
-    pub fn set_replaygain_enabled(&mut self, on: bool) {
-        self.replaygain_enabled = on;
-    }
-
-    /// Mirror the app-level loudness flag so the Options menu can render
-    /// the matching checkmark.
-    pub fn set_loudness_enabled(&mut self, on: bool) {
-        self.loudness_enabled = on;
-    }
-
-    /// Mirror the app-level track-notifications flag so the Options
-    /// menu can render the matching checkmark.
-    pub fn set_track_notifications_enabled(&mut self, on: bool) {
-        self.track_notifications_enabled = on;
-    }
-
-    /// Push the live system-output-device list + current selection in so
-    /// the Options menu renders matching radio rows. Called once per
-    /// frame from the coordinator; cheap to re-set even when unchanged.
-    pub fn set_output_device_state(&mut self, devices: Vec<String>, current: Option<String>) {
-        self.output_devices = devices;
-        self.current_output_device = current;
-    }
-
-    /// Push the most-recent paths into the window so the Options menu can
-    /// render them as clickable rows. Cap at the visible-row budget — the
-    /// menu only shows ~5 entries to keep the popup compact.
-    pub fn set_recent_paths(&mut self, paths: Vec<PathBuf>) {
-        self.recent_paths = paths;
     }
 
     /// Current visualiser mode, exposed so the app can persist it on save

@@ -1426,7 +1426,6 @@ impl eframe::App for OneAmpApp {
             !matches!(self.state.repeat_mode, RepeatMode::Off),
             self.always_on_top,
             self.config.crossfade.enabled,
-            self.config.replaygain_enabled,
             self.config.replaygain_mode,
             self.config.mono_enabled,
             self.config.loudness_enabled,

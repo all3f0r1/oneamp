@@ -461,21 +461,6 @@ impl PlaylistWindow {
                 ui.painter()
                     .rect_filled(Rect::from_min_size(offset, window_size), 0.0, bg_color);
 
-                // Title strip — interaction registered so the strip
-                // pixels stay hit-testable (drag handling lives
-                // elsewhere); render_frame paints over the unobstructed
-                // area. Shade mode is disabled for sub-windows since
-                // 1.0.5 — only the main window can be shaded. The
-                // double-click → `shade_mode = true` handler that lived
-                // here is gone.
-                let title_rect =
-                    Rect::from_min_size(offset, Vec2::new(PL_WIDTH as f32 * scale, 20.0 * scale));
-                let _title_response = ui.interact(
-                    title_rect,
-                    egui::Id::new("pl_title_drag"),
-                    egui::Sense::click(),
-                );
-
                 self.render_frame(ui, offset);
                 let row_action = self.render_rows(
                     ui,

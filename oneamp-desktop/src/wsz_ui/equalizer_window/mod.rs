@@ -3,7 +3,7 @@ mod paint;
 
 use super::renderer::WszRenderer;
 use egui::{Context, Pos2, Rect, Vec2};
-use oneamp_core::wsz::skin::{SkinComponent, WszSkin};
+use oneamp_core::wsz::skin::WszSkin;
 use oneamp_core::{AudioEngine, AudioEvent};
 use std::sync::Arc;
 
@@ -21,20 +21,6 @@ pub(super) const SLIDER_TOP_Y: u32 = 38;
 
 /// X coordinates of preamp + 10 band tracks (skin space). Track width 14 px.
 pub(super) const TRACK_X: [u32; 11] = [21, 78, 96, 114, 132, 150, 168, 186, 204, 222, 240];
-
-/// Skin-space x of the shade-mode volume rail (97 px wide). The rail is
-/// baked into the `eq_ex.bmp` y=0..14 strip; we overlay a 3×7 thumb.
-const SHADE_VOL_RAIL_X: u32 = 61;
-const SHADE_VOL_RAIL_W: u32 = 97;
-/// Same as `SHADE_VOL_RAIL_X` but for the balance rail (42 px wide).
-const SHADE_BAL_RAIL_X: u32 = 164;
-const SHADE_BAL_RAIL_W: u32 = 42;
-/// Y coordinate of every shade mini-thumb (volume + balance share the row).
-const SHADE_THUMB_Y: u32 = 4;
-/// Half-width of the balance dead zone — values inside `±SHADE_BAL_DEADZONE`
-/// pick the centered "M" sprite. Matches the spec's tolerance band so a
-/// near-zero balance doesn't flicker between L and R sprites.
-const SHADE_BAL_DEADZONE: f32 = 0.05;
 
 /// Skin-space rectangle of the EQ on/off button (sprite + hot area).
 pub(super) const EQ_BUTTON: SkinRect = SkinRect {
@@ -98,8 +84,7 @@ pub struct EqualizerWindow {
     pub(super) renderer: WszRenderer,
     /// Per-band gain in dB, indexed 0..10 (low → high frequency)
     pub(super) eq_bands: [f32; 10],
-    /// Pre-amp gain in dB. UI-only for now (no master gain in the audio
-    /// engine); reflected in the spline's preamp baseline.
+    /// Pre-amp gain in dB.
     pub(super) preamp: f32,
     pub(super) enabled: bool,
     pub(super) auto: bool,
@@ -113,21 +98,6 @@ pub struct EqualizerWindow {
     /// True when the presets dropdown is open.
     pub(super) presets_menu_open: bool,
     pub(super) mouse_was_pressed: bool,
-    /// When true, the window collapses to its 14-px title strip
-    /// (`eq_ex.bmp` y=0..14) — sliders/spline/buttons hidden. Toggled by
-    /// double-clicking the title bar, mirroring the main window.
-    pub(super) shade_mode: bool,
-    /// Mirror of the audio engine's volume (0..1). The shade strip exposes
-    /// a 3-state mini volume slider; we track the value here so we can
-    /// pick the correct sprite + drag-update from the strip's hot area.
-    /// Synced via `AudioEvent::VolumeUpdated`.
-    pub(super) volume_value: f32,
-    /// Mirror of the engine's balance (-1..1) — same role as
-    /// `volume_value` but for the balance mini-slider.
-    pub(super) balance_value: f32,
-    /// Which shade-mode mini-control is currently being dragged. None when
-    /// the user isn't interacting with the shade rails.
-    pub(super) shade_drag: Option<ShadeDrag>,
     /// Soft-focus flag pushed in by the coordinator. Drives the active vs
     /// inactive title strip. Base-2.91 ships a blank "active" strip at
     /// y=0..14 and the title text at y=149..163, so an unfocused EQ
@@ -158,14 +128,6 @@ pub struct EqualizerWindow {
     /// Last slider press `(slider, time)`, to spot a double-click that
     /// resets the band to 0 dB.
     pub(super) last_slider_press: Option<(usize, f64)>,
-}
-
-/// Active drag inside the EQ shade strip. Volume + balance share the
-/// dispatch path but the rail geometry differs, so we tag the drag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ShadeDrag {
-    Volume,
-    Balance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,14 +196,6 @@ impl EqualizerWindow {
             pressed_button: None,
             presets_menu_open: false,
             mouse_was_pressed: false,
-            shade_mode: false,
-            // Default to a mid-volume / centered balance until the engine
-            // emits its first `Updated` events. Picking 0.5 / 0.0 also
-            // stops the shade-mode thumbs from snapping to the rail edges
-            // on cold open.
-            volume_value: 0.5,
-            balance_value: 0.0,
-            shade_drag: None,
             focused: false,
             current_preset_name: None,
             flash_band_state: None,
@@ -314,31 +268,13 @@ impl EqualizerWindow {
                         }
                     }
                 }
-                // Skip volume/balance echoes while the user is dragging
-                // the shade strip's rail of the same axis — otherwise
-                // the in-flight drag value fights with the engine's
-                // last-frame value and the thumb snaps backwards.
-                AudioEvent::VolumeUpdated(vol, _)
-                    if !matches!(self.shade_drag, Some(ShadeDrag::Volume)) =>
-                {
-                    self.volume_value = (vol / oneamp_core::MAX_VOLUME).clamp(0.0, 1.0);
-                }
-                AudioEvent::BalanceUpdated(bal)
-                    if !matches!(self.shade_drag, Some(ShadeDrag::Balance)) =>
-                {
-                    self.balance_value = bal.clamp(-1.0, 1.0);
-                }
                 _ => {}
             }
         }
     }
 
-    /// Skin-space height the EQ window currently occupies. 116 in normal
-    /// mode, 14 in shade mode. The coordinator uses this to size the OS
-    /// viewport and to dock subsequent sub-windows.
-    pub fn height_skin(&self) -> u32 {
-        if self.shade_mode { 14 } else { 116 }
-    }
+    /// Height in skin pixels.
+    pub const HEIGHT: u32 = 116;
 
     /// Skin-space pixels of vertical overflow caused by the open
     /// preset dropdown. Returns `0` when the dropdown is closed.
@@ -347,7 +283,7 @@ impl EqualizerWindow {
     /// below the EQ. The dock position of the next sub-window does
     /// *not* shift — the menu floats on a top-order Area instead.
     pub fn preset_menu_overlay_extra_skin(&self) -> u32 {
-        if !self.presets_menu_open || self.shade_mode {
+        if !self.presets_menu_open {
             return 0;
         }
         // PRESETS button bottom edge in skin units (relative to the
@@ -363,7 +299,7 @@ impl EqualizerWindow {
         // Only the overflow *past* the EQ window's own floor counts;
         // anything that fits inside the existing 116 px doesn't
         // demand a taller viewport.
-        menu_bottom_in_eq.saturating_sub(self.height_skin())
+        menu_bottom_in_eq.saturating_sub(Self::HEIGHT)
     }
 
     /// Render the equalizer as a docked area inside the main viewport at
@@ -376,10 +312,6 @@ impl EqualizerWindow {
         audio_engine: Option<&AudioEngine>,
         dock_y_skin: u32,
     ) -> Option<EqualizerAction> {
-        if self.shade_mode {
-            return self.show_shade(ctx, dock_y_skin, audio_engine);
-        }
-
         let scale = self.renderer.get_scale();
         let window_size = Vec2::new(275.0 * scale, 116.0 * scale);
 
@@ -392,22 +324,6 @@ impl EqualizerWindow {
 
                 let area_rect = ui.max_rect();
                 let offset = area_rect.min;
-
-                // Title-bar area (top 14 px). Shade mode is disabled for
-                // sub-windows since 1.0.5 — only the main window can be
-                // shaded ("Mini mode" in the titlebar menu). The
-                // double-click handler that used to set
-                // `self.shade_mode = true` is gone; we still register the
-                // interact rect so the drag-start logic (handled
-                // elsewhere) has a clear hit area but it no longer
-                // collapses the EQ.
-                let title_rect =
-                    Rect::from_min_size(offset, Vec2::new(275.0 * scale, 14.0 * scale));
-                let _title_response = ui.interact(
-                    title_rect,
-                    egui::Id::new("eq_title_drag"),
-                    egui::Sense::click(),
-                );
 
                 // Pre-pass: compute press visuals BEFORE rendering. handle_input
                 // runs at the end of this closure; without this pre-pass, the
@@ -451,107 +367,12 @@ impl EqualizerWindow {
         inner.inner
     }
 
-    /// Shade-mode rendering: paint the 14-px title strip from `eq_ex.bmp`,
-    /// plus the spec's mini volume/balance sliders (3-state thumbs at
-    /// y=30) overlaid on top of the strip's baked rails. Close button hot
-    /// area + double-click-to-unshade are honored. Skin without
-    /// `eq_ex.bmp` falls back to a flat filler so the strip is at least
-    /// visible.
-    ///
-    /// The shade-strip rails are visually part of the strip extract — we
-    /// only need to overdraw the 3×7 thumbs at the position derived from
-    /// `volume_value` / `balance_value`, and forward the click+drag to
-    /// the audio engine via `SetVolume` / `SetBalance`.
-    fn show_shade(
-        &mut self,
-        ctx: &Context,
-        dock_y_skin: u32,
-        audio_engine: Option<&AudioEngine>,
-    ) -> Option<EqualizerAction> {
-        let scale = self.renderer.get_scale();
-        let strip_size = Vec2::new(275.0 * scale, 14.0 * scale);
-
-        let inner = egui::Area::new(egui::Id::new("wsz_equalizer_window"))
-            .fixed_pos(Pos2::new(0.0, dock_y_skin as f32 * scale))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                ui.set_min_size(strip_size);
-                ui.set_max_size(strip_size);
-                let area_rect = ui.max_rect();
-                let offset = area_rect.min;
-
-                // Background — eq_ex.bmp top strip if present.
-                if let Some(atlas) = self
-                    .renderer
-                    .get_skin()
-                    .get_bitmap(&SkinComponent::EqEx)
-                    .cloned()
-                {
-                    if let Some(bg) = atlas.extract_region(0, 0, 275, 14) {
-                        self.renderer
-                            .render_region(ui, &bg, offset, "eq_shade_strip");
-                    }
-                } else {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(offset, strip_size),
-                        0.0,
-                        egui::Color32::from_rgb(0x18, 0x1a, 0x1f),
-                    );
-                }
-
-                // Mini volume + balance thumbs overlaid on top of the rails
-                // baked into the strip extract above.
-                self.render_shade_thumbs(ui, offset);
-
-                // Strip-wide click sense covers double-click and click
-                // (close button). Drag handling for the rails uses the
-                // pointer state directly so we don't need an interact area
-                // for it.
-                let response = ui.interact(
-                    Rect::from_min_size(offset, strip_size),
-                    egui::Id::new("eq_shade_strip_click"),
-                    egui::Sense::click(),
-                );
-                if response.double_clicked() {
-                    self.shade_mode = false;
-                }
-
-                let action = self.handle_shade_input(ui, offset, audio_engine);
-
-                if action.is_some() {
-                    return action;
-                }
-
-                // Close button — same skin coords as full mode (top-right
-                // of the strip), tested via single click. Only fires when
-                // we're not in the middle of a rail drag.
-                if response.clicked()
-                    && self.shade_drag.is_none()
-                    && let Some(pos) = ui.ctx().pointer_latest_pos()
-                {
-                    let close_rect = SkinRect {
-                        x: 264,
-                        y: 3,
-                        w: 9,
-                        h: 9,
-                    }
-                    .screen_rect(&self.renderer, offset);
-                    if close_rect.contains(pos) {
-                        return Some(EqualizerAction::Close);
-                    }
-                }
-                None
-            });
-
-        inner.inner
-    }
-
-    /// Slider value (preamp at index 0, then 10 bands).
     /// Mirror the app's AUTO state onto the button.
     pub fn set_auto(&mut self, on: bool) {
         self.auto = on;
     }
 
+    /// Slider value (preamp at index 0, then 10 bands).
     pub(super) fn value_for(&self, slider_idx: usize) -> f32 {
         if slider_idx == 0 {
             self.preamp
@@ -559,24 +380,6 @@ impl EqualizerWindow {
             self.eq_bands[slider_idx - 1]
         }
     }
-}
-
-/// Shade-mode rail layout constants — exposed to the input module so it
-/// can build the same hit rectangles the paint side draws into.
-pub(super) const SHADE_RAIL: ShadeRail = ShadeRail {
-    vol_x: SHADE_VOL_RAIL_X,
-    vol_w: SHADE_VOL_RAIL_W,
-    bal_x: SHADE_BAL_RAIL_X,
-    bal_w: SHADE_BAL_RAIL_W,
-    y: SHADE_THUMB_Y,
-};
-
-pub(super) struct ShadeRail {
-    pub(super) vol_x: u32,
-    pub(super) vol_w: u32,
-    pub(super) bal_x: u32,
-    pub(super) bal_w: u32,
-    pub(super) y: u32,
 }
 
 /// Map a dB gain to the thumb's vertical offset within the 14×63 track.

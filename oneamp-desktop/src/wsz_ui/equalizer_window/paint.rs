@@ -1,85 +1,15 @@
 use super::{
     AUTO_BUTTON, EQ_BUTTON, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqButton, EqualizerAction,
-    EqualizerWindow, PRESETS_BUTTON, PresetRow, SHADE_BAL_DEADZONE, SHADE_BAL_RAIL_W,
-    SHADE_BAL_RAIL_X, SHADE_THUMB_Y, SHADE_VOL_RAIL_W, SHADE_VOL_RAIL_X, SLIDER_TOP_Y,
-    TRACK_HEIGHT, TRACK_X, auto_sprite_coords, band_fill_frame, db_to_thumb_offset,
-    eq_sprite_coords, sample_spline, spline_color,
+    EqualizerWindow, PRESETS_BUTTON, PresetRow, SLIDER_TOP_Y, TRACK_HEIGHT, TRACK_X,
+    auto_sprite_coords, band_fill_frame, db_to_thumb_offset, eq_sprite_coords, sample_spline,
+    spline_color,
 };
 use egui::{Pos2, Rect, Sense, Vec2};
 use oneamp_core::equalizer_presets::BuiltinPresets;
 use oneamp_core::wsz::skin::SkinComponent;
 use oneamp_core::{AudioCommand, AudioEngine};
 
-// Shade-rail constants are also referenced by input.rs via the ShadeRail
-// struct, but the paint side keeps using the originals to avoid the extra
-// indirection in the rendering hot path.
-
 impl EqualizerWindow {
-    /// Paint the 3×7 volume + balance mini-thumbs from `eq_ex.bmp` at the
-    /// position derived from `volume_value` / `balance_value`. The sprite
-    /// itself is the spec's 3-state pattern (low/mid/high or L/M/R) — we
-    /// pick the variant by bucketing the value, matching how Winamp draws
-    /// these in shade mode.
-    pub(super) fn render_shade_thumbs(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        let atlas = match self
-            .renderer
-            .get_skin()
-            .get_bitmap(&SkinComponent::EqEx)
-            .cloned()
-        {
-            Some(a) => a,
-            None => return,
-        };
-
-        // Volume rail: 97 px wide at (61,4); 3-state sprites at (1,30)
-        // (low), (4,30) (mid), (7,30) (high). Thumb is 3×7. Travel = 97-3.
-        let vol = self.volume_value.clamp(0.0, 1.0);
-        let vol_sprite_x = if vol < 1.0 / 3.0 {
-            1
-        } else if vol < 2.0 / 3.0 {
-            4
-        } else {
-            7
-        };
-        if let Some(thumb) = atlas.extract_region(vol_sprite_x, 30, 3, 7) {
-            let thumb_skin_x = SHADE_VOL_RAIL_X + (vol * (SHADE_VOL_RAIL_W as f32 - 3.0)) as u32;
-            let pos = self
-                .renderer
-                .skin_to_screen(thumb_skin_x, SHADE_THUMB_Y, offset);
-            self.renderer.render_region(
-                ui,
-                &thumb,
-                pos,
-                &format!("eq_shade_vol_thumb_{}", vol_sprite_x),
-            );
-        }
-
-        // Balance rail: 42 px wide at (164,4); sprites at (11/14/17, 30).
-        // Travel = 42-3.
-        let bal = self.balance_value.clamp(-1.0, 1.0);
-        let bal_sprite_x = if bal < -SHADE_BAL_DEADZONE {
-            11
-        } else if bal > SHADE_BAL_DEADZONE {
-            17
-        } else {
-            14
-        };
-        if let Some(thumb) = atlas.extract_region(bal_sprite_x, 30, 3, 7) {
-            let normalized = (bal + 1.0) / 2.0;
-            let thumb_skin_x =
-                SHADE_BAL_RAIL_X + (normalized * (SHADE_BAL_RAIL_W as f32 - 3.0)) as u32;
-            let pos = self
-                .renderer
-                .skin_to_screen(thumb_skin_x, SHADE_THUMB_Y, offset);
-            self.renderer.render_region(
-                ui,
-                &thumb,
-                pos,
-                &format!("eq_shade_bal_thumb_{}", bal_sprite_x),
-            );
-        }
-    }
-
     pub(super) fn render_background(&mut self, ui: &mut egui::Ui, offset: Pos2) {
         let atlas = match self
             .renderer
