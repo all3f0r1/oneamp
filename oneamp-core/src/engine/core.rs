@@ -407,6 +407,8 @@ struct Core {
     next_failed: bool,
     state: PlayerState,
     paused: bool,
+    /// The fade to a pause in progress: since when, and how long.
+    fade_out: Option<(Instant, Duration)>,
     instance_seq: u64,
     last_error: Option<PlayerError>,
     /// Transitions waiting to become audible.
@@ -461,6 +463,7 @@ impl Core {
             next_failed: false,
             state: PlayerState::Idle,
             paused: false,
+            fade_out: None,
             instance_seq: 0,
             last_error: None,
             pending_loaded: VecDeque::new(),
@@ -539,11 +542,10 @@ impl Core {
 
     fn apply_params(&mut self) {
         let p = self.params();
-        let vol = self.settings.device_volume();
         if let Some(pl) = self.pipeline.as_mut() {
             pl.chain.set_params(&p);
-            pl.output.set_volume(vol);
         }
+        self.apply_volume();
         for m in [self.current.as_mut(), self.next.as_mut()]
             .into_iter()
             .flatten()
@@ -551,6 +553,22 @@ impl Core {
             m.gain.update(&p);
         }
         self.dirty = true;
+    }
+
+    /// The volume, under the fade-out in progress.
+    fn output_volume(&self) -> f32 {
+        let fade = self.fade_out.map_or(1.0, |(since, len)| {
+            let done = since.elapsed().as_secs_f32() / len.as_secs_f32();
+            (1.0 - done.min(1.0)).powi(2)
+        });
+        self.settings.device_volume() * fade
+    }
+
+    fn apply_volume(&mut self) {
+        let volume = self.output_volume();
+        if let Some(p) = self.pipeline.as_mut() {
+            p.output.set_volume(volume);
+        }
     }
 
     fn echo_eq(&self) {
@@ -605,6 +623,7 @@ impl Core {
             Load { media, paused } => self.load(id, media, paused),
             Resume => self.resume(id),
             Pause => self.pause(id),
+            FadeOut(len) => self.fade_out(id, len),
             Stop => {
                 self.stop_all();
                 self.set_state(PlayerState::Idle);
@@ -837,6 +856,7 @@ impl Core {
         self.end_action = None;
         self.crossfading = false;
         self.paused = false;
+        self.fade_out = None;
         self.stop_after_current = false;
         self.reopen = None;
         self.dirty = true;
@@ -863,6 +883,7 @@ impl Core {
         m.load_cmd = Some(id);
         self.current = Some(m);
         self.paused = paused;
+        self.fade_out = None;
         if let Some(p) = self.pipeline.as_mut() {
             p.output.set_paused(true);
         }
@@ -874,6 +895,7 @@ impl Core {
             return self.complete(id, None, Err(PlayerError::invalid("nothing loaded")));
         };
         let instance = cur.instance;
+        self.fade_out = None;
         if let Some(err) = cur.failed.clone() {
             if !err.recoverable {
                 return self.complete(id, Some(instance), Err(err));
@@ -885,6 +907,7 @@ impl Core {
             self.paused = false;
             return;
         }
+        self.apply_volume();
         match self.state {
             PlayerState::Preparing => {
                 self.paused = false;
@@ -919,6 +942,9 @@ impl Core {
         let Some(instance) = self.current.as_ref().map(|c| c.instance) else {
             return self.complete(id, None, Err(PlayerError::invalid("nothing loaded")));
         };
+        // The volume comes back when playback does: raising it now would be
+        // heard under the end of the pause's own fade.
+        self.fade_out = None;
         if !self.paused {
             self.paused = true;
             if let Some(p) = self.pipeline.as_mut() {
@@ -934,6 +960,37 @@ impl Core {
 
     /// Restart the current media's worker at `at` (resume after an
     /// error). Same instance; completion reported on readiness.
+    fn fade_out(&mut self, id: CommandId, len: Option<Duration>) {
+        if !self.is_playing() {
+            return self.complete(id, None, Err(PlayerError::invalid("nothing playing")));
+        }
+        // Divided by: a fade of no length is a pause.
+        let len = len.map(|l| l.max(Duration::from_millis(1)));
+        self.fade_out = len.map(|len| (Instant::now(), len));
+        self.apply_volume();
+        let instance = self.current.as_ref().map(|c| c.instance);
+        self.complete(id, instance, Ok(()));
+    }
+
+    fn poll_fade_out(&mut self) {
+        let Some((since, len)) = self.fade_out else {
+            return;
+        };
+        if !self.is_playing() {
+            self.fade_out = None;
+        } else if since.elapsed() >= len {
+            self.pause(CommandId(0));
+        } else {
+            self.apply_volume();
+        }
+    }
+
+    /// Something is heard, or will be as soon as its data is there.
+    fn is_playing(&self) -> bool {
+        use PlayerState::{Buffering, Playing, Preparing};
+        !self.paused && matches!(self.state, Preparing | Playing | Buffering)
+    }
+
     fn retry_current(&mut self, at: Duration, cmd: Option<CommandId>) {
         let Some(old) = self.current.take() else {
             return;
@@ -1129,7 +1186,7 @@ impl Core {
             device: self.settings.output_device.clone(),
         };
         let mut output = self.backend.open(&req)?;
-        output.set_volume(self.settings.device_volume());
+        output.set_volume(self.output_volume());
         output.set_paused(self.paused);
         let info = output.info();
         self.meter.set_sample_rate(rate as f32);
@@ -1190,6 +1247,7 @@ impl Core {
             p.output.clear(entry);
             p.output.set_paused(self.paused);
         }
+        self.apply_volume();
         let track = track.expect("ready");
         let id = track.id.clone();
         self.shown = Some((instance, track.clone()));
@@ -1265,6 +1323,7 @@ impl Core {
         self.poll_next();
         self.poll_closing();
         self.check_output();
+        self.poll_fade_out();
         self.fill();
         self.handle_end();
         self.maybe_prepare_next();

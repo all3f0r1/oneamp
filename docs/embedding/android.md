@@ -43,6 +43,7 @@ malformed JSON throws `IllegalArgumentException`):
 ```json
 {"type":"load","paused":false,"media":{...}}
 {"type":"resume"}  {"type":"pause"}  {"type":"stop"}
+{"type":"fadeOut","ms":10000}             // then pauses: a sleep timer; "ms":null calls it off
 {"type":"seek","positionMs":61000}
 {"type":"setNext","media":{...}}          // or "media": null
 {"type":"setVolume","value":0.8}

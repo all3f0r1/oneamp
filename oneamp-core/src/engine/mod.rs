@@ -107,6 +107,10 @@ pub enum AudioCommand {
     /// stopped by a recoverable error from where it was.
     Resume,
     Pause,
+    /// Fade to silence over this long, then pause (a sleep timer). The
+    /// volume setting does not move. `None` calls it off, and so does
+    /// `Load`, `Resume`, `Pause` or `Stop`.
+    FadeOut(Option<Duration>),
     /// Stop and release the media, the prepared next one and the output.
     Stop,
     /// Seek on the media's own timeline.
@@ -293,7 +297,8 @@ pub struct PlaybackSnapshot {
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
     /// Outcome of a transport command (`Load` once ready, `Seek` once
-    /// reached, `Resume`, `Pause`, `Stop`, `SetNext`, `ApplySettings`,
+    /// reached, `Resume`, `Pause`, `FadeOut` once begun, `Stop`, `SetNext`,
+    /// `ApplySettings`,
     /// `OutputRouteChanged`).
     CommandCompleted {
         id: CommandId,

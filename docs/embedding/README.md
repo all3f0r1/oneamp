@@ -235,6 +235,9 @@ seconds" clamp any more.
   successor, joined gaplessly. Repeat All/Off and shuffle are the queue
   owner's.
 * `SetStopAfterCurrent(true)` finishes after the current media.
+* `FadeOut(Some(length))` fades to silence and then pauses, for a sleep
+  timer. The volume setting does not move, and the next `Resume` plays at
+  that volume.
 
 ## Settings
 

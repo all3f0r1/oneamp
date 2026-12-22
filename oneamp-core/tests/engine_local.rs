@@ -546,6 +546,50 @@ fn no_transport_command_clicks() {
 }
 
 #[test]
+fn a_fade_out_ends_in_a_pause_and_leaves_the_volume_alone() {
+    let a = tone_file("fade.wav", 48000, 5.0);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    let peak = |out: &[f32]| out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let listen = |rig: &mut Rig, ms: u64| {
+        rig.take();
+        std::thread::sleep(Duration::from_millis(ms));
+        rig.take()
+    };
+    rig.send(AudioCommand::SetVolume(0.8));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&a),
+        paused: false,
+    });
+    rig.wait_state(T, PlayerState::Playing);
+    listen(&mut rig, 100);
+    let full = peak(&listen(&mut rig, 100));
+    assert!((full - 0.4).abs() < 0.01, "{full}");
+
+    // Called off half-way: back to the full level, without a click.
+    rig.send(AudioCommand::FadeOut(Some(Duration::from_millis(400))));
+    let mut heard = listen(&mut rig, 250);
+    assert!(peak(&heard[heard.len() - 1000..]) < 0.25 * full);
+    rig.send(AudioCommand::FadeOut(None));
+    std::thread::sleep(Duration::from_millis(100));
+    heard.extend(rig.take());
+    assert!((peak(&heard[heard.len() - 1000..]) - full).abs() < 0.01);
+    assert!(steepest_step(&heard) < 0.01);
+
+    // Left to its end: silence, then a pause.
+    rig.send(AudioCommand::FadeOut(Some(Duration::from_millis(300))));
+    rig.wait_for(T, |e| matches!(e, AudioEvent::Paused));
+    std::thread::sleep(Duration::from_millis(60));
+    let heard = rig.take();
+    assert!(steepest_step(&heard) < 0.01);
+    assert!(peak(&heard[heard.len() - 1000..]) < 0.01);
+    assert_eq!(rig.engine.snapshot().volume, 0.8);
+
+    rig.send(AudioCommand::Resume);
+    listen(&mut rig, 100);
+    assert!((peak(&listen(&mut rig, 100)) - full).abs() < 0.01);
+}
+
+#[test]
 fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
     use oneamp_core::{EqCurve, MediaId};
     let (a, _) = wav_file("eqa.wav", 24, 48000, 2, 24000);

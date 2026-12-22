@@ -52,11 +52,18 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 /// long enough that a frantic EQ adjustment doesn't fsync 50 times.
 const CONFIG_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Sleep timer fade-out duration. When the deadline hits we ramp the
-/// stored volume down to zero over this many seconds, then send Pause.
-/// 10 s is the Spotify / Apple Music convention and feels gentle without
-/// dragging out the goodbye.
-const SLEEP_TIMER_FADE_SECS: f32 = 10.0;
+/// How long the music takes to fade out before the sleep timer's end.
+const SLEEP_FADE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A sleep timer that is running. Not saved: one set today should not
+/// fire tomorrow.
+struct SleepTimer {
+    /// The menu's choice.
+    minutes: u32,
+    at: std::time::Instant,
+    /// The engine has been told to fade out.
+    fading: bool,
+}
 
 /// In-app transient toast. Lives at the bottom of the viewport for a
 /// short duration before fading. We keep at most one alive at a time —
@@ -419,22 +426,7 @@ pub struct OneAmpApp {
     /// `pick_render_scale(native_ppp)` returns for the current display.
     user_scale: Option<f32>,
 
-    /// Active sleep-timer deadline, if any. `Some(t)` means we'll fade the
-    /// volume out over `SLEEP_TIMER_FADE_SECS` ending at `t`, then send
-    /// `Pause`. Cleared by user actions (Stop, Pause, choose Off in menu)
-    /// and by the deadline firing. Ephemeral — not persisted across
-    /// sessions, by design: a sleep timer set today shouldn't fire
-    /// tomorrow.
-    sleep_timer_deadline: Option<std::time::Instant>,
-    /// Volume captured at the moment the sleep timer was armed, so we can
-    /// restore it after Pause and so the fade ramp interpolates from the
-    /// right starting point regardless of where the user moves the slider
-    /// mid-fade.
-    sleep_timer_pre_volume: f32,
-    /// The duration choice (15/30/60/90 min) that was picked from the
-    /// menu. Drives the radio-style checkmark; cleared when the timer
-    /// fires or the user picks "Off".
-    sleep_timer_choice: Option<u32>,
+    sleep_timer: Option<SleepTimer>,
 
     /// First-launch welcome screen state. `open` flips true on the very
     /// first launch (when `AppConfig::load` returned `is_first_run = true`)
@@ -737,9 +729,7 @@ impl OneAmpApp {
             config_dirty_since: None,
             config_save_failed: false,
             user_scale,
-            sleep_timer_deadline: None,
-            sleep_timer_pre_volume: 0.0,
-            sleep_timer_choice: None,
+            sleep_timer: None,
             welcome: welcome_state,
             skins_dialog: SkinsDialog::new(user_skins_dir_snapshot.as_deref()),
             strings,
@@ -986,14 +976,12 @@ impl OneAmpApp {
     /// at the bottom doesn't overlap and so the badge stays visible
     /// continuously while armed.
     pub(super) fn paint_sleep_badge(&self, ctx: &egui::Context) {
-        let Some(deadline) = self.sleep_timer_deadline else {
+        let Some(timer) = self.sleep_timer.as_ref() else {
             return;
         };
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let remaining = deadline - now;
+        let remaining = timer
+            .at
+            .saturating_duration_since(std::time::Instant::now());
         let total_secs = remaining.as_secs();
         let (label, urgent) = if total_secs >= 60 {
             // Round up so a "30-minute" timer with 29 m 58 s left still
@@ -1119,42 +1107,24 @@ impl OneAmpApp {
         );
     }
 
-    /// Currently-armed sleep-timer choice (15/30/60/90 min) so the
-    /// menu can render the radio-style checkmark. None when the timer
-    /// isn't armed.
-    fn active_sleep_timer_minutes(&self) -> Option<u32> {
-        self.sleep_timer_choice
-    }
-
-    /// Sleep-timer tick. Off when `sleep_timer_deadline` is `None`. While
-    /// armed, the last `SLEEP_TIMER_FADE_SECS` are spent linearly ramping
-    /// volume from `sleep_timer_pre_volume` down to zero so the user
-    /// doesn't get a hard cut to silence. At the deadline we send Pause
-    /// and restore the original volume (so the next Play comes back at
-    /// the level the user actually wanted).
+    /// Fade out, then pause, at the end of the sleep timer.
     fn tick_sleep_timer(&mut self) {
-        let Some(deadline) = self.sleep_timer_deadline else {
+        let Some(timer) = self.sleep_timer.as_mut() else {
             return;
         };
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            self.audio.send_command(oneamp_core::AudioCommand::Pause);
-            // Restore the captured volume so the next Play resumes at it.
-            self.audio
-                .send_command(oneamp_core::AudioCommand::SetVolume(
-                    self.sleep_timer_pre_volume,
-                ));
-            self.state.volume.level = self.sleep_timer_pre_volume;
-            self.sleep_timer_deadline = None;
-            return;
-        }
-        let remaining = (deadline - now).as_secs_f32();
-        if remaining < SLEEP_TIMER_FADE_SECS {
-            let progress = remaining / SLEEP_TIMER_FADE_SECS;
-            let target = self.sleep_timer_pre_volume * progress.clamp(0.0, 1.0);
-            self.audio
-                .send_command(oneamp_core::AudioCommand::SetVolume(target));
-            self.state.volume.level = target;
+        let left = timer
+            .at
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            self.sleep_timer = None;
+            // The fade ends in a pause by itself, but a track started since
+            // called it off.
+            if self.state.playback == PlaybackState::Playing {
+                self.audio.send_command(AudioCommand::Pause);
+            }
+        } else if left <= SLEEP_FADE && !timer.fading {
+            timer.fading = true;
+            self.audio.send_command(AudioCommand::FadeOut(Some(left)));
         }
     }
 
@@ -1186,32 +1156,15 @@ impl OneAmpApp {
         }
     }
 
-    /// Arm or cancel the sleep timer. `None` clears any pending timer
-    /// and restores the captured volume so a half-faded ramp doesn't
-    /// leave the user at 30 % the next time they hit Play.
-    fn set_sleep_timer(&mut self, choice: Option<u32>) {
-        match choice {
-            None => {
-                // Restore the captured volume if a fade was already in
-                // progress — otherwise the user picked "Off" before any
-                // fade started and the live volume is fine.
-                if self.sleep_timer_deadline.is_some() {
-                    self.state.volume.level = self.sleep_timer_pre_volume;
-                    self.audio
-                        .send_command(oneamp_core::AudioCommand::SetVolume(
-                            self.sleep_timer_pre_volume,
-                        ));
-                }
-                self.sleep_timer_deadline = None;
-                self.sleep_timer_choice = None;
-            }
-            Some(minutes) => {
-                let duration = std::time::Duration::from_secs(u64::from(minutes) * 60);
-                self.sleep_timer_deadline = Some(std::time::Instant::now() + duration);
-                self.sleep_timer_pre_volume = self.state.volume.level;
-                self.sleep_timer_choice = Some(minutes);
-            }
+    fn set_sleep_timer(&mut self, minutes: Option<u32>) {
+        if self.sleep_timer.take().is_some_and(|t| t.fading) {
+            self.audio.send_command(AudioCommand::FadeOut(None));
         }
+        self.sleep_timer = minutes.map(|minutes| SleepTimer {
+            minutes,
+            at: std::time::Instant::now() + std::time::Duration::from_secs(u64::from(minutes) * 60),
+            fading: false,
+        });
     }
 
     /// Refresh the cached output-device list if `OUTPUT_DEVICE_REFRESH_INTERVAL`
@@ -1369,7 +1322,7 @@ impl eframe::App for OneAmpApp {
         let output_devices = self.refresh_output_devices().to_vec();
         let current_output_device = self.config.output_device_name.clone();
         let user_scale = self.user_scale;
-        let sleep_timer_minutes = self.active_sleep_timer_minutes();
+        let sleep_timer_minutes = self.sleep_timer.as_ref().map(|t| t.minutes);
 
         // Apply the inline filter (Ctrl+F) by computing a filtered view
         // of the playlist before handing it to the coordinator. The
@@ -1648,9 +1601,6 @@ impl eframe::App for OneAmpApp {
             self.flush_config();
         }
 
-        // Sleep-timer ramp + fire. Runs every frame so the volume fade is
-        // smooth; once the deadline is reached we Pause and clear the
-        // armed state so a subsequent Play doesn't re-trigger the timer.
         self.tick_sleep_timer();
         self.save_session(false);
 

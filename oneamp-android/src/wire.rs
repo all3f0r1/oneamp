@@ -168,6 +168,10 @@ enum WireCommand {
     },
     Resume,
     Pause,
+    /// Fade to silence, then pause; without a length, call it off.
+    FadeOut {
+        ms: Option<u64>,
+    },
     Stop,
     Seek {
         #[serde(rename = "positionMs")]
@@ -200,6 +204,7 @@ pub fn parse_command(json: &str, access: AccessFactory) -> Result<AudioCommand, 
         },
         WireCommand::Resume => AudioCommand::Resume,
         WireCommand::Pause => AudioCommand::Pause,
+        WireCommand::FadeOut { ms } => AudioCommand::FadeOut(ms.map(from_ms)),
         WireCommand::Stop => AudioCommand::Stop,
         WireCommand::Seek { position_ms } => AudioCommand::Seek(from_ms(position_ms)),
         WireCommand::SetNext { media } => {
@@ -414,6 +419,14 @@ mod tests {
         assert!(matches!(
             parse_command(r#"{"type":"setNext","media":null}"#, &none).unwrap(),
             AudioCommand::SetNext(None)
+        ));
+        assert!(matches!(
+            parse_command(r#"{"type":"fadeOut","ms":10000}"#, &none).unwrap(),
+            AudioCommand::FadeOut(Some(d)) if d == Duration::from_secs(10)
+        ));
+        assert!(matches!(
+            parse_command(r#"{"type":"fadeOut","ms":null}"#, &none).unwrap(),
+            AudioCommand::FadeOut(None)
         ));
         let err = parse_command(r#"{"type":"load","media":{"id":"x"}}"#, &none).unwrap_err();
         assert_eq!(err.category, ErrorCategory::InvalidRequest);
