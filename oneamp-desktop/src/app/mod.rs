@@ -262,6 +262,8 @@ const OUTPUT_DEVICE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration:
 /// `update`.
 const PLAYING_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
+/// The shortest frame when the display does not set the pace.
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Main OneAmp application (WSZ-only)
 pub struct OneAmpApp {
@@ -284,6 +286,9 @@ pub struct OneAmpApp {
     /// so it is only told again when that changes. Cleared when it starts,
     /// and by any other track that is started.
     pending_next: Option<oneamp_core::MediaId>,
+
+    /// When the last frame began; `None` when the display sets the pace.
+    unsynced_frame: Option<std::time::Instant>,
 
     /// TTF/OTF bytes the current skin asked us to register as the
     /// playlist font. Bumped on every skin load (boot + Alt+S); the
@@ -531,6 +536,7 @@ impl OneAmpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         use_custom_chrome: bool,
+        vsync: bool,
         initial_files: Vec<PathBuf>,
         ipc_rx: Option<Receiver<Vec<PathBuf>>>,
     ) -> Self {
@@ -692,6 +698,7 @@ impl OneAmpApp {
             windows,
             config,
             pending_next: None,
+            unsynced_frame: (!vsync).then(std::time::Instant::now),
             mac_menu,
             tray,
             menu_bindings,
@@ -1217,6 +1224,13 @@ impl eframe::App for OneAmpApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Without vsync, a moving mouse or an animation would ask for frames
+        // as fast as they can be drawn.
+        if let Some(last) = self.unsynced_frame.as_mut() {
+            std::thread::sleep(MIN_FRAME.saturating_sub(last.elapsed()));
+            *last = std::time::Instant::now();
+        }
+
         // The WSZ windows carry the integer render scale themselves
         // (physical px per skin px = user scale or ceil(native DPI));
         // egui's zoom stays 1 so dialogs render at native size. Re-run
@@ -1612,7 +1626,9 @@ impl eframe::App for OneAmpApp {
         // ponytail: polling, not event wake-ups — an idle media key or
         // "open with" lands up to IDLE_FRAME late. Hand the egui context
         // to those threads if that ever matters.
-        let busy = matches!(self.state.playback, PlaybackState::Playing) || self.import.is_some();
+        let shown = ctx.input(|i| i.viewport().minimized != Some(true));
+        let busy =
+            self.import.is_some() || (shown && self.state.playback == PlaybackState::Playing);
         ctx.request_repaint_after(if busy { PLAYING_FRAME } else { IDLE_FRAME });
     }
 
