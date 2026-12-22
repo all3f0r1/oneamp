@@ -87,9 +87,10 @@ pub fn tone_file(name: &str, rate: u32, secs: f32) -> std::path::PathBuf {
 /// The largest jump between two consecutive stereo frames: far above the
 /// tone's own slope, it is a click.
 pub fn steepest_step(out: &[f32]) -> f32 {
-    out.chunks_exact(2)
-        .zip(out.chunks_exact(2).skip(1))
-        .fold(0.0, |m, (a, b)| m.max((b[0] - a[0]).abs()))
+    let frames = out.as_chunks::<2>().0;
+    frames
+        .windows(2)
+        .fold(0.0, |m, f| m.max((f[1][0] - f[0][0]).abs()))
 }
 
 /// An engine on a pull output, plus a collector thread acting as the
