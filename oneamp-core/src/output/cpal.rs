@@ -14,15 +14,15 @@
 //! device refuses the native rate does a band-limited FFT resampler
 //! (rubato) kick in.
 
-use super::ring::{RingReader, RingWriter, ring};
+use super::ring::{RingReader, ring};
 use super::{
-    Entry, OutputBackend, OutputDiagnostics, OutputFault, OutputInfo, OutputRequest, OutputStream,
+    FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput,
+    report,
 };
 use crate::error::{ErrorCategory, PlayerError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
 fn output_error(message: impl Into<String>) -> PlayerError {
     PlayerError::new(ErrorCategory::Output, message)
@@ -156,7 +156,7 @@ fn build_stream<T>(
     config: StreamConfig,
     format: SampleFormat,
     mut reader: RingReader,
-    fault: Arc<Mutex<Option<OutputFault>>>,
+    fault: FaultSlot,
 ) -> Result<cpal::Stream, PlayerError>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
@@ -165,7 +165,7 @@ where
     let mut rng = DitherRng::new();
     // Grown once if a backend hands a bigger buffer than this.
     let mut scratch = vec![0.0_f32; 8192 * usize::from(config.channels.max(1))];
-    let error_fault = fault.clone();
+    let counters = reader.shared.clone();
     device
         .build_output_stream::<T, _, _>(
             config,
@@ -189,17 +189,20 @@ where
             move |e: cpal::Error| {
                 use cpal::ErrorKind::*;
                 let f = match e.kind() {
-                    // Informational: the stream keeps running.
-                    Xrun | RealtimeDenied => return,
+                    // The stream keeps running.
+                    Xrun => {
+                        counters.underruns.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    RealtimeDenied => return,
                     DeviceChanged => OutputFault::RouteChanged,
                     DeviceNotAvailable | HostUnavailable | StreamInvalidated => {
                         OutputFault::DeviceLost(e.to_string())
                     }
                     _ => OutputFault::Failed(e.to_string()),
                 };
-                if let Ok(mut slot) = error_fault.lock() {
-                    *slot = Some(f);
-                }
+                counters.errors.fetch_add(1, Ordering::Relaxed);
+                report(&fault, f);
             },
             None,
         )
@@ -218,7 +221,7 @@ impl OutputBackend for CpalBackend {
         let dev_rate = config.sample_rate;
         let dev_ch = config.channels;
         let (writer, reader) = ring(req.sample_rate, req.channels, dev_rate, dev_ch)?;
-        let fault = Arc::new(Mutex::new(None));
+        let fault = FaultSlot::default();
         let f = fault.clone();
         let stream = match format {
             SampleFormat::F32 => build_stream::<f32>(&device, config, format, reader, f),
@@ -264,74 +267,17 @@ impl OutputBackend for CpalBackend {
                 " (native rate, before the OS mixer)"
             }
         );
-        Ok(Box::new(CpalStream {
-            _stream: stream,
+        Ok(Box::new(RingOutput {
             writer,
             info,
             fault,
+            last_error: None,
+            _device: stream,
         }))
     }
 
     fn name(&self) -> &str {
         "cpal"
-    }
-}
-
-struct CpalStream {
-    _stream: cpal::Stream,
-    writer: RingWriter,
-    info: OutputInfo,
-    fault: Arc<Mutex<Option<OutputFault>>>,
-}
-
-impl OutputStream for CpalStream {
-    fn info(&self) -> OutputInfo {
-        self.info.clone()
-    }
-    fn write(&mut self, samples: &[f32]) -> usize {
-        self.writer.write(samples)
-    }
-    fn wants_data(&mut self) -> bool {
-        self.writer.wants_data()
-    }
-    fn buffered_frames(&self) -> u64 {
-        self.writer.buffered_frames()
-    }
-    fn latency(&self) -> Duration {
-        self.writer.latency()
-    }
-    fn set_paused(&mut self, paused: bool) {
-        self.writer.set_paused(paused);
-    }
-    fn set_volume(&mut self, volume: f32) {
-        self.writer.set_volume(volume);
-    }
-    fn set_exact(&mut self, exact: bool) {
-        self.writer.set_exact(exact);
-    }
-    fn is_silent(&self) -> bool {
-        self.writer.is_silent()
-    }
-    fn clear(&mut self, next: Entry) {
-        self.writer.clear(next);
-    }
-    fn finish(&mut self) {
-        self.writer.finish();
-    }
-    fn is_drained(&mut self) -> bool {
-        self.writer.is_drained()
-    }
-    fn diagnostics(&self) -> OutputDiagnostics {
-        let mut d = self.writer.diagnostics();
-        if let Ok(f) = self.fault.lock()
-            && let Some(f) = f.as_ref()
-        {
-            d.last_error = Some(format!("{f:?}"));
-        }
-        d
-    }
-    fn take_fault(&mut self) -> Option<OutputFault> {
-        self.fault.lock().ok()?.take()
     }
 }
 

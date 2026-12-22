@@ -130,7 +130,7 @@ pub(crate) struct RingReader {
     cons: HeapCons<f32>,
     /// Samples taken out of the ring since it was built.
     taken: u64,
-    shared: Arc<Shared>,
+    pub shared: Arc<Shared>,
     channels: usize,
     gain: f32,
     smooth: f32,

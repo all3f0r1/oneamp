@@ -19,6 +19,8 @@ pub mod pull;
 pub(crate) mod ring;
 
 use crate::error::PlayerError;
+use ring::RingWriter;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What the engine asks an output to open.
@@ -130,4 +132,75 @@ pub trait OutputStream {
     fn is_drained(&mut self) -> bool;
     fn diagnostics(&self) -> OutputDiagnostics;
     fn take_fault(&mut self) -> Option<OutputFault>;
+}
+
+/// Where the consumer side reports a fault for the engine to collect.
+pub(crate) type FaultSlot = Arc<Mutex<Option<OutputFault>>>;
+
+pub(crate) fn report(slot: &FaultSlot, fault: OutputFault) {
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(fault);
+    }
+}
+
+/// The stream of every shipped backend: the engine's end of the ring, and
+/// the `device` that empties it for as long as it is kept.
+pub(crate) struct RingOutput<D> {
+    pub writer: RingWriter,
+    pub info: OutputInfo,
+    pub fault: FaultSlot,
+    pub last_error: Option<String>,
+    pub _device: D,
+}
+
+impl<D> OutputStream for RingOutput<D> {
+    fn info(&self) -> OutputInfo {
+        self.info.clone()
+    }
+    fn write(&mut self, samples: &[f32]) -> usize {
+        self.writer.write(samples)
+    }
+    fn wants_data(&mut self) -> bool {
+        self.writer.wants_data()
+    }
+    fn buffered_frames(&self) -> u64 {
+        self.writer.buffered_frames()
+    }
+    fn latency(&self) -> Duration {
+        self.writer.latency()
+    }
+    fn set_paused(&mut self, paused: bool) {
+        self.writer.set_paused(paused);
+    }
+    fn set_volume(&mut self, volume: f32) {
+        self.writer.set_volume(volume);
+    }
+    fn set_exact(&mut self, exact: bool) {
+        self.writer.set_exact(exact);
+    }
+    fn is_silent(&self) -> bool {
+        self.writer.is_silent()
+    }
+    fn clear(&mut self, next: Entry) {
+        self.writer.clear(next);
+    }
+    fn finish(&mut self) {
+        self.writer.finish();
+    }
+    fn is_drained(&mut self) -> bool {
+        self.writer.is_drained()
+    }
+    fn diagnostics(&self) -> OutputDiagnostics {
+        OutputDiagnostics {
+            last_error: self.last_error.clone(),
+            ..self.writer.diagnostics()
+        }
+    }
+    fn take_fault(&mut self) -> Option<OutputFault> {
+        let fault = self.fault.lock().ok()?.take()?;
+        if let OutputFault::DeviceLost(e) | OutputFault::Failed(e) = &fault {
+            self.last_error = Some(e.clone());
+        }
+        Some(fault)
+    }
 }

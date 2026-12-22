@@ -13,11 +13,13 @@
 //! # let _ = (engine, frames);
 //! ```
 
-use super::ring::{RingReader, RingWriter, ring};
+use super::ring::{RingReader, ring};
 use super::{
-    Entry, OutputBackend, OutputDiagnostics, OutputFault, OutputInfo, OutputRequest, OutputStream,
+    FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput,
+    report,
 };
 use crate::error::PlayerError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,17 +32,15 @@ pub struct PullConfig {
     pub device_format: Option<(u32, u16)>,
 }
 
-struct Slot {
-    reader: RingReader,
-    rate: u32,
-    channels: u16,
-}
-
 #[derive(Default)]
 struct Bridge {
-    slot: Mutex<Option<Slot>>,
-    fault: Mutex<Option<OutputFault>>,
-    latency_ns: std::sync::atomic::AtomicU64,
+    /// Locked by the engine only to install or remove a reader: `render`
+    /// finds it busy when there is nothing to play anyway.
+    slot: Mutex<Option<RingReader>>,
+    /// Rate and channel count (low 16 bits) of the reader, 0 without one.
+    format: AtomicU64,
+    fault: FaultSlot,
+    latency_ns: AtomicU64,
 }
 
 /// Create a backend and the host's handle to it.
@@ -71,56 +71,44 @@ impl PullHandle {
     /// Never blocks: while the engine swaps outputs (or before one is
     /// open) it writes silence. Returns the frames carrying audio.
     pub fn render(&self, out: &mut [f32]) -> usize {
-        match self.bridge.slot.try_lock() {
-            Ok(mut guard) => match guard.as_mut() {
-                Some(slot) => slot.reader.render(out),
-                None => {
-                    out.fill(0.0);
-                    0
-                }
-            },
-            Err(_) => {
-                out.fill(0.0);
-                0
-            }
+        if let Ok(mut slot) = self.bridge.slot.try_lock()
+            && let Some(reader) = slot.as_mut()
+        {
+            let latency = self.bridge.latency_ns.load(Ordering::Relaxed);
+            reader.set_latency(Duration::from_nanos(latency));
+            return reader.render(out);
         }
+        out.fill(0.0);
+        0
     }
 
     /// Take only the frames already queued (no silence, no underrun
     /// accounting): offline rendering and tests. Returns frames written.
     pub fn read_available(&self, out: &mut [f32]) -> usize {
         match self.bridge.slot.try_lock() {
-            Ok(mut guard) => guard.as_mut().map_or(0, |s| s.reader.read_available(out)),
+            Ok(mut slot) => slot.as_mut().map_or(0, |r| r.read_available(out)),
             Err(_) => 0,
         }
     }
 
     /// Current (rate, channels), `None` while no output is open.
     pub fn format(&self) -> Option<(u32, u16)> {
-        let guard = self.bridge.slot.lock().ok()?;
-        guard.as_ref().map(|s| (s.rate, s.channels))
+        let format = self.bridge.format.load(Ordering::Acquire);
+        (format != 0).then_some(((format >> 16) as u32, format as u16))
     }
 
     /// The host's measured output latency (e.g. `AudioTrack` timestamp
     /// math). Used for the audible position.
     pub fn set_latency(&self, latency: Duration) {
-        self.bridge.latency_ns.store(
-            latency.as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if let Ok(g) = self.bridge.slot.lock()
-            && let Some(s) = g.as_ref()
-        {
-            s.reader.set_latency(latency);
-        }
+        self.bridge
+            .latency_ns
+            .store(latency.as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Report a route change or device loss; the engine reopens and
     /// resumes from the audible position.
     pub fn report_fault(&self, fault: OutputFault) {
-        if let Ok(mut f) = self.bridge.fault.lock() {
-            *f = Some(fault);
-        }
+        report(&self.bridge.fault, fault);
     }
 }
 
@@ -131,11 +119,8 @@ impl OutputBackend for PullBackend {
             .device_format
             .unwrap_or((req.sample_rate, req.channels));
         let (writer, reader) = ring(req.sample_rate, req.channels, rate, channels)?;
-        reader.set_latency(Duration::from_nanos(
-            self.bridge
-                .latency_ns
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ));
+        let latency = self.bridge.latency_ns.load(Ordering::Relaxed);
+        reader.set_latency(Duration::from_nanos(latency));
         let info = OutputInfo {
             backend: "pull".into(),
             device: "host".into(),
@@ -154,15 +139,15 @@ impl OutputBackend for PullBackend {
             .bridge
             .slot
             .lock()
-            .map_err(|_| PlayerError::internal("pull output poisoned"))? = Some(Slot {
-            reader,
-            rate,
-            channels,
-        });
-        Ok(Box::new(PullStream {
+            .map_err(|_| PlayerError::internal("pull output poisoned"))? = Some(reader);
+        let format = u64::from(rate) << 16 | u64::from(channels);
+        self.bridge.format.store(format, Ordering::Release);
+        Ok(Box::new(RingOutput {
             writer,
-            bridge: self.bridge.clone(),
             info,
+            fault: self.bridge.fault.clone(),
+            last_error: None,
+            _device: SlotGuard(self.bridge.clone()),
         }))
     }
 
@@ -171,61 +156,51 @@ impl OutputBackend for PullBackend {
     }
 }
 
-struct PullStream {
-    writer: RingWriter,
-    bridge: Arc<Bridge>,
-    info: OutputInfo,
-}
+/// Keeps the host's end of the ring in its slot.
+struct SlotGuard(Arc<Bridge>);
 
-impl Drop for PullStream {
+impl Drop for SlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.bridge.slot.lock() {
-            *g = None;
+        self.0.format.store(0, Ordering::Release);
+        if let Ok(mut slot) = self.0.slot.lock() {
+            *slot = None;
         }
     }
 }
 
-impl OutputStream for PullStream {
-    fn info(&self) -> OutputInfo {
-        self.info.clone()
-    }
-    fn write(&mut self, samples: &[f32]) -> usize {
-        self.writer.write(samples)
-    }
-    fn wants_data(&mut self) -> bool {
-        self.writer.wants_data()
-    }
-    fn buffered_frames(&self) -> u64 {
-        self.writer.buffered_frames()
-    }
-    fn latency(&self) -> Duration {
-        self.writer.latency()
-    }
-    fn set_paused(&mut self, paused: bool) {
-        self.writer.set_paused(paused);
-    }
-    fn set_volume(&mut self, volume: f32) {
-        self.writer.set_volume(volume);
-    }
-    fn set_exact(&mut self, exact: bool) {
-        self.writer.set_exact(exact);
-    }
-    fn is_silent(&self) -> bool {
-        self.writer.is_silent()
-    }
-    fn clear(&mut self, next: Entry) {
-        self.writer.clear(next);
-    }
-    fn finish(&mut self) {
-        self.writer.finish();
-    }
-    fn is_drained(&mut self) -> bool {
-        self.writer.is_drained()
-    }
-    fn diagnostics(&self) -> OutputDiagnostics {
-        self.writer.diagnostics()
-    }
-    fn take_fault(&mut self) -> Option<OutputFault> {
-        self.bridge.fault.lock().ok()?.take()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_reading_the_state_never_costs_a_block() {
+        let (mut backend, handle) = pull_output(PullConfig::default());
+        let request = OutputRequest {
+            sample_rate: 48_000,
+            channels: 1,
+            device: None,
+        };
+        let mut output = backend.open(&request).unwrap();
+        output.write(&vec![0.5; 48_000]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        assert_eq!(handle.format(), Some((48_000, 1)));
+                        handle.set_latency(Duration::from_millis(20));
+                    }
+                });
+            }
+            let mut block = [0.0; 8];
+            let silent = (0..6_000).filter(|_| handle.render(&mut block) == 0);
+            let silent = silent.count();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(silent, 0, "blocks lost");
+        });
+        handle.render(&mut [0.0; 8]);
+        assert_eq!(output.latency(), Duration::from_millis(20));
+        drop(output);
+        assert_eq!(handle.format(), None);
     }
 }
