@@ -93,7 +93,8 @@ pub(crate) struct RingReader {
     /// The last frame sent was silence: the volume has nothing to glide
     /// from and applies at once.
     silent: bool,
-    /// The last rendered block was untouched PCM at unity gain.
+    /// The last block must reach the device as it is: untouched PCM at
+    /// unity gain, or digital silence.
     pub last_exact: bool,
 }
 
@@ -346,7 +347,7 @@ impl RingReader {
         if self.shared.paused.load(Ordering::Relaxed) {
             out.fill(0.0);
             self.silent = true;
-            self.last_exact = false;
+            self.last_exact = true;
             return 0;
         }
         let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
@@ -384,7 +385,7 @@ impl RingReader {
         if starved && self.shared.armed.load(Ordering::Relaxed) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
-        self.last_exact = exact && unity;
+        self.last_exact = real == 0 || (exact && unity);
         real
     }
 }
@@ -465,6 +466,17 @@ mod tests {
         w.set_volume(0.1);
         w.write(&[0.5; 960]);
         assert_eq!(play(&mut r, 1)[0], 0.05);
+    }
+
+    #[test]
+    fn silence_needs_no_dither() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        play(&mut r, 256);
+        assert!(r.last_exact, "nothing written yet");
+        w.write(&tone(0, 4_800));
+        w.set_paused(true);
+        play(&mut r, 4_800);
+        assert!(r.last_exact, "paused");
     }
 
     /// A full-scale square wave: legal for the chain (every sample is
