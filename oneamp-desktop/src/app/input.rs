@@ -348,7 +348,7 @@ impl OneAmpApp {
                 continue;
             }
             if chord.key == egui::Key::Escape
-                && (self.cancel_import() || self.cancel_replaygain_scan() || self.show_hotkeys)
+                && (self.cancel_imports() || self.cancel_replaygain_scan() || self.show_hotkeys)
             {
                 self.show_hotkeys = false;
                 continue;

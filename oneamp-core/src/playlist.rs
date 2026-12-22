@@ -3,16 +3,12 @@
 //! This module provides comprehensive playlist functionality including:
 //! - Playlist creation and manipulation
 //! - Shuffle mode with reproducible seeds
-//! - Playlist persistence (.m3u/.pls formats)
 //! - Queue system for temporary playback
 //! - Sorting and searching capabilities
 
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::TrackInfo;
 
@@ -38,6 +34,7 @@ impl std::fmt::Display for Problem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaylistEntry {
     /// Path to the audio file
+    #[serde(with = "crate::serde_path")]
     pub path: PathBuf,
     /// Track title (from metadata or filename)
     pub title: Option<String>,
@@ -84,43 +81,46 @@ impl PlaylistEntry {
         }
     }
 
-    /// Entry for `path` with its tags read from disk. Unreadable files
-    /// still get an entry titled with the file name, and a stream's is
-    /// titled with its URL until it says what it plays.
+    /// Entry for `path` with its tags read from disk.
     pub fn from_file(path: PathBuf) -> Self {
-        let mut entry = Self::new(path.clone());
-        if crate::is_stream_url(&path) {
-            entry.title = path.to_str().map(str::to_string);
-            return entry;
-        }
-        match TrackInfo::from_file(&path) {
-            Ok(info) => {
-                // Title falls back to the filename so an untagged file still
-                // shows *something*. Keep the metadata-derived title when
-                // present — the template formatter prefers `{artist} -
-                // {title}` and would otherwise drop into the filename
-                // fallback for half the library.
-                entry.title = info.title.or_else(|| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                });
-                entry.artist = info.artist;
-                entry.album = info.album;
-                entry.tracknumber = info.tracknumber;
-                entry.year = info.year;
-                entry.duration = info.duration.map(|d| d.as_secs_f32());
-                entry.genre = info.genre;
-            }
-            _ => {
-                entry.title = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string);
-            }
-        }
-
+        let mut entry = Self::new(path);
+        entry.read_tags();
         entry
+    }
+
+    /// Complete the entry with the file's own tags. `false` when they can't
+    /// be read; a stream has none.
+    pub fn read_tags(&mut self) -> bool {
+        if crate::is_stream_url(&self.path) {
+            return false;
+        }
+        match TrackInfo::from_file(&self.path) {
+            Ok(info) => {
+                self.complete(&info);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Take over what `info` says of the track, and keep the rest.
+    pub fn complete(&mut self, info: &TrackInfo) {
+        // The two go together: the title given by a playlist file often
+        // has the artist in it.
+        if info.title.is_some() || self.title.is_none() {
+            self.title.clone_from(&info.title);
+            self.artist.clone_from(&info.artist);
+        }
+        let set = |field: &mut Option<String>, value: &Option<String>| {
+            if value.is_some() {
+                field.clone_from(value);
+            }
+        };
+        set(&mut self.album, &info.album);
+        set(&mut self.genre, &info.genre);
+        self.tracknumber = info.tracknumber.or(self.tracknumber);
+        self.year = info.year.or(self.year);
+        self.duration = info.duration_secs().or(self.duration);
     }
 
     /// Create a playlist entry with metadata
@@ -144,19 +144,17 @@ impl PlaylistEntry {
         }
     }
 
-    /// Filename stem (without extension), used as the last-resort
-    /// display value when every metadata field is missing.
+    /// The file name without its extension, or the URL of a stream.
     pub fn filename_stem(&self) -> String {
+        if crate::is_stream_url(&self.path) {
+            return self.path.display().to_string();
+        }
         self.path
             .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown")
-            .to_string()
+            .map_or_else(|| "Unknown".into(), |s| s.to_string_lossy().into_owned())
     }
 
-    /// Get display name (title or filename). Kept for callers that
-    /// haven't been migrated to [`format_display`] yet — the result is
-    /// equivalent to `format_display("{title}")`.
+    /// The title, or the file name of an untitled track.
     pub fn display_name(&self) -> String {
         self.title.clone().unwrap_or_else(|| self.filename_stem())
     }
@@ -215,7 +213,7 @@ fn expand_template(template: &str, entry: &PlaylistEntry) -> String {
 fn render_token(token: &str, entry: &PlaylistEntry) -> String {
     match token {
         "artist" => entry.artist.clone().unwrap_or_default(),
-        "title" => entry.title.clone().unwrap_or_default(),
+        "title" => entry.display_name(),
         "album" => entry.album.clone().unwrap_or_default(),
         "genre" => entry.genre.clone().unwrap_or_default(),
         "tracknumber" => entry
@@ -271,44 +269,6 @@ fn collapse_empty_separators(s: &str) -> String {
         out.pop();
     }
     out.join(" ")
-}
-
-/// Resolve a track path from an M3U line against the playlist file's
-/// directory. Absolute paths (and anything when there's no base dir) are
-/// returned verbatim; relative paths are joined onto `base_dir`. Windows
-/// drive-absolute paths written with backslashes are treated as absolute.
-fn resolve_track_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
-    let candidate = PathBuf::from(raw);
-    // A radio / podcast URL is never relative to the playlist's folder.
-    let is_absolute = crate::is_stream_url(&candidate)
-        || candidate.is_absolute()
-        // Catch Windows-style `C:\...` even when parsed on Unix.
-        || raw.as_bytes().get(1) == Some(&b':')
-        || raw.starts_with('\\')
-        // Catch Unix-rooted `/abs/...` on Windows, where `is_absolute()`
-        // returns false for want of a drive letter. M3U lists routinely
-        // use `/`-rooted paths regardless of host OS — honour them verbatim
-        // rather than anchoring to the playlist dir.
-        || raw.starts_with('/');
-    match base_dir {
-        Some(dir) if !is_absolute => dir.join(candidate),
-        _ => candidate,
-    }
-}
-
-/// Express `target` relative to `base_dir` when it lives underneath it,
-/// otherwise return it unchanged (absolute). Kept deliberately simple — it
-/// strips a shared prefix rather than computing `../` chains, which covers
-/// the common "playlist sits at the library root" layout that Winamp
-/// produces. No filesystem access, so it's safe for not-yet-existing paths.
-fn relativize_path(target: &Path, base_dir: Option<&Path>) -> PathBuf {
-    match base_dir {
-        Some(dir) => target
-            .strip_prefix(dir)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| target.to_path_buf()),
-        None => target.to_path_buf(),
-    }
 }
 
 /// Sort order for playlist entries
@@ -426,22 +386,11 @@ impl Playlist {
     /// write so the playlist row picks up the user's edits without a
     /// restart. Out-of-range indices and unreadable files are no-ops.
     pub fn refresh_entry_metadata(&mut self, index: usize) {
-        let Some(entry) = self.entries.get_mut(index) else {
-            return;
-        };
-        let path = entry.path.clone();
-        if let Ok(info) = TrackInfo::from_file(&path) {
-            entry.title = info.title.or_else(|| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-            });
-            entry.artist = info.artist;
-            entry.album = info.album;
-            entry.tracknumber = info.tracknumber;
-            entry.year = info.year;
-            entry.duration = info.duration.map(|d| d.as_secs_f32());
-            entry.genre = info.genre;
+        if let Some(entry) = self.entries.get_mut(index) {
+            let mut fresh = PlaylistEntry::new(entry.path.clone());
+            if fresh.read_tags() {
+                *entry = fresh;
+            }
         }
     }
 
@@ -982,193 +931,6 @@ impl Playlist {
             .map(|(idx, _)| idx)
             .collect()
     }
-
-    /// Save playlist to .m3u file with absolute track paths.
-    pub fn save_m3u<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.write_m3u(path.as_ref(), false)
-    }
-
-    /// The one M3U writer. `relative` writes track paths relative to the
-    /// playlist's directory where possible. Each track gets an
-    /// `#EXTINF:<secs>,<label>` line — `-1` secs when the duration is
-    /// unknown (the M3U convention), label `Artist - Title` when both are
-    /// known, else the entry's display name. Written atomically.
-    fn write_m3u(&self, path: &Path, relative: bool) -> Result<()> {
-        use std::fmt::Write as _;
-        let base_dir = if relative { path.parent() } else { None };
-        let mut out = String::from("#EXTM3U\n");
-        for entry in &self.entries {
-            let secs = entry.duration.map_or(-1, |d| d.round() as i64);
-            let label = match (&entry.artist, &entry.title) {
-                (Some(artist), Some(title)) if !artist.is_empty() => {
-                    format!("{artist} - {title}")
-                }
-                _ => entry.display_name(),
-            };
-            let track = if relative {
-                relativize_path(&entry.path, base_dir)
-            } else {
-                entry.path.clone()
-            };
-            let _ = writeln!(out, "#EXTINF:{secs},{label}\n{}", track.display());
-        }
-        crate::write_atomic(path, out.as_bytes()).context("Failed to write .m3u file")
-    }
-
-    /// Load playlist from .m3u file.
-    ///
-    /// Relative track paths are resolved against the playlist file's parent
-    /// directory, so M3U files exported by Winamp (or any tool that writes
-    /// paths relative to the playlist location) load correctly. Absolute
-    /// paths are kept verbatim. `#EXTM3U` / `#EXTINF` metadata is honoured.
-    pub fn load_m3u<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(path.as_ref()).context("Failed to open .m3u file")?;
-        let reader = BufReader::new(file);
-
-        let base_dir = path.as_ref().parent().map(Path::to_path_buf);
-        let name = path
-            .as_ref()
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Playlist")
-            .to_string();
-
-        let mut playlist = Playlist::new(name);
-        let mut current_duration: Option<f32> = None;
-        let mut current_title: Option<String> = None;
-
-        for line in reader.lines() {
-            let line = line?;
-            let line = line.trim();
-
-            if line.is_empty() || line.starts_with("#EXTM3U") {
-                continue;
-            }
-
-            if let Some(extinf) = line.strip_prefix("#EXTINF:") {
-                // Parse EXTINF line: #EXTINF:duration,artist - title
-                let parts: Vec<&str> = extinf.splitn(2, ',').collect();
-                if parts.len() == 2 {
-                    // `-1` is the M3U spelling of "unknown duration".
-                    if let Ok(dur) = parts[0].trim().parse::<f32>()
-                        && dur >= 0.0
-                    {
-                        current_duration = Some(dur);
-                    }
-                    current_title = Some(parts[1].trim().to_string());
-                }
-            } else if !line.starts_with('#') {
-                // This is a file path — resolve relative paths against the
-                // playlist file's directory so portable M3Us load right.
-                let track_path = resolve_track_path(line, base_dir.as_deref());
-                let entry = PlaylistEntry::with_metadata(
-                    track_path,
-                    current_title.take(),
-                    None,
-                    None,
-                    current_duration.take(),
-                );
-                playlist.add_entry(entry);
-            }
-        }
-
-        Ok(playlist)
-    }
-
-    /// Save playlist to a .m3u file, writing each track path *relative* to
-    /// the playlist file's directory when possible. This produces portable
-    /// M3Us (the Winamp "relative paths" save option) that survive being
-    /// moved alongside their audio files. Tracks that can't be expressed
-    /// relative to `path` (e.g. on a different drive/root) fall back to
-    /// their absolute path. Mirror of [`save_m3u`] otherwise.
-    pub fn save_m3u_relative<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.write_m3u(path.as_ref(), true)
-    }
-
-    /// Save playlist to .pls file. Written atomically, like M3U.
-    pub fn save_pls<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        use std::fmt::Write as _;
-        let mut out = format!("[playlist]\nNumberOfEntries={}\n", self.entries.len());
-        for (i, entry) in self.entries.iter().enumerate() {
-            let num = i + 1;
-            let _ = writeln!(out, "File{}={}", num, entry.path.display());
-            if let Some(ref title) = entry.title {
-                let _ = writeln!(out, "Title{}={}", num, title);
-            }
-            if let Some(duration) = entry.duration {
-                let _ = writeln!(out, "Length{}={}", num, duration.round() as i32);
-            }
-        }
-        out.push_str("Version=2\n");
-        crate::write_atomic(path.as_ref(), out.as_bytes()).context("Failed to write .pls file")
-    }
-
-    /// Load playlist from .pls file
-    pub fn load_pls<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(path.as_ref()).context("Failed to open .pls file")?;
-        let reader = BufReader::new(file);
-
-        let name = path
-            .as_ref()
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Playlist")
-            .to_string();
-
-        let mut playlist = Playlist::new(name);
-        let mut entries_map: std::collections::HashMap<usize, PlaylistEntry> =
-            std::collections::HashMap::new();
-
-        for line in reader.lines() {
-            let line = line?;
-            let line = line.trim();
-
-            if line.is_empty() || line.starts_with('[') {
-                continue;
-            }
-
-            if let Some(eq_pos) = line.find('=') {
-                let key = &line[..eq_pos];
-                let value = &line[eq_pos + 1..];
-
-                if let Some(num_str) = key.strip_prefix("File") {
-                    if let Ok(num) = num_str.parse::<usize>() {
-                        let entry = entries_map
-                            .entry(num)
-                            .or_insert_with(|| PlaylistEntry::new(PathBuf::from(value)));
-                        entry.path = PathBuf::from(value);
-                    }
-                } else if let Some(num_str) = key.strip_prefix("Title") {
-                    if let Ok(num) = num_str.parse::<usize>() {
-                        let entry = entries_map
-                            .entry(num)
-                            .or_insert_with(|| PlaylistEntry::new(PathBuf::new()));
-                        entry.title = Some(value.to_string());
-                    }
-                } else if let Some(num_str) = key.strip_prefix("Length")
-                    && let Ok(num) = num_str.parse::<usize>()
-                    && let Ok(dur) = value.parse::<f32>()
-                {
-                    let entry = entries_map
-                        .entry(num)
-                        .or_insert_with(|| PlaylistEntry::new(PathBuf::new()));
-                    entry.duration = Some(dur);
-                }
-            }
-        }
-
-        // Sort by index and add to playlist
-        let mut indices: Vec<usize> = entries_map.keys().copied().collect();
-        indices.sort();
-
-        for idx in indices {
-            if let Some(entry) = entries_map.remove(&idx) {
-                playlist.add_entry(entry);
-            }
-        }
-
-        Ok(playlist)
-    }
 }
 
 /// What advancing to the next track does.
@@ -1234,6 +996,7 @@ fn same_album(a: &PlaylistEntry, b: &PlaylistEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn listening_context_follows_album_neighbours_and_shuffle() {
@@ -1294,10 +1057,43 @@ mod tests {
     }
 
     #[test]
-    fn format_display_collapses_missing_title() {
+    fn format_display_names_an_untitled_track_after_its_file() {
         let e = entry("/m/x.mp3", None, Some("Band"));
-        // No title → trailing " - " must not survive.
-        assert_eq!(e.format_display("{artist} - {title}"), "Band");
+        assert_eq!(e.format_display("{artist} - {title}"), "Band - x");
+        let e = entry("http://h/live.mp3", None, None);
+        assert_eq!(e.format_display("{artist} - {title}"), "http://h/live.mp3");
+    }
+
+    #[test]
+    fn tags_complete_an_entry_without_emptying_it() {
+        let mut e = entry("/m/x.mp3", Some("Band - Song"), None);
+        e.duration = Some(61.0);
+        let tags = |title: Option<&str>| TrackInfo {
+            id: crate::MediaId::new("x"),
+            title: title.map(String::from),
+            artist: Some("Band".into()),
+            album: Some("Album".into()),
+            album_artist: None,
+            duration: None,
+            sample_rate: None,
+            channels: None,
+            layout: None,
+            codec: None,
+            bitrate: None,
+            tracknumber: Some(3),
+            year: None,
+            genre: None,
+            gain: Default::default(),
+            live: false,
+        };
+        // Tags without a title: the one there is stays, artist and all.
+        e.complete(&tags(None));
+        assert_eq!(e.format_display("{artist} - {title}"), "Band - Song");
+        assert_eq!(e.album.as_deref(), Some("Album"));
+        e.complete(&tags(Some("Song")));
+        assert_eq!(e.format_display("{artist} - {title}"), "Band - Song");
+        assert_eq!(e.artist.as_deref(), Some("Band"));
+        assert_eq!((e.tracknumber, e.duration), (Some(3), Some(61.0)));
     }
 
     #[test]
@@ -1852,99 +1648,6 @@ mod tests {
                 idx
             );
         }
-    }
-
-    #[test]
-    fn load_m3u_resolves_relative_paths() {
-        use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!("oneamp_m3u_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let m3u = dir.join("list.m3u");
-        {
-            let mut f = File::create(&m3u).unwrap();
-            // Mix of relative and absolute paths.
-            writeln!(f, "#EXTM3U").unwrap();
-            writeln!(f, "#EXTINF:120,Band - Song").unwrap();
-            writeln!(f, "music/track1.mp3").unwrap();
-            writeln!(f, "/abs/track2.mp3").unwrap();
-            writeln!(f, "http://radio.example/stream").unwrap();
-        }
-
-        let pl = Playlist::load_m3u(&m3u).unwrap();
-        assert_eq!(pl.len(), 3);
-        // A stream URL is kept verbatim, not anchored to the folder.
-        assert_eq!(
-            pl.get_entry(2).unwrap().path,
-            PathBuf::from("http://radio.example/stream")
-        );
-        // Relative path is anchored to the playlist's directory.
-        assert_eq!(pl.get_entry(0).unwrap().path, dir.join("music/track1.mp3"));
-        // Absolute path is left verbatim.
-        assert_eq!(
-            pl.get_entry(1).unwrap().path,
-            PathBuf::from("/abs/track2.mp3")
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn save_m3u_relative_strips_base_dir() {
-        use std::io::Read as _;
-        let dir = std::env::temp_dir().join(format!("oneamp_m3u_save_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let m3u = dir.join("list.m3u");
-
-        let mut pl = Playlist::new("Test".to_string());
-        pl.add_entry(PlaylistEntry::new(dir.join("a/song.mp3")));
-        pl.add_entry(PlaylistEntry::new(PathBuf::from("/elsewhere/other.mp3")));
-        pl.save_m3u_relative(&m3u).unwrap();
-
-        let mut content = String::new();
-        File::open(&m3u)
-            .unwrap()
-            .read_to_string(&mut content)
-            .unwrap();
-        // Under the base dir → relative; outside → absolute fallback.
-        assert!(content.contains("a/song.mp3"));
-        assert!(content.contains("/elsewhere/other.mp3"));
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn save_m3u_extinf_format_and_round_trip() {
-        let dir = std::env::temp_dir().join(format!("oneamp_m3u_fmt_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let m3u = dir.join("list.m3u");
-
-        let mut pl = Playlist::new("Test".to_string());
-        pl.add_entry(PlaylistEntry::with_metadata(
-            PathBuf::from("/m/a.mp3"),
-            Some("Title".into()),
-            Some("Artist".into()),
-            None,
-            Some(180.2),
-        ));
-        pl.add_entry(PlaylistEntry::with_metadata(
-            PathBuf::from("/m/b.mp3"),
-            Some("Solo".into()),
-            None,
-            None,
-            None,
-        ));
-        pl.save_m3u(&m3u).unwrap();
-
-        let content = std::fs::read_to_string(&m3u).unwrap();
-        assert_eq!(
-            content,
-            "#EXTM3U\n#EXTINF:180,Artist - Title\n/m/a.mp3\n#EXTINF:-1,Solo\n/m/b.mp3\n"
-        );
-        let loaded = Playlist::load_m3u(&m3u).unwrap();
-        assert_eq!(loaded.entries()[0].duration, Some(180.0));
-        assert_eq!(loaded.entries()[1].duration, None);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn numbered(n: usize) -> Playlist {

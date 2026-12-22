@@ -25,10 +25,15 @@ pub mod equalizer_presets;
 pub mod error;
 #[cfg(feature = "desktop")]
 pub mod playlist;
+#[cfg(feature = "http")]
+pub mod playlist_file;
 pub mod queue;
 #[cfg(feature = "desktop")]
 pub mod recent_files;
+#[cfg(feature = "desktop")]
+pub mod serde_path;
 pub mod settings;
+mod text;
 
 #[cfg(feature = "http")]
 pub mod access;

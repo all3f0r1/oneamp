@@ -201,7 +201,7 @@ pub struct AppConfig {
     #[serde(default = "default_first_run")]
     pub first_run: bool,
     /// Path to a `.wsz` Winamp skin file. `None` falls back to the built-in default skin.
-    #[serde(default)]
+    #[serde(default, with = "oneamp_core::serde_path::option")]
     pub skin_path: Option<PathBuf>,
     /// Stem name of a bundled skin (e.g. `"base-2.91"`,
     /// `"Winamp5_Classified_v5.5"`) chosen from the skin picker. When
@@ -312,7 +312,7 @@ pub struct AppConfig {
     /// `<config_dir>/oneamp/skins`. The Skins… dialog lets the user point
     /// this elsewhere (network share, music drive, …). Bundled and
     /// system-wide skin paths are always scanned in addition to this.
-    #[serde(default)]
+    #[serde(default, with = "oneamp_core::serde_path::option")]
     pub user_skins_dir: Option<PathBuf>,
     /// Template string used to render each playlist row. Tokens are
     /// `{artist}`, `{title}`, `{album}`, `{genre}`, `{tracknumber}`,

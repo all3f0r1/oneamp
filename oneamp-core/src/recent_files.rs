@@ -15,6 +15,7 @@ const MAX_RECENT_FILES: usize = 20;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecentFile {
     /// Path to the file
+    #[serde(with = "crate::serde_path")]
     pub path: PathBuf,
     /// Last played timestamp (Unix timestamp)
     pub last_played: u64,

@@ -337,7 +337,7 @@ pub struct OneAmpApp {
     jump_dialog: Option<crate::jump_dialog::JumpDialog>,
     preferences_open: bool,
     /// Background add of files / folders / playlist files, if running.
-    import: Option<import::Import>,
+    imports: std::collections::VecDeque<import::Import>,
     /// ReplayGain figures OneAmp measured for untagged files.
     rg_cache: rg_scan::GainCache,
     /// Background ReplayGain analysis, if running.
@@ -720,7 +720,7 @@ impl OneAmpApp {
             pl_cursor: None,
             jump_dialog: None,
             preferences_open: false,
-            import: None,
+            imports: Default::default(),
             rg_cache: rg_scan::GainCache::load(),
             rg_scan: None,
             prefs_tab: Default::default(),
@@ -1325,7 +1325,7 @@ impl eframe::App for OneAmpApp {
         self.windows.inject_forwarded_input(ctx);
         self.handle_keyboard(ctx);
         self.handle_drops(ctx);
-        self.poll_import(ctx);
+        self.poll_imports(ctx);
         self.poll_replaygain_scan();
 
         let spectrum = self.audio.get_spectrum_data();
@@ -1628,7 +1628,7 @@ impl eframe::App for OneAmpApp {
         // to those threads if that ever matters.
         let shown = ctx.input(|i| i.viewport().minimized != Some(true));
         let busy =
-            self.import.is_some() || (shown && self.state.playback == PlaybackState::Playing);
+            !self.imports.is_empty() || (shown && self.state.playback == PlaybackState::Playing);
         ctx.request_repaint_after(if busy { PLAYING_FRAME } else { IDLE_FRAME });
     }
 

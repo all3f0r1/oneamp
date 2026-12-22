@@ -153,8 +153,7 @@ impl OneAmpApp {
                 }
             }
             PlaylistAction::Clear => {
-                self.remember_for_undo();
-                self.playlist.clear();
+                self.empty_playlist();
                 self.audio.send_command(AudioCommand::Stop);
             }
             PlaylistAction::SaveM3u => {
@@ -164,15 +163,8 @@ impl OneAmpApp {
                     .add_filter("PLS playlist", &["pls"])
                     .save_file()
                 {
-                    let is_pls = path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pls"));
-                    let result = if is_pls {
-                        self.playlist.save_pls(&path)
-                    } else {
-                        self.playlist.save_m3u(&path)
-                    };
-                    if let Err(e) = result {
+                    let entries = self.playlist.entries();
+                    if let Err(e) = oneamp_core::playlist_file::save(&path, entries) {
                         crate::dialog_util::show_error(&format!("Failed to save playlist: {}", e));
                     }
                 }
@@ -184,8 +176,7 @@ impl OneAmpApp {
                 {
                     // Load = replace, like Winamp; Ctrl+Z brings the old
                     // list back.
-                    self.remember_for_undo();
-                    self.playlist.clear();
+                    self.empty_playlist();
                     self.start_import(vec![path], false);
                 }
             }
@@ -219,8 +210,7 @@ impl OneAmpApp {
             .add_filter("Audio and playlists", &exts)
             .pick_files()
         {
-            self.remember_for_undo();
-            self.playlist.clear();
+            self.empty_playlist();
             self.start_import(paths, true);
         }
     }
@@ -233,6 +223,13 @@ impl OneAmpApp {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             self.start_import(vec![folder], false);
         }
+    }
+
+    /// Remove everything (undoable), and what was still being added.
+    fn empty_playlist(&mut self) {
+        self.remember_for_undo();
+        self.imports.clear();
+        self.playlist.clear();
     }
 
     /// Snapshot the playlist before a destructive edit (remove, clear,
