@@ -360,7 +360,8 @@ mod files {
             assert_eq!(paths[4], PathBuf::from("D:\\gone.mp3"));
         }
 
-        #[cfg(unix)]
+        // The file systems of macOS don't take such names.
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_name_that_is_not_unicode_is_kept() {
             let dir = Dir::new("bytes");
