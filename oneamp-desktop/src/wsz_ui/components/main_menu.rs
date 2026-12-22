@@ -12,10 +12,7 @@
 //!
 //! ## Typography
 //!
-//! Text uses the active skin's bundled TTF (registered as
-//! `WSZ_PLEDIT_FONT_FAMILY`) when available. Stock Winamp skins like
-//! base-2.91 don't ship a TTF; in that case we fall back to egui's
-//! proportional family. Checkmarks and submenu arrows are drawn as
+//! Text uses the font of the skin (`fonts::skin_font`). Checkmarks and submenu arrows are drawn as
 //! geometric primitives (not glyphs) so they render identically across
 //! bitmap and TTF fonts — drawing them as text caused tofu boxes on
 //! pixel-art bitmap fonts that don't ship `✓` (U+2713) or `▸` (U+25B8).
@@ -29,9 +26,8 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use crate::app::WSZ_PLEDIT_FONT_FAMILY;
 use crate::wsz_ui::main_window::{MainWindowAction, VisualizerMode};
 
 /// One row in the menu (top-level or inside a submenu). Leaf rows emit
@@ -171,13 +167,12 @@ impl MainMenu {
         parent_ctx: &egui::Context,
         scale: f32,
         items: &[MenuItem],
-        skin_font_available: bool,
     ) -> Option<MainWindowAction> {
         if !self.open {
             return None;
         }
 
-        let font_id = font_id_for_menu(skin_font_available, 10.0 * scale);
+        let font_id = crate::fonts::skin_font(10.0 * scale);
         let row_h = (font_id.size + 4.0 * scale).max(14.0 * scale);
 
         // 1. Screen-space position of the Menu button (logical points).
@@ -484,17 +479,6 @@ fn ellipsize(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Pick the FontId for the menu text. Mirrors `pledit_font_id` in
-/// `playlist_window` — uses the skin's bundled TTF when present so the
-/// menu visually matches the rest of the player.
-fn font_id_for_menu(skin_font_available: bool, size: f32) -> FontId {
-    if skin_font_available {
-        FontId::new(size, FontFamily::Name(WSZ_PLEDIT_FONT_FAMILY.into()))
-    } else {
-        FontId::proportional(size)
-    }
-}
-
 /// Width of a single panel: max label width across every row plus the
 /// check / arrow gutters reserved for that panel. Rounded up so the
 /// rightmost label has a small margin from the panel border. Takes a
@@ -508,6 +492,7 @@ fn panel_width(ctx: &egui::Context, items: &[MenuItem], font_id: &FontId, scale:
 
     let mut max_text = 0.0_f32;
     for item in items {
+        crate::fonts::need(ctx, font_id, &item.label);
         let galley_w = ctx.fonts(|f| {
             let galley = f.layout_no_wrap(item.label.clone(), font_id.clone(), Color32::WHITE);
             galley.size().x
@@ -617,9 +602,6 @@ pub struct MenuContext {
     /// Whether the "Resume long files" preference is on. Drives the
     /// ✓ in the Audio menu. Persisted via `AppConfig::resume_long_files`.
     pub resume_long_files: bool,
-    /// Whether the active skin shipped a TTF — drives font selection for
-    /// the menu text so the popup matches the rest of the player.
-    pub skin_font_available: bool,
 }
 
 /// Build the full menu tree from `ctx`. All labels are in English to

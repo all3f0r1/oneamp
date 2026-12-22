@@ -3846,6 +3846,7 @@ dependencies = [
  "souvlaki",
  "tempfile",
  "tray-icon",
+ "ttf-parser",
  "ureq",
 ]
 

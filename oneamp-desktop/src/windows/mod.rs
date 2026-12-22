@@ -242,11 +242,6 @@ impl WszWindowCoordinator {
         // Snapshot every menu-driven flag in one shot so the titlebar
         // menu's `build_menu_items` reads consistent state for the frame
         // it paints.
-        // Whether the active skin's bundled TTF is loaded — the menu
-        // uses it for label rendering when present, mirroring the
-        // playlist row font choice. Computed from the main window's
-        // skin so the menu visually matches the rest of the player.
-        let skin_font_available = self.main_window.skin().font_data.is_some();
         self.main_window
             .set_menu_context(crate::wsz_ui::components::MenuContext {
                 always_on_top,
@@ -268,7 +263,6 @@ impl WszWindowCoordinator {
                 sleep_timer_minutes,
                 stop_after_current,
                 resume_long_files,
-                skin_font_available,
             });
 
         // Always show main window

@@ -21,6 +21,9 @@ oneamp-core = { path = "../oneamp-core" }
 # GUI framework
 eframe = { version = "0.30", features = ["wgpu"] }
 egui = "0.30"
+# Which letters a font has. The parser egui itself reads fonts with, so what
+# this one accepts egui does too.
+ttf-parser = "0.25"
 
 # Error handling
 anyhow.workspace = true

@@ -513,9 +513,7 @@ impl WszMainWindow {
         let scale = self.renderer.get_scale();
         let ctx = self.menu_context.as_ref()?;
         let items = build_menu_items(ctx);
-        let skin_font_available = ctx.skin_font_available;
-        self.main_menu
-            .render(parent_ctx, scale, &items, skin_font_available)
+        self.main_menu.render(parent_ctx, scale, &items)
     }
 
     pub fn update(&mut self, events: &[AudioEvent]) {

@@ -1,6 +1,6 @@
 use super::{
     BOTTOM_H, DragKind, LEFT_W, PARENTS, PL_WIDTH, PlaylistAction, PlaylistWindow, RIGHT_W,
-    ROW_H_SKIN, SUB_ATLAS_Y, SUB_H, TITLE_H, pledit_font_id,
+    ROW_H_SKIN, SUB_ATLAS_Y, SUB_H, TITLE_H,
 };
 use crate::wsz_ui::components::bitmap_font;
 use egui::{Pos2, Rect, Sense, Vec2};
@@ -330,7 +330,8 @@ impl PlaylistWindow {
             } else {
                 row_color
             };
-            let row_font = pledit_font_id(self.renderer.get_skin(), 9.0 * scale);
+            let row_font = crate::fonts::skin_font(9.0 * scale);
+            crate::fonts::need(ui.ctx(), &row_font, &title_text);
             let row_left = row_rect.min + Vec2::new(4.0 * scale, 1.0 * scale);
             let row_right = Pos2::new(row_rect.max.x - 4.0 * scale, row_rect.min.y + 1.0 * scale);
 

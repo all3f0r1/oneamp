@@ -2,29 +2,12 @@ mod input;
 mod paint;
 
 use super::renderer::WszRenderer;
-use crate::app::WSZ_PLEDIT_FONT_FAMILY;
 use crate::audio::Transport;
 use egui::{Color32, Context, Pos2, Rect, Vec2};
 use oneamp_core::AudioEvent;
 use oneamp_core::PlaylistEntry;
 use oneamp_core::wsz::skin::WszSkin;
 use std::sync::Arc;
-
-/// Pick the FontId for playlist text. When the skin shipped a TTF in its
-/// archive (registered as `WSZ_PLEDIT_FONT_FAMILY` at load time, see
-/// `app::apply_skin_fonts`), use it. Otherwise fall back to egui's
-/// proportional family — base-2.91 (and most stock Winamp skins) request
-/// `Font=Arial` in `pledit.txt` and don't ship a TTF, so the proportional
-/// family gets us closest to Winamp's playlist look. Monospace was the
-/// old fallback and made rows look like a terminal pane instead of the
-/// Arial-rendered playlist users expect.
-pub(super) fn pledit_font_id(skin: &WszSkin, size: f32) -> egui::FontId {
-    if skin.font_data.is_some() {
-        egui::FontId::new(size, egui::FontFamily::Name(WSZ_PLEDIT_FONT_FAMILY.into()))
-    } else {
-        egui::FontId::proportional(size)
-    }
-}
 
 /// Action emitted by the playlist window for the application to handle.
 /// The window itself does not own the playlist state — it renders a slice

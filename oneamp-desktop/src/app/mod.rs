@@ -16,8 +16,7 @@ mod rg_scan;
 mod skin;
 mod state;
 
-pub use skin::WSZ_PLEDIT_FONT_FAMILY;
-use skin::{apply_skin_fonts, load_skin_from_config};
+use skin::load_skin_from_config;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
@@ -290,14 +289,7 @@ pub struct OneAmpApp {
     /// When the last frame began; `None` when the display sets the pace.
     unsynced_frame: Option<std::time::Instant>,
 
-    /// TTF/OTF bytes the current skin asked us to register as the
-    /// playlist font. Bumped on every skin load (boot + Alt+S); the
-    /// `update` tick checks `fonts_dirty` and replays
-    /// `egui::Context::set_fonts`. We can't do this from `new()` —
-    /// `set_fonts` reaches into the Context and we don't have one until
-    /// the first frame.
-    skin_font_data: Option<std::sync::Arc<Vec<u8>>>,
-    fonts_dirty: bool,
+    fonts: crate::fonts::Fonts,
 
     /// "Always on Top" — driven by the clutterbar Options menu, persisted
     /// in `AppConfig::always_on_top`, mirrored into `WszMainWindow` each
@@ -615,7 +607,10 @@ impl OneAmpApp {
             config.skin_path.as_deref(),
             config.bundled_skin_name.as_deref(),
         );
-        let skin_font_data = skin.font_data.clone();
+        let fonts = crate::fonts::Fonts::new(
+            cc.egui_ctx.clone(),
+            skin.font_data.as_ref().map(|font| &font[..]),
+        );
         let mut windows = WszWindowCoordinator::with_initial(
             skin,
             render_scale / native_ppp,
@@ -704,8 +699,7 @@ impl OneAmpApp {
             mac_menu,
             tray,
             menu_bindings,
-            skin_font_data,
-            fonts_dirty: true,
+            fonts,
             always_on_top,
             always_on_top_applied: false,
             ipc_rx,
@@ -1283,12 +1277,7 @@ impl eframe::App for OneAmpApp {
             ctx.set_zoom_factor(1.0);
         }
 
-        // Replay set_fonts when the active skin changed (boot is just the
-        // first dirty edge). set_fonts is heavy — don't run it every frame.
-        if self.fonts_dirty {
-            apply_skin_fonts(ctx, self.skin_font_data.as_ref());
-            self.fonts_dirty = false;
-        }
+        self.fonts.refresh();
 
         // Push the persisted WindowLevel once at startup. Sending it from
         // `new()` would have no effect — the viewport doesn't exist yet.

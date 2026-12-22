@@ -122,6 +122,7 @@ impl Line {
         }
         let color = sheet.map_or(Color32::from_rgb(0, 255, 0), ink);
         let font = FontId::proportional(8.5 * renderer.get_scale());
+        crate::fonts::need(ui.ctx(), &font, text);
         Line::Font(ui.painter().layout_no_wrap(text.to_string(), font, color))
     }
 
