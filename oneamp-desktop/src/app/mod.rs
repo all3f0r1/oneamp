@@ -1359,9 +1359,6 @@ impl eframe::App for OneAmpApp {
         self.poll_replaygain_scan();
 
         self.show_title(ctx);
-        let spectrum = self.audio.get_spectrum_data();
-        let waveform = self.audio.get_waveform_data();
-        let meter = self.audio.get_meter_data();
         let menu = MenuContext {
             shuffle: self.playlist.is_shuffle_enabled(),
             repeat: self.state.repeat_mode,
@@ -1426,9 +1423,6 @@ impl eframe::App for OneAmpApp {
         let actions = self.windows.collect_actions(
             ctx,
             self.audio.engine(),
-            &spectrum[..],
-            waveform.as_ref(),
-            meter.as_ref(),
             &events,
             entries_view,
             current_view,

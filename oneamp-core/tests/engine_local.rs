@@ -8,7 +8,7 @@ use oneamp_core::symphonia_player::MediaSource;
 use oneamp_core::{
     AudioCommand, AudioEvent, AudioSettings, CancelToken, EngineConfig, ErrorCategory,
     MediaDescriptor, MediaId, MediaLocation, OutputPolicy, PlayerError, PlayerState, RepeatMode,
-    SourceFactory,
+    SourceFactory, Visuals,
 };
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -124,6 +124,47 @@ fn a_seek_says_at_once_where_it_goes() {
     rig.wait_for(T, at(2000));
     rig.wait_for(T, |e| matches!(e, AudioEvent::Seeked { .. }));
     assert_eq!(rig.engine.snapshot().position, Duration::from_secs(2));
+}
+
+#[test]
+fn the_display_shows_what_is_heard() {
+    let path = late_tone_file("late.wav", 48000, 1.0, 1.6);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    assert_eq!(*rig.engine.visuals(), Visuals::silence());
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path),
+        paused: false,
+    });
+    loaded(&mut rig);
+    // The tone is decoded half a second and more before it is heard.
+    let (mut before, mut after) = (0, 0);
+    loop {
+        let from = rig.engine.snapshot().position.as_secs_f32();
+        let seen = rig.engine.visuals();
+        let to = rig.engine.snapshot().position.as_secs_f32();
+        if to < 0.9 {
+            assert_eq!(seen.peak, [0.0; 2], "at {to}");
+            before += 1;
+        } else if (1.1..1.4).contains(&from) && to < 1.45 {
+            assert!((0.49..0.51).contains(&seen.peak[0]), "at {from}: {seen:?}");
+            after += 1;
+        } else if from > 1.45 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(before > 20 && after > 10, "{before}, {after}");
+    // It holds still during a pause, and goes with the sound.
+    rig.send(AudioCommand::Pause);
+    rig.wait_state(T, PlayerState::Paused);
+    let held = rig.engine.visuals();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(rig.engine.visuals(), held);
+    assert_ne!(*held, Visuals::silence());
+    rig.send(AudioCommand::Stop);
+    rig.wait_for(T, |e| matches!(e, AudioEvent::Stopped));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(*rig.engine.visuals(), Visuals::silence());
 }
 
 /// The end of a media is still being heard when its successor is already

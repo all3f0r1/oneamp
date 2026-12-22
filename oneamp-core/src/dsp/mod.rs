@@ -476,9 +476,8 @@ impl Chain {
 
     /// Process interleaved input-layout frames in place. Returns the
     /// number of valid output samples at the front of `buf` (fewer than
-    /// `buf.len()` when the input is folded to stereo). `tap` sees the
-    /// post-EQ signal — the player's visualisation reads it there.
-    pub fn process_with_tap(&mut self, buf: &mut [f32], mut tap: impl FnMut(&[f32], u16)) -> usize {
+    /// `buf.len()` when the input is folded to stereo).
+    pub fn process(&mut self, buf: &mut [f32]) -> usize {
         let in_ch = usize::from(self.layout.channels());
         let usable = buf.len() - buf.len() % in_ch;
         let n = match &self.fold {
@@ -492,22 +491,15 @@ impl Chain {
                 1 => self.eq.process_mono_in_place(out),
                 _ => self.eq.process_stereo_in_place(out),
             }
-            tap(out, ch as u16);
             self.loudness.process(out, ch);
             if self.params.mono {
                 mono_downmix(out, ch);
             }
-        } else {
-            tap(out, ch as u16);
         }
         self.gain.process(out, ch);
         self.balance.process(out, ch);
         self.limiter.process(out);
         n
-    }
-
-    pub fn process(&mut self, buf: &mut [f32]) -> usize {
-        self.process_with_tap(buf, |_, _| {})
     }
 }
 
@@ -584,7 +576,7 @@ impl Processor {
     }
 
     /// Process interleaved frames in place; returns the valid output
-    /// sample count (see [`Chain::process_with_tap`]).
+    /// sample count (see [`Chain::process`]).
     pub fn process(&mut self, buf: &mut [f32]) -> usize {
         let in_ch = usize::from(self.chain.input_layout().channels());
         self.track.process(buf, in_ch);

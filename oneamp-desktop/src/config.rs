@@ -276,7 +276,7 @@ pub struct AppConfig {
     /// oscilloscope style). Persisted so the user's Winamp-style tuning
     /// survives a restart.
     #[serde(default)]
-    pub visualizer_options: crate::wsz_ui::components::visualization::VisualizerOptions,
+    pub visualizer_options: crate::wsz_ui::components::visualizer::VisualizerOptions,
     /// Whether the player was last in shade (compact 14-px) mode. Restored
     /// at startup so a user who prefers the mini bar keeps it across
     /// sessions.
@@ -398,8 +398,7 @@ impl Default for AppConfig {
             last_notified_update_version: None,
             user_scale: None,
             visualizer_mode: VisualizerModeConfig::default(),
-            visualizer_options:
-                crate::wsz_ui::components::visualization::VisualizerOptions::default(),
+            visualizer_options: crate::wsz_ui::components::visualizer::VisualizerOptions::default(),
             shade_mode: false,
             show_equalizer: false,
             show_playlist: false,

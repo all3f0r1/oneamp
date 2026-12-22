@@ -44,10 +44,10 @@ So: build the thing.
 - **EQ AUTO** — Winamp's per-track auto-load presets: *PRESETS › Auto-load for this track*, then AUTO on. An auto-loaded preset never overwrites your saved curve. Double-click a slider to reset it; hover to read its exact frequency and gain.
 - **Preferences** — `Ctrl+P`: General, Playback, Playlist, Equalizer (rename / delete presets), Appearance, Shortcuts.
 - **Native `.wsz` skins** — drop any classic Winamp skin onto OneAmp via `Alt+S`. A bundled default skin ships embedded in the binary, so first launch is never naked egui.
-- **Visualizer** — three modes (click-cycle Spectrum → Oscilloscope → Peak meter → Off), all painted in the skin's authentic viscolor palette:
-    - *Spectrum analyzer* — 2048-point Hann-windowed FFT with DC removal (DC-biased files no longer pin bins 0/1 high), 21 Hz bin resolution (distinguishes 31.5 Hz and 63 Hz EQ bands), cap at 0.95 × Nyquist (~21 kHz — brilliance / air bands are no longer dead), dB-correct display (`magnitude / (FFT · 0.5) → 20·log10 → map [-60, 0] dBFS → [0, 1]`), max-of-bin reduction so transients show as crisp peaks instead of being averaged out. 16 log-spaced bins emitted directly by the engine (no double-binning).
-    - *Oscilloscope* — min/max decimation with a zero-crossing trigger, so a periodic signal renders at a stable phase across refreshes (no "scrolling") and an 8 kHz sine at 44.1 kHz keeps its full ±1.0 excursion instead of aliasing into a phantom slow wave.
-    - *Peak / RMS meter* — stereo bars (L on top, R on bottom) reading from the **post-limiter** signal, so they reflect what's actually heading to the device. Fill tracks one-pole smoothed RMS (τ = 300 ms, sample-rate-aware), bar width is log-scaled `-40..0 dBFS → 0..76 cells`, peak-hold cap falls at 0.6/s (≈1.7 s full-scale decay) for the classic VU peak-hold feel.
+- **Visualizer** — spectrum, oscilloscope or level meter, one click after the other, pixel by pixel in the skin's own colours. It follows the sound that leaves the speakers, not the half second and more that is decoded ahead of it:
+    - *Spectrum* — 19 half-octave bars from 30 Hz to 18 kHz, whatever the sample rate. Each shows the power in its band, both channels together, over 60 dB: a tone reads its real level, and music, close to pink noise, fills the display evenly. Bars rise at once and fall slowly, with a mark hanging above them.
+    - *Oscilloscope* — 13 ms, starting where the wave rises through zero so that a steady tone stands still, with the highest and lowest value of every column so that nothing fast is lost. Lines, dots or solid.
+    - *Level meter* — left above right: the level of the last 300 ms over 40 dB, and a mark on the peaks.
 - **Custom chrome** — no OS title bar fighting the skin. Pixel-perfect drag, double-click to shade, the whole bit.
 - **Update check** — a one-shot background ping to the GitHub Releases API at startup, surfaced as a single desktop notification when a newer version ships. No download, no auto-install, no network call after the first second of launch.
 - **Distribution** — every tag produces a tarball, a `.deb`, an `.rpm`, a Flatpak bundle, a Snap, a Windows MSI + portable ZIP, and a macOS universal DMG. Arch users build from source via the [`PKGBUILD`](packaging/arch/PKGBUILD).
@@ -160,7 +160,7 @@ Three threads, three transports picked to fit the load:
 
 1. **GUI** (`egui` + `wgpu`) — input, skin rendering, UI state.
 2. **Audio** (`symphonia` + `cpal` + `rubato`) — decoding, EQ, loudness, balance, preamp, limiter, output. Commands arrive over a `crossbeam_channel` (`recv_timeout(5 ms)` — the thread parks in the kernel when idle instead of busy-spinning), PCM exits via a lock-free `ringbuf` SPSC split to the cpal real-time callback (wait-free `try_pop`, drain-on-seek via an `AtomicBool` flag picked up consumer-side).
-3. **Visualization** — reads spectrum / waveform / meter snapshots via `Arc<ArcSwap<…>>` accessors (`AudioEngine::latest_spectrum`, `latest_waveform`, `latest_meter`). Wait-free in both directions, bounded at one `Arc` per refresh — a paused or throttled UI can't pile up unread events the way an unbounded channel would.
+3. **Visualization** — `AudioEngine::visuals` hands over the latest spectrum, waveform and levels of the sound being heard, as one `Arc`, wait-free. The engine works them out only while somebody looks.
 
 The cross-platform desktop integrations (single-instance IPC, media bus, notifications) live behind `oneamp-desktop/src/platform/` and route to per-OS backends via `interprocess`, `souvlaki`, and `notify-rust`.
 

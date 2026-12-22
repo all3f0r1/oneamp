@@ -2,10 +2,8 @@ mod input;
 mod paint;
 mod spots;
 
-use super::components::visualization::VisualizerOptions;
 use super::components::{
-    Clock, MainMenu, MenuContext, Oscilloscope, PeakMeter, Slider, SpectrumAnalyzer, TitleScroller,
-    menu_items,
+    Clock, MainMenu, MenuContext, Slider, TitleScroller, Visualizer, menu_items,
 };
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
@@ -16,13 +14,13 @@ use spots::Spot;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Which visualizer is drawn in the main window's (24,43) 76×16 zone.
-/// Cycled by clicking the zone — same behaviour as classic Winamp 2.x.
+/// What the visualizer shows. A click on it goes on to the next one, as in
+/// Winamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisualizerMode {
     Spectrum,
     Oscilloscope,
-    /// Stereo peak / RMS bars. Reads `AudioEngine::latest_meter`.
+    /// Levels of the left and right channels.
     PeakMeter,
     Off,
 }
@@ -157,9 +155,9 @@ pub enum MainWindowAction {
     /// Toggle the spectrum analyzer's floating peak-hold marker.
     SetSpectrumPeakHold(bool),
     /// Set the spectrum analyzer's peak-fall speed.
-    SetSpectrumFalloff(crate::wsz_ui::components::visualization::FalloffSpeed),
+    SetSpectrumFalloff(crate::wsz_ui::components::visualizer::FalloffSpeed),
     /// Set the oscilloscope render style (Lines / Dots / Solid).
-    SetOscilloscopeStyle(crate::wsz_ui::components::visualization::OscilloscopeStyle),
+    SetOscilloscopeStyle(crate::wsz_ui::components::visualizer::OscilloscopeStyle),
     /// User picked a sleep-timer duration from the Audio → Sleep timer
     /// submenu. `None` cancels the active timer; `Some(min)` arms a
     /// fresh one ending `min` minutes from now.
@@ -235,9 +233,7 @@ pub struct WszMainWindow {
     clock: Clock,
     play_state: PlayState,
     format: Option<Format>,
-    spectrum: SpectrumAnalyzer,
-    oscilloscope: Oscilloscope,
-    peak_meter: PeakMeter,
+    visualizer: Visualizer,
     title_scroller: TitleScroller,
     /// Last volume and mute, and balance, heard of: a change is announced
     /// in the title display.
@@ -279,9 +275,7 @@ impl WszMainWindow {
             clock: Clock::default(),
             play_state: PlayState::Stopped,
             format: None,
-            spectrum: SpectrumAnalyzer::new(),
-            oscilloscope: Oscilloscope::new(),
-            peak_meter: PeakMeter::new(),
+            visualizer: Visualizer::default(),
             title_scroller: TitleScroller::new(),
             volume: None,
             balance: None,
@@ -306,17 +300,14 @@ impl WszMainWindow {
         &mut self,
         ctx: &Context,
         audio_engine: Option<&AudioEngine>,
-        spectrum_data: &[f32],
-        waveform_data: &oneamp_core::WaveformSnapshot,
-        meter_data: &oneamp_core::MeterSnapshot,
     ) -> Option<MainWindowAction> {
-        if !spectrum_data.is_empty() {
-            self.spectrum.update(spectrum_data);
+        // It stands still during a pause.
+        if let Some(engine) = audio_engine
+            && self.visualizer_mode != VisualizerMode::Off
+            && matches!(self.play_state, PlayState::Playing | PlayState::Buffering)
+        {
+            self.visualizer.update(&engine.visuals());
         }
-        if !waveform_data.is_empty() {
-            self.oscilloscope.update(waveform_data);
-        }
-        self.peak_meter.update(meter_data);
 
         let size = Vec2::new(275.0, 116.0) * self.renderer.get_scale();
         egui::Area::new(egui::Id::new("wsz_main_window"))
@@ -370,15 +361,7 @@ impl WszMainWindow {
     /// doesn't show on the button: a change is announced in the title
     /// display.
     pub fn set_menu_context(&mut self, now: MenuContext) {
-        let VisualizerOptions {
-            spectrum_peak_hold,
-            spectrum_falloff,
-            oscilloscope_style,
-        } = now.visualizer_options;
-        self.spectrum
-            .set_options(spectrum_peak_hold, spectrum_falloff);
-        self.oscilloscope.set_style(oscilloscope_style);
-
+        self.visualizer.options = now.visualizer_options;
         if let Some(before) = &self.menu_context {
             if before.repeat != now.repeat {
                 let what = match now.repeat {
@@ -415,6 +398,7 @@ impl WszMainWindow {
                 AudioEvent::Stopped => {
                     self.play_state = PlayState::Stopped;
                     self.format = None;
+                    self.visualizer.clear();
                 }
                 AudioEvent::Position { position, duration } => {
                     let current = position.as_secs_f32();

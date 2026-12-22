@@ -28,24 +28,21 @@ use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::source::SourceConfig;
 use crate::symphonia_player::Block;
 use crate::track::TrackInfo;
-use crate::visualization::{
-    CAPTURE_FRAMES, FFT_SIZE, PeakRmsMeter, compute_spectrum, compute_waveform,
-};
+use crate::visualization::{Scope, Visuals};
 use crate::worker::{DecoderWorker, SourceInfo, WorkerMsg};
-use crate::{AudioCaptureBuffer, MeterSnapshot, WaveformSnapshot};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) struct Shared {
     pub events: Arc<EventQueue>,
     pub snapshot: Arc<ArcSwap<PlaybackSnapshot>>,
-    pub spectrum: Arc<ArcSwap<Vec<f32>>>,
-    pub waveform: Arc<ArcSwap<WaveformSnapshot>>,
-    pub meter: Arc<ArcSwap<MeterSnapshot>>,
+    pub visuals: Arc<ArcSwap<Visuals>>,
+    /// Set each time `visuals` is read.
+    pub watched: Arc<AtomicBool>,
     pub shutdown: Arc<AtomicBool>,
 }
 
@@ -53,7 +50,9 @@ const ACTIVE_WAIT: Duration = Duration::from_millis(5);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const POSITION_EVERY: Duration = Duration::from_millis(100);
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(50);
-const VIZ_EVERY: Duration = Duration::from_millis(33);
+const VISUALS_EVERY: Duration = Duration::from_millis(15);
+/// Nobody is watching when the last look is this old.
+const WATCHED_FOR: Duration = Duration::from_millis(500);
 /// Chunks written per turn at most, so commands stay responsive.
 const FILL_BUDGET: usize = 16;
 /// Below this much queued audio a starved source shows as buffering.
@@ -327,6 +326,7 @@ struct Pipeline {
     /// Frames of the chain's look-ahead still to drop: after a reset it
     /// first gives that much silence, and the audio must start at once.
     preroll: usize,
+    scope: Scope,
     segments: VecDeque<Segment>,
     pending_out: Vec<f32>,
     finish_requested: bool,
@@ -339,6 +339,7 @@ impl Pipeline {
         self.output.clear(next);
         self.chain.reset();
         self.preroll = self.chain.latency_frames();
+        self.scope.restart(self.written);
         self.segments.clear();
         self.pending_out.clear();
         self.finish_requested = false;
@@ -347,14 +348,32 @@ impl Pipeline {
 
     /// Run `chunk` through the chain; returns the frames of look-ahead
     /// silence removed from its front.
-    fn process(&mut self, chunk: &mut Vec<f32>, tap: impl FnMut(&[f32], u16)) -> usize {
-        let n = self.chain.process_with_tap(chunk, tap);
+    fn process(&mut self, chunk: &mut Vec<f32>) -> usize {
+        let n = self.chain.process(chunk);
         let ch = usize::from(self.out_channels.max(1));
         let dropped = self.preroll.min(n / ch);
         self.preroll -= dropped;
         chunk.truncate(n);
         chunk.drain(..dropped * ch);
         dropped
+    }
+
+    /// Give `samples` to the output, which takes them now or as soon as it
+    /// has room.
+    fn queue(&mut self, samples: &[f32]) {
+        self.scope.push(samples);
+        self.written += (samples.len() / usize::from(self.out_channels.max(1))) as u64;
+        self.pending_out.extend_from_slice(samples);
+        self.flush();
+    }
+
+    /// Whether the output took everything.
+    fn flush(&mut self) -> bool {
+        if !self.pending_out.is_empty() {
+            let taken = self.output.write(&self.pending_out);
+            self.pending_out.drain(..taken);
+        }
+        self.pending_out.is_empty()
     }
 
     fn audible_out(&self) -> u64 {
@@ -429,15 +448,15 @@ struct Core {
     stop_after_current: bool,
     output_reopens: u32,
     reopen: Option<(Instant, u32, f64)>,
-    capture: Mutex<AudioCaptureBuffer>,
-    vis_scratch: Vec<f32>,
-    fft: Arc<dyn rustfft::Fft<f32>>,
-    meter: PeakRmsMeter,
     last_position: Instant,
     /// The position jumped: say so now, playing or not.
     position_due: bool,
     last_snapshot: Instant,
-    last_viz: Instant,
+    last_visuals: Instant,
+    /// Until when the visualisations are worth working out.
+    watched_until: Option<Instant>,
+    /// Something else than silence is published.
+    visuals_shown: bool,
     seq: u64,
     dirty: bool,
     /// Events of this turn, released after the snapshot that reflects
@@ -452,7 +471,6 @@ fn layout_for(channels: u16) -> ChannelLayout {
 
 impl Core {
     fn new(cfg: EngineConfig, backend: Box<dyn OutputBackend>, sh: Shared) -> Self {
-        let mut planner = rustfft::FftPlanner::<f32>::new();
         let src = SourceConfig {
             #[cfg(feature = "http")]
             http: cfg.http,
@@ -485,14 +503,12 @@ impl Core {
             stop_after_current: false,
             output_reopens: 0,
             reopen: None,
-            capture: Mutex::new(AudioCaptureBuffer::new(CAPTURE_FRAMES * 2)),
-            vis_scratch: vec![0.0; CAPTURE_FRAMES * 2],
-            fft: planner.plan_fft_forward(FFT_SIZE),
-            meter: PeakRmsMeter::new(44100.0),
             last_position: Instant::now(),
             position_due: false,
             last_snapshot: Instant::now(),
-            last_viz: Instant::now(),
+            last_visuals: Instant::now(),
+            watched_until: None,
+            visuals_shown: false,
             seq: 0,
             dirty: true,
             outbox: Default::default(),
@@ -1200,6 +1216,11 @@ impl Core {
         let chain = Chain::new(rate, layout, &params)
             .map_err(|e| PlayerError::unsupported(e.to_string()))?;
         let out_channels = chain.output_channels();
+        let output_layout = if out_channels == layout.channels() {
+            layout
+        } else {
+            ChannelLayout::STEREO
+        };
         let preroll = chain.latency_frames();
         let req = OutputRequest {
             sample_rate: rate,
@@ -1210,7 +1231,6 @@ impl Core {
         output.set_volume(self.output_volume());
         output.set_paused(self.paused);
         let info = output.info();
-        self.meter.set_sample_rate(rate as f32);
         self.emit(AudioEvent::OutputChanged(info.clone()));
         self.pipeline = Some(Pipeline {
             output,
@@ -1221,6 +1241,7 @@ impl Core {
             out_channels,
             written: 0,
             preroll,
+            scope: Scope::new(rate, &output_layout),
             segments: VecDeque::new(),
             pending_out: Vec::new(),
             finish_requested: false,
@@ -1570,23 +1591,15 @@ impl Core {
             let Some(p) = self.pipeline.as_mut() else {
                 return;
             };
+            if !p.flush() {
+                return;
+            }
             if p.finish_requested {
-                if !p.finished && p.pending_out.is_empty() {
+                if !p.finished {
                     p.output.finish();
                     p.finished = true;
                 }
-                if !p.pending_out.is_empty() {
-                    let n = p.output.write(&p.pending_out);
-                    p.pending_out.drain(..n);
-                }
                 return;
-            }
-            if !p.pending_out.is_empty() {
-                let n = p.output.write(&p.pending_out);
-                p.pending_out.drain(..n);
-                if !p.pending_out.is_empty() {
-                    return;
-                }
             }
             if !p.output.wants_data() {
                 return;
@@ -1727,31 +1740,20 @@ impl Core {
         let Some(p) = self.pipeline.as_mut() else {
             return;
         };
-        let rate = p.rate;
-        let capture = &self.capture;
-        let dropped = p.process(&mut chunk, |s, ch| {
-            if let Ok(mut b) = capture.lock() {
-                b.update(s, rate, ch);
-            }
-        });
-        self.meter.process(&chunk, p.out_channels);
+        let dropped = p.process(&mut chunk);
         let untouched = untouched_src
             && !crossfading
             && p.chain.is_bypassed()
             && src_bits.is_some_and(|b| p.info.device_bits.is_none_or(|d| b <= d));
         self.untouched = untouched;
         p.output.set_exact(untouched);
-        let lat = (p.chain.latency_frames() - dropped) as f64 / f64::from(rate);
+        let lat = (p.chain.latency_frames() - dropped) as f64 / f64::from(p.rate);
         p.segments.push_back(Segment {
             out_start: p.written,
             instance,
             media_secs: secs - lat,
         });
-        p.written += (chunk.len() / usize::from(p.out_channels.max(1))) as u64;
-        let accepted = p.output.write(&chunk);
-        if accepted < chunk.len() {
-            p.pending_out.extend_from_slice(&chunk[accepted..]);
-        }
+        p.queue(&chunk);
     }
 
     /// Ask the chain for its lookahead tail and the output to flush.
@@ -1759,9 +1761,8 @@ impl Core {
         if let Some(p) = self.pipeline.as_mut() {
             let in_ch = usize::from(p.layout.channels());
             let mut tail = vec![0.0; p.chain.latency_frames() * in_ch];
-            p.process(&mut tail, |_, _| {});
-            p.written += (tail.len() / usize::from(p.out_channels.max(1))) as u64;
-            p.pending_out.extend_from_slice(&tail);
+            p.process(&mut tail);
+            p.queue(&tail);
             p.finish_requested = true;
         }
         self.end_action = Some(action);
@@ -1924,6 +1925,7 @@ impl Core {
         };
         let out = p.audible_out();
         let _ = p.audible();
+        p.scope.trim(out);
         self.announce(out);
     }
 
@@ -1959,26 +1961,7 @@ impl Core {
             self.emit(AudioEvent::Position { position, duration });
             self.poll_stream_status();
         }
-        if playing && now.duration_since(self.last_viz) >= VIZ_EVERY {
-            self.last_viz = now;
-            let ok = match self.capture.lock() {
-                Ok(b) => {
-                    b.snapshot_into(&mut self.vis_scratch);
-                    true
-                }
-                Err(_) => false,
-            };
-            if ok {
-                self.sh.spectrum.store(Arc::new(compute_spectrum(
-                    &self.vis_scratch,
-                    self.fft.as_ref(),
-                )));
-                self.sh
-                    .waveform
-                    .store(Arc::new(compute_waveform(&self.vis_scratch)));
-                self.sh.meter.store(Arc::new(self.meter.snapshot()));
-            }
-        }
+        self.publish_visuals(now);
         let periodic = self.active() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY;
         let has_events = !self.outbox.borrow().is_empty();
         if self.dirty || periodic || has_events {
@@ -1989,6 +1972,36 @@ impl Core {
         }
         for e in self.outbox.borrow_mut().drain(..) {
             self.sh.events.push(e);
+        }
+    }
+
+    /// What is being heard, while somebody looks at it. It stays on the
+    /// display during a pause.
+    fn publish_visuals(&mut self, now: Instant) {
+        if self.sh.watched.swap(false, Ordering::Relaxed) {
+            self.watched_until = Some(now + WATCHED_FOR);
+        }
+        let heard = match (self.state, self.pipeline.as_mut()) {
+            (PlayerState::Paused, _) => return,
+            (PlayerState::Playing, Some(p)) => Some(p),
+            (PlayerState::Buffering, Some(p)) if p.output.buffered_frames() > 0 => Some(p),
+            _ => None,
+        };
+        match heard {
+            Some(p) => {
+                let watched = self.watched_until.is_some_and(|t| now < t);
+                if watched && now.duration_since(self.last_visuals) >= VISUALS_EVERY {
+                    self.last_visuals = now;
+                    let out = p.audible_out();
+                    self.sh.visuals.store(Arc::new(p.scope.look(out)));
+                    self.visuals_shown = true;
+                }
+            }
+            None if self.visuals_shown => {
+                self.sh.visuals.store(Arc::new(Visuals::silence()));
+                self.visuals_shown = false;
+            }
+            None => {}
         }
     }
 

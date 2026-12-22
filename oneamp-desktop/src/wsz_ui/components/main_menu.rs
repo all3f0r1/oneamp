@@ -499,7 +499,7 @@ pub struct MenuContext {
     pub playlist_visible: bool,
     pub detached_windows: bool,
     pub visualizer_mode: VisualizerMode,
-    pub visualizer_options: super::visualization::VisualizerOptions,
+    pub visualizer_options: super::visualizer::VisualizerOptions,
     pub user_scale: Option<f32>,
     pub double_size: bool,
     pub output_devices: Vec<String>,
@@ -524,7 +524,7 @@ pub fn menu_items(kind: MenuKind, ctx: &MenuContext) -> Vec<MenuItem> {
 }
 
 fn visualizer_menu(ctx: &MenuContext) -> Vec<MenuItem> {
-    use super::visualization::{FalloffSpeed as Fs, OscilloscopeStyle as Os};
+    use super::visualizer::{FalloffSpeed as Fs, OscilloscopeStyle as Os};
     use MainWindowAction as A;
     use VisualizerMode as Vm;
 

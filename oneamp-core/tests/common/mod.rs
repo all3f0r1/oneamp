@@ -75,10 +75,16 @@ pub fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
 /// A stereo 100 Hz tone at -6 dBFS. Its own steepest step at 44.1 kHz is
 /// 0.0072: see [`steepest_step`].
 pub fn tone_file(name: &str, rate: u32, secs: f32) -> std::path::PathBuf {
+    late_tone_file(name, rate, 0.0, secs)
+}
+
+/// The same tone after `silence` seconds.
+pub fn late_tone_file(name: &str, rate: u32, silence: f32, secs: f32) -> std::path::PathBuf {
+    let start = (rate as f32 * silence) as usize;
     let pcm: Vec<i16> = (0..(rate as f32 * secs) as usize)
         .flat_map(|n| {
             let s = (std::f32::consts::TAU * 100.0 * n as f32 / rate as f32).sin();
-            [(s * 16384.0) as i16; 2]
+            [if n < start { 0 } else { (s * 16384.0) as i16 }; 2]
         })
         .collect();
     temp_file(name, &wav_bytes(&pcm, rate, 2))

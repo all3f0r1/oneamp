@@ -25,7 +25,7 @@ use crate::media::{MediaDescriptor, MediaId};
 use crate::output::{OutputBackend, OutputDiagnostics, OutputInfo};
 use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::track::TrackInfo;
-use crate::{MeterSnapshot, ReplayGainMode, WaveformSnapshot};
+use crate::{ReplayGainMode, Visuals};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, TrySendError};
 use std::sync::Arc;
@@ -401,9 +401,8 @@ pub struct AudioEngine {
     events: Arc<EventQueue>,
     snapshot: Arc<ArcSwap<PlaybackSnapshot>>,
     thread_handle: Option<thread::JoinHandle<()>>,
-    spectrum: Arc<ArcSwap<Vec<f32>>>,
-    waveform: Arc<ArcSwap<WaveformSnapshot>>,
-    meter: Arc<ArcSwap<MeterSnapshot>>,
+    visuals: Arc<ArcSwap<Visuals>>,
+    watched: Arc<AtomicBool>,
 }
 
 impl AudioEngine {
@@ -425,16 +424,14 @@ impl AudioEngine {
         let (command_tx, command_rx) = crossbeam_channel::bounded(config.command_capacity.max(8));
         let events = Arc::new(EventQueue::new(config.event_capacity.max(16)));
         let snapshot = Arc::new(ArcSwap::from_pointee(PlaybackSnapshot::default()));
-        let spectrum = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let waveform = Arc::new(ArcSwap::from_pointee(WaveformSnapshot::empty()));
-        let meter = Arc::new(ArcSwap::from_pointee(MeterSnapshot::silent()));
+        let visuals = Arc::new(ArcSwap::from_pointee(Visuals::silence()));
+        let watched = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shared = core::Shared {
             events: events.clone(),
             snapshot: snapshot.clone(),
-            spectrum: spectrum.clone(),
-            waveform: waveform.clone(),
-            meter: meter.clone(),
+            visuals: visuals.clone(),
+            watched: watched.clone(),
             shutdown: shutdown.clone(),
         };
         let thread_handle = thread::Builder::new()
@@ -448,9 +445,8 @@ impl AudioEngine {
             events,
             snapshot,
             thread_handle: Some(thread_handle),
-            spectrum,
-            waveform,
-            meter,
+            visuals,
+            watched,
         })
     }
 
@@ -486,19 +482,12 @@ impl AudioEngine {
         self.snapshot.load_full()
     }
 
-    /// Latest 16-bin spectrum (empty before the first audio).
-    pub fn latest_spectrum(&self) -> Arc<Vec<f32>> {
-        self.spectrum.load_full()
-    }
-
-    /// Latest oscilloscope frame.
-    pub fn latest_waveform(&self) -> Arc<WaveformSnapshot> {
-        self.waveform.load_full()
-    }
-
-    /// Latest peak/RMS meter values.
-    pub fn latest_meter(&self) -> Arc<MeterSnapshot> {
-        self.meter.load_full()
+    /// Spectrum, waveform and levels of the sound being heard, for a
+    /// display. They are only worked out while this is called: a few times
+    /// a second at least.
+    pub fn visuals(&self) -> Arc<Visuals> {
+        self.watched.store(true, Ordering::Relaxed);
+        self.visuals.load_full()
     }
 
     /// Stop the engine and wait for its thread. Workers and outputs are

@@ -2,7 +2,7 @@
 //! its place.
 
 use super::spots::Spot;
-use super::{PlayState, VisualizerMode, WszMainWindow};
+use super::{PlayState, WszMainWindow};
 use crate::wsz_ui::components::{Slider, bitmap_font};
 use crate::wsz_ui::renderer::Part;
 use egui::{Pos2, Ui};
@@ -49,14 +49,14 @@ impl WszMainWindow {
         if self.play_state == PlayState::Stopped {
             return;
         }
-        let scale = self.renderer.get_scale();
-        let colors = self.renderer.get_skin().vis_colors;
-        match self.visualizer_mode {
-            VisualizerMode::Spectrum => self.spectrum.render(ui, offset, scale, &colors),
-            VisualizerMode::Oscilloscope => self.oscilloscope.render(ui, offset, scale, &colors),
-            VisualizerMode::PeakMeter => self.peak_meter.render(ui, offset, scale, &colors),
-            VisualizerMode::Off => {}
-        }
+        self.visualizer.paint(
+            ui,
+            self.visualizer_mode,
+            self.renderer.skin_to_screen(24, 43, offset),
+            (76, 16),
+            self.renderer.get_scale(),
+            &self.renderer.get_skin().vis_colors,
+        );
     }
 
     /// `playpaus.bmp`: play, pause and stop (9×9 each), and from the 36th

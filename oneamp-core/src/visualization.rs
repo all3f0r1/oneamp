@@ -1,487 +1,437 @@
-//! Analysis for the visualisations: 16-bin spectrum, oscilloscope and
-//! peak/RMS meter. Computed on the engine thread from the post-EQ tap
-//! and published wait-free; never on the real-time path.
+//! What the visualisations show: the sound leaving the output at this
+//! moment, which was decoded up to a second earlier. Worked out on the
+//! engine thread and published wait-free.
 
-use crate::{MeterSnapshot, WaveformSnapshot};
-use rustfft::Fft;
+use crate::dsp::channels::{ChannelLayout, StereoDownmix};
 use rustfft::num_complex::Complex32;
+use rustfft::{Fft, FftPlanner};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
-/// FFT window size. 2048 at 44.1 kHz = ~46 ms window, ~21 Hz bin width —
-/// fine enough to distinguish the 31 Hz / 63 Hz EQ bands. v1 used 1024
-/// (~43 Hz/bin) which conflated the two lowest bands.
-pub(crate) const FFT_SIZE: usize = 2048;
-/// Number of mono frames retained in the capture buffer (= one FFT
-/// window). Stereo interleaved doubles this.
-pub(crate) const CAPTURE_FRAMES: usize = FFT_SIZE;
-/// Number of spectrum bars rendered by the analyzer. The visualization
-/// area only ever displays 16, so the engine produces 16 directly —
-/// v1 produced 64 and the renderer re-averaged to 16, a pure waste.
-const SPECTRUM_BINS: usize = 16;
-/// Display dB floor for the spectrum. Magnitudes below this read as 0;
-/// 0 dBFS reads as 1.0. -60 dB covers ~10 bits of audio dynamic range,
-/// the audible region for most music.
-const SPECTRUM_DB_FLOOR: f32 = -60.0;
-/// Number of pre-decimated (min, max) pairs emitted per oscilloscope
-/// refresh. Independent of the display width — the renderer picks
-/// representative pairs for the actual pixel count. 256 covers any
-/// reasonable skin scale without flooding the channel.
-const WAVEFORM_COLUMNS: usize = 256;
-/// Number of mono frames consumed per oscilloscope frame. Half the FFT
-/// window so the zero-crossing trigger has the other half as search
-/// space without ever running short of data.
-const WAVEFORM_FRAMES: usize = FFT_SIZE / 2;
+/// Bars of the spectrum.
+pub const SPECTRUM_BANDS: usize = 19;
+/// Columns of the waveform.
+pub const WAVEFORM_COLUMNS: usize = 152;
+/// Level of a band in which there is nothing.
+pub const SILENCE_DB: f32 = -120.0;
 
-/// Compute the dB-correct 16-bin spectrum from interleaved stereo PCM.
-///
-/// Pipeline:
-/// 1. Downmix to mono, remove DC (subtract mean) so a DC-biased file
-///    doesn't pin bin 0 high.
-/// 2. Apply Hann window to reduce spectral leakage.
-/// 3. FFT, take magnitude of the positive-frequency half, cap at
-///    `0.95 * Nyquist` so we cover content up to ~21 kHz (v1 capped at
-///    `0.6 * Nyquist` ≈ 13 kHz, discarding the brilliance band).
-/// 4. Group log-spaced into 16 bins. Per group: take the **max** raw
-///    magnitude (gives crisp peaks under transient content; a mean
-///    would smear them).
-/// 5. Normalize against the Hann window's coherent gain
-///    (`FFT_SIZE * 0.5`) so a full-scale sine reads 0 dBFS.
-/// 6. Convert to dB and map `[SPECTRUM_DB_FLOOR, 0.0]` linearly to
-///    `[0.0, 1.0]`.
-///
-/// `frames` is interleaved stereo with at least `FFT_SIZE * 2` samples.
-/// Shorter inputs are zero-padded.
-pub(crate) fn compute_spectrum(frames: &[f32], fft: &dyn Fft<f32>) -> Vec<f32> {
-    let take = frames.len().min(FFT_SIZE * 2);
-    let mut mono: Vec<f32> = frames[..take]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| 0.5 * (c[0] + c[1]))
-        .collect();
-    // DC removal — bin 0/1 spikes on tracks with a non-zero offset
-    // would otherwise saturate the lowest analyzer bar.
-    if !mono.is_empty() {
-        let mean = mono.iter().sum::<f32>() / mono.len() as f32;
-        for s in mono.iter_mut() {
-            *s -= mean;
-        }
-    }
+/// What the spectrum covers, whatever the sample rate.
+const LOWEST_HZ: f32 = 30.0;
+const HIGHEST_HZ: f32 = 18_000.0;
+/// Sound the spectrum is taken from: enough to tell the lowest two bands
+/// apart, and centred on what is being heard.
+const SPECTRUM_SECS: f32 = 0.085;
+/// Sound the waveform shows.
+const WAVEFORM_SECS: f32 = 0.013;
+/// How far back the waveform looks for a place to start: a whole period
+/// down to 50 Hz.
+const TRIGGER_SECS: f32 = 0.020;
+/// Longer than the time between two frames of a display: no peak falls
+/// between them.
+const PEAK_SECS: f32 = 0.050;
+const RMS_SECS: f32 = 0.300;
 
-    let mut buffer: Vec<Complex32> = Vec::with_capacity(FFT_SIZE);
-    let n = mono.len().min(FFT_SIZE);
-    for (i, &s) in mono[..n].iter().enumerate() {
-        let w = 0.5 - 0.5 * ((std::f32::consts::TAU * i as f32) / (FFT_SIZE as f32 - 1.0)).cos();
-        buffer.push(Complex32::new(s * w, 0.0));
-    }
-    buffer.resize(FFT_SIZE, Complex32::new(0.0, 0.0));
-
-    fft.process(&mut buffer);
-
-    let half = FFT_SIZE / 2;
-    let mags: Vec<f32> = buffer[..half].iter().map(|c| c.norm()).collect();
-
-    // Hann coherent gain ≈ 0.5; reference at FFT_SIZE * 0.5 so a
-    // full-scale sine ends up at 0 dBFS in its bin.
-    let ref_mag = FFT_SIZE as f32 * 0.5;
-    let inv_db_span = 1.0 / -SPECTRUM_DB_FLOOR;
-
-    // Log-spaced grouping. Skip bin 0 (DC residue after detrending).
-    // Cap at 0.95 * Nyquist — content above that is mostly anti-alias
-    // ringing or codec noise, no musical value.
-    let lo_bin = 1.0_f32;
-    let hi_bin = (half as f32 * 0.95).max(2.0);
-    let log_step = (hi_bin / lo_bin).ln() / SPECTRUM_BINS as f32;
-
-    let mut bins = vec![0.0_f32; SPECTRUM_BINS];
-    for (bi, bin) in bins.iter_mut().enumerate() {
-        let lo = (lo_bin * (bi as f32 * log_step).exp()) as usize;
-        let hi = (lo_bin * ((bi + 1) as f32 * log_step).exp()).ceil() as usize;
-        let hi = hi.max(lo + 1).min(half);
-        // Max-of-group: a transient in any FFT bin of the group should
-        // light up the bar; averaging would mask short peaks.
-        let peak = mags[lo..hi].iter().copied().fold(0.0_f32, f32::max);
-
-        let normalized = (peak / ref_mag).max(1e-10);
-        let db = 20.0 * normalized.log10();
-        // Map [SPECTRUM_DB_FLOOR, 0.0] dB to [0.0, 1.0].
-        *bin = ((db - SPECTRUM_DB_FLOOR) * inv_db_span).clamp(0.0, 1.0);
-    }
-    bins
+/// The sound being heard, measured for display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visuals {
+    /// Level of each band, in decibels: 0 for a full-scale sine, and never
+    /// below [`SILENCE_DB`]. The bands share the octaves from 30 Hz to
+    /// 18 kHz evenly, see [`spectrum_hz`].
+    pub spectrum: [f32; SPECTRUM_BANDS],
+    /// Lowest and highest value of each column, from left to right. It
+    /// starts where the wave rises through zero, so that a steady tone
+    /// stands still.
+    pub waveform: Vec<(f32, f32)>,
+    /// Loudest recent sample of the left and right channels, 1.0 at full
+    /// scale.
+    pub peak: [f32; 2],
+    /// Recent level (root mean square) of the left and right channels.
+    pub rms: [f32; 2],
 }
 
-/// Find the index of the first rising zero-crossing in `mono[..search_len]`.
-/// Returns 0 when no transition is found — the caller starts the window
-/// at the buffer head, giving a "scrolling" look that's still better
-/// than dropping the frame.
-fn find_rising_zero_crossing(mono: &[f32], search_len: usize) -> usize {
-    let end = search_len.min(mono.len());
-    for i in 1..end {
-        if mono[i - 1] <= 0.0 && mono[i] > 0.0 {
-            return i;
-        }
-    }
-    0
-}
-
-/// Pre-decimate interleaved stereo into a phase-stable oscilloscope
-/// snapshot. Returns one (min, max) pair per output column over
-/// [`WAVEFORM_FRAMES`] mono frames starting at the latest rising
-/// zero-crossing.
-///
-/// Why min/max instead of nearest-neighbor:
-/// - v1 picked one sample per output column; a 8 kHz sine at 44.1 kHz
-///   (5.5 samples/period) aliased into a slow "phantom" wiggle
-///   depending on alignment.
-/// - Min/max preserves the extreme excursion within the bucket, so a
-///   high-frequency wave shows as a vertical bar rather than a line —
-///   visually correct, no aliasing.
-///
-/// Why trigger on zero-crossing:
-/// - A periodic signal at the same frequency from frame to frame would
-///   otherwise display at a different phase each refresh, producing
-///   the classic "scrolling" oscilloscope. Triggering pins the display
-///   to a known reference point.
-pub(crate) fn compute_waveform(samples: &[f32]) -> WaveformSnapshot {
-    let total_frames = samples.len() / 2;
-    if total_frames < 2 {
-        return WaveformSnapshot {
-            mins: vec![0.0; WAVEFORM_COLUMNS],
-            maxs: vec![0.0; WAVEFORM_COLUMNS],
-        };
-    }
-
-    // Downmix to mono.
-    let mut mono = Vec::with_capacity(total_frames);
-    for fr in 0..total_frames {
-        mono.push(0.5 * (samples[2 * fr] + samples[2 * fr + 1]));
-    }
-
-    // Trigger on a rising zero-crossing in the first half of the
-    // buffer, leaving the second half as the window we display. With
-    // CAPTURE_FRAMES = WAVEFORM_FRAMES * 2, the search and the window
-    // tile the capture exactly.
-    let search_len = total_frames.saturating_sub(WAVEFORM_FRAMES).max(1);
-    let mut start = find_rising_zero_crossing(&mono, search_len);
-    // If trigger pushed us past the buffer's tail, fall back to a
-    // window that fits.
-    let max_start = total_frames.saturating_sub(WAVEFORM_FRAMES);
-    if start > max_start {
-        start = max_start;
-    }
-    let window = &mono[start..start + WAVEFORM_FRAMES.min(mono.len() - start)];
-
-    let mut mins = vec![0.0_f32; WAVEFORM_COLUMNS];
-    let mut maxs = vec![0.0_f32; WAVEFORM_COLUMNS];
-    if window.is_empty() {
-        return WaveformSnapshot { mins, maxs };
-    }
-    for (i, (mn, mx)) in mins.iter_mut().zip(maxs.iter_mut()).enumerate() {
-        let lo = (i * window.len()) / WAVEFORM_COLUMNS;
-        let hi = ((i + 1) * window.len()) / WAVEFORM_COLUMNS;
-        let hi = hi.max(lo + 1).min(window.len());
-        let slice = &window[lo..hi];
-        let (lo_v, hi_v) = slice
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| {
-                (a.min(v), b.max(v))
-            });
-        *mn = lo_v;
-        *mx = hi_v;
-    }
-
-    WaveformSnapshot { mins, maxs }
-}
-
-/// Per-channel peak + RMS metering. Peak is the simple max of |s|
-/// since the last [`snapshot`] call (reset on snapshot — so each UI
-/// frame sees a *short-term* peak); RMS is a one-pole smoothed
-/// running mean-square with the configured time constant.
-///
-/// The smoother runs on the **post-limiter** signal so the meter
-/// reflects what's actually heading to the device, not what the
-/// decoder produced. v1 had no metering at all.
-pub(crate) struct PeakRmsMeter {
-    sample_rate: f32,
-    /// `exp(-1 / (τ · sr))` for the RMS-smoothing one-pole. New input
-    /// weight is `1 - rms_alpha`; lower α → faster reaction.
-    rms_alpha: f32,
-    peak_l: f32,
-    peak_r: f32,
-    /// Running mean of `sample²`. Square-rooted at snapshot time so
-    /// the per-sample math stays multiply-only (no sqrt on the hot
-    /// path).
-    rms_sq_l: f32,
-    rms_sq_r: f32,
-}
-
-impl PeakRmsMeter {
-    const RMS_TIME_CONSTANT_SECS: f32 = 0.300;
-
-    pub(crate) fn new(sample_rate: f32) -> Self {
+impl Visuals {
+    pub fn silence() -> Self {
         Self {
-            sample_rate,
-            rms_alpha: (-1.0 / (Self::RMS_TIME_CONSTANT_SECS * sample_rate)).exp(),
-            peak_l: 0.0,
-            peak_r: 0.0,
-            rms_sq_l: 0.0,
-            rms_sq_r: 0.0,
+            spectrum: [SILENCE_DB; SPECTRUM_BANDS],
+            waveform: vec![(0.0, 0.0); WAVEFORM_COLUMNS],
+            peak: [0.0; 2],
+            rms: [0.0; 2],
+        }
+    }
+}
+
+impl Default for Visuals {
+    fn default() -> Self {
+        Self::silence()
+    }
+}
+
+/// The frequency at `x` of the width of the spectrum, from 0 to 1.
+pub fn spectrum_hz(x: f32) -> f32 {
+    LOWEST_HZ * (HIGHEST_HZ / LOWEST_HZ).powf(x)
+}
+
+/// A stereo copy of what the output was given, from a little before what is
+/// being heard. Frames are counted as the output counts them.
+struct Heard {
+    frames: VecDeque<[f32; 2]>,
+    /// The one `frames` begins with.
+    first: u64,
+}
+
+impl Heard {
+    /// `len` frames from `from` on. What isn't there is silence.
+    fn span(&self, from: i64, len: usize) -> impl Iterator<Item = [f32; 2]> + '_ {
+        let from = from - self.first as i64;
+        (from..from + len as i64).map(|i| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| self.frames.get(i))
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// Follows what one output plays.
+pub(crate) struct Scope {
+    rate: f32,
+    mono: bool,
+    /// For an output of more than two channels.
+    fold: Option<StereoDownmix>,
+    heard: Heard,
+    analyzer: Analyzer,
+}
+
+impl Scope {
+    /// `layout`: of the output.
+    pub(crate) fn new(rate: u32, layout: &ChannelLayout) -> Self {
+        let rate = rate as f32;
+        Self {
+            rate,
+            mono: layout.channels() == 1,
+            fold: (layout.channels() > 2).then(|| StereoDownmix::new(layout)),
+            heard: Heard {
+                frames: VecDeque::new(),
+                first: 0,
+            },
+            analyzer: Analyzer::new(rate),
         }
     }
 
-    pub(crate) fn set_sample_rate(&mut self, sample_rate: f32) {
-        if (self.sample_rate - sample_rate).abs() < 0.1 {
-            return;
-        }
-        self.sample_rate = sample_rate;
-        self.rms_alpha = (-1.0 / (Self::RMS_TIME_CONSTANT_SECS * sample_rate)).exp();
-        // Don't clear state — the meter quickly recovers anyway, and
-        // a hard reset would be visible as a "drop to zero" spike.
+    fn frames(&self, secs: f32) -> usize {
+        (self.rate * secs) as usize
     }
 
-    pub(crate) fn process(&mut self, samples: &[f32], channels: u16) {
-        let ch = channels.max(1) as usize;
-        let alpha = self.rms_alpha;
-        if ch == 2 {
-            for chunk in samples.as_chunks::<2>().0 {
-                let l = chunk[0];
-                let r = chunk[1];
-                let la = l.abs();
-                let ra = r.abs();
-                if la > self.peak_l {
-                    self.peak_l = la;
-                }
-                if ra > self.peak_r {
-                    self.peak_r = ra;
-                }
-                let lsq = l * l;
-                let rsq = r * r;
-                self.rms_sq_l = lsq + (self.rms_sq_l - lsq) * alpha;
-                self.rms_sq_r = rsq + (self.rms_sq_r - rsq) * alpha;
+    /// The output is given `samples`, all channels interleaved.
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        let frames = &mut self.heard.frames;
+        if let Some(fold) = &self.fold {
+            let mut stereo = samples.to_vec();
+            let n = fold.apply_in_place(&mut stereo);
+            frames.extend(stereo[..n].as_chunks::<2>().0);
+        } else if self.mono {
+            frames.extend(samples.iter().map(|&s| [s, s]));
+        } else {
+            frames.extend(samples.as_chunks::<2>().0);
+        }
+    }
+
+    /// The output dropped what it had: it is given `frame` next.
+    pub(crate) fn restart(&mut self, frame: u64) {
+        self.heard.frames.clear();
+        self.heard.first = frame;
+    }
+
+    /// Forget what is over when `now` is being heard.
+    pub(crate) fn trim(&mut self, now: u64) {
+        let from = now.saturating_sub(self.frames(RMS_SECS) as u64);
+        let Heard { frames, first } = &mut self.heard;
+        let over = (from.saturating_sub(*first)).min(frames.len() as u64);
+        frames.drain(..over as usize);
+        *first += over;
+    }
+
+    /// Measure the sound at `now`.
+    pub(crate) fn look(&mut self, now: u64) -> Visuals {
+        let now = now as i64;
+        let mut peak = [0.0_f32; 2];
+        let recent = self.frames(PEAK_SECS);
+        for frame in self.heard.span(now - recent as i64, recent) {
+            for (peak, s) in peak.iter_mut().zip(frame) {
+                *peak = peak.max(s.abs());
             }
-        } else if ch == 1 {
-            for &s in samples {
-                let a = s.abs();
-                if a > self.peak_l {
-                    self.peak_l = a;
-                }
-                let sq = s * s;
-                self.rms_sq_l = sq + (self.rms_sq_l - sq) * alpha;
-            }
-            // Mirror onto the right channel so the UI shows balanced
-            // bars on mono content rather than a dead right side.
-            self.peak_r = self.peak_l;
-            self.rms_sq_r = self.rms_sq_l;
         }
-        // Multichannel ≠ 1 or 2: leave untouched (we don't push that
-        // through the rest of the gain chain either).
+        let mut power = [0.0_f32; 2];
+        let recent = self.frames(RMS_SECS);
+        for frame in self.heard.span(now - recent as i64, recent) {
+            for (power, s) in power.iter_mut().zip(frame) {
+                *power += s * s;
+            }
+        }
+        let around = now - (self.analyzer.window.len() / 2) as i64;
+        let around = self.heard.span(around, self.analyzer.window.len());
+        Visuals {
+            spectrum: self.analyzer.spectrum(around),
+            waveform: self.waveform(now),
+            peak,
+            rms: power.map(|p| (p / recent as f32).sqrt()),
+        }
     }
 
-    /// Build a [`MeterSnapshot`] and reset the *peak* state so the
-    /// next call surfaces the short-term peak between refreshes. RMS
-    /// keeps its smoothed running value across snapshots — clearing
-    /// it would produce a visible "jump" on every refresh tick.
-    pub(crate) fn snapshot(&mut self) -> MeterSnapshot {
-        let snap = MeterSnapshot {
-            peak_l: self.peak_l,
-            peak_r: self.peak_r,
-            rms_l: self.rms_sq_l.sqrt(),
-            rms_r: self.rms_sq_r.sqrt(),
+    fn waveform(&self, now: i64) -> Vec<(f32, f32)> {
+        let width = self.frames(WAVEFORM_SECS);
+        let search = self.frames(TRIGGER_SECS);
+        let from = now - (width / 2 + search) as i64;
+        let mono: Vec<f32> = self
+            .heard
+            .span(from, search + width)
+            .map(|[l, r]| 0.5 * (l + r))
+            .collect();
+        let start = (1..=search)
+            .rev()
+            .find(|&i| mono[i - 1] <= 0.0 && mono[i] > 0.0)
+            .unwrap_or(search);
+        let shown = &mono[start..start + width];
+        (0..WAVEFORM_COLUMNS)
+            .map(|i| {
+                let from = i * width / WAVEFORM_COLUMNS;
+                let to = ((i + 1) * width / WAVEFORM_COLUMNS).max(from + 1);
+                shown[from..to]
+                    .iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &s| {
+                        (lo.min(s), hi.max(s))
+                    })
+            })
+            .collect()
+    }
+}
+
+struct Analyzer {
+    fft: Arc<dyn Fft<f32>>,
+    /// Hann.
+    window: Vec<f32>,
+    /// Lines of the transform each band is made of: from, and to before.
+    bands: [(usize, usize); SPECTRUM_BANDS],
+    lines: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+}
+
+impl Analyzer {
+    fn new(rate: f32) -> Self {
+        let size = ((rate * SPECTRUM_SECS) as usize).next_power_of_two();
+        let fft = FftPlanner::new().plan_fft_forward(size);
+        // The first line of a band. A line is in the band its frequency is
+        // in, and every band has one.
+        let line = |band: usize| {
+            let hz = spectrum_hz(band as f32 / SPECTRUM_BANDS as f32);
+            (hz * size as f32 / rate).ceil() as usize
         };
-        self.peak_l = 0.0;
-        self.peak_r = 0.0;
-        snap
+        Self {
+            window: (0..size)
+                .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / size as f32).cos())
+                .collect(),
+            bands: std::array::from_fn(|band| {
+                let from = line(band);
+                (from, line(band + 1).max(from + 1))
+            }),
+            lines: vec![Complex32::default(); size],
+            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
+            fft,
+        }
+    }
+
+    /// The level of each band in `sound`, as long as the window.
+    ///
+    /// It is the power of everything in the band, so that pink noise, which
+    /// music is close to, gives level bars; but a tone between two bands,
+    /// which has a part of its power in each, gives its own level.
+    fn spectrum(&mut self, sound: impl Iterator<Item = [f32; 2]>) -> [f32; SPECTRUM_BANDS] {
+        // Left and right in one transform, as the real and the imaginary
+        // part. Their powers add up: adding the channels themselves would
+        // lose what is opposite in them.
+        for ((line, w), [l, r]) in self.lines.iter_mut().zip(&self.window).zip(sound) {
+            *line = Complex32::new(l * w, r * w);
+        }
+        self.fft
+            .process_with_scratch(&mut self.lines, &mut self.scratch);
+        let size = self.lines.len();
+        let full_scale = (size as f32 / 2.0).powi(2);
+        let power =
+            |k: usize| (self.lines[k].norm_sqr() + self.lines[size - k].norm_sqr()) / full_scale;
+        self.bands.map(|(from, to)| {
+            let (mut sum, mut highest) = (0.0_f32, 0.0_f32);
+            for k in from..to.min(size / 2) {
+                sum += power(k);
+                highest = highest.max(power(k));
+            }
+            // The window spreads a tone over lines worth 1.5 times its power.
+            let level = highest.max(sum / 1.5);
+            (10.0 * level.log10()).max(SILENCE_DB)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustfft::FftPlanner;
 
-    fn stereo_sine(freq_hz: f32, sample_rate: f32, frames: usize, amp: f32) -> Vec<f32> {
-        let mut out = Vec::with_capacity(frames * 2);
-        let two_pi = std::f32::consts::TAU;
-        for n in 0..frames {
-            let s = amp * (two_pi * freq_hz * n as f32 / sample_rate).sin();
-            out.push(s);
-            out.push(s);
-        }
-        out
+    fn stereo(rate: u32) -> Scope {
+        Scope::new(rate, &ChannelLayout::STEREO)
+    }
+
+    /// One second of `sound`, looked at in its middle.
+    fn seen(rate: u32, sound: impl Fn(f32) -> [f32; 2]) -> Visuals {
+        let mut scope = stereo(rate);
+        let samples: Vec<f32> = (0..rate)
+            .flat_map(|n| sound(n as f32 / rate as f32))
+            .collect();
+        scope.push(&samples);
+        scope.look(u64::from(rate / 2))
+    }
+
+    fn sine(hz: f32, t: f32) -> f32 {
+        (std::f32::consts::TAU * hz * t).sin()
+    }
+
+    /// The band `hz` is in.
+    fn band(hz: f32) -> usize {
+        (0..SPECTRUM_BANDS)
+            .rfind(|&b| spectrum_hz(b as f32 / SPECTRUM_BANDS as f32) <= hz)
+            .unwrap()
     }
 
     #[test]
-    fn compute_spectrum_returns_16_bins() {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let samples = stereo_sine(1000.0, 44100.0, FFT_SIZE, 0.5);
-        let bins = compute_spectrum(&samples, fft.as_ref());
-        assert_eq!(bins.len(), SPECTRUM_BINS);
-        assert_eq!(SPECTRUM_BINS, 16);
-        for &v in &bins {
-            assert!((0.0..=1.0).contains(&v), "bin out of range: {}", v);
-        }
-    }
-
-    #[test]
-    fn compute_spectrum_dc_offset_doesnt_saturate_low_bin() {
-        // Pure DC: 1.0 sustained. v1 would have parked bin 0/1 at 1.0;
-        // after detrending it should be near zero everywhere.
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let dc: Vec<f32> = vec![1.0; FFT_SIZE * 2];
-        let bins = compute_spectrum(&dc, fft.as_ref());
-        for (i, &v) in bins.iter().enumerate() {
-            assert!(
-                v < 0.05,
-                "DC input should produce near-zero spectrum, bin {} = {}",
-                i,
-                v
-            );
-        }
-    }
-
-    #[test]
-    fn compute_spectrum_full_scale_sine_reads_near_zero_db() {
-        // A full-scale 1 kHz sine should peak its containing bin at the
-        // top of the display range (≈1.0, i.e. 0 dBFS on the [-60, 0]
-        // scale).
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let samples = stereo_sine(1000.0, 44100.0, FFT_SIZE, 1.0);
-        let bins = compute_spectrum(&samples, fft.as_ref());
-        let max = bins.iter().copied().fold(0.0_f32, f32::max);
-        assert!(
-            max > 0.85,
-            "full-scale sine should light up ≥0.85 on the [-60, 0] dB display, got max {}",
-            max
-        );
-    }
-
-    #[test]
-    fn compute_spectrum_silence_reads_zero() {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let silence = vec![0.0_f32; FFT_SIZE * 2];
-        let bins = compute_spectrum(&silence, fft.as_ref());
-        for &v in &bins {
-            assert_eq!(v, 0.0, "silence should produce a zero spectrum");
+    fn a_tone_shows_its_level_in_its_band_at_any_rate() {
+        for rate in [22_050, 44_100, 48_000, 96_000, 192_000] {
+            for hz in [35.0, 50.0, 100.0, 440.0, 1000.0, 5000.0] {
+                let got = seen(rate, |t| [0.5 * sine(hz, t); 2]).spectrum;
+                // Between two lines and two bands, 1.7 dB less at worst.
+                let level = got[band(hz)];
+                assert!((-7.8..-5.9).contains(&level), "{hz} at {rate}: {got:?}");
+                for (b, level) in got.iter().enumerate() {
+                    if b.abs_diff(band(hz)) > 2 {
+                        assert!(*level < -40.0, "{hz} at {rate}: {got:?}");
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn compute_waveform_shape_is_well_formed() {
-        let samples = stereo_sine(440.0, 44100.0, FFT_SIZE, 0.7);
-        let snap = compute_waveform(&samples);
-        assert_eq!(snap.mins.len(), WAVEFORM_COLUMNS);
-        assert_eq!(snap.maxs.len(), WAVEFORM_COLUMNS);
-        for i in 0..WAVEFORM_COLUMNS {
-            assert!(
-                snap.mins[i] <= snap.maxs[i],
-                "min must not exceed max at col {}: {} > {}",
-                i,
-                snap.mins[i],
-                snap.maxs[i]
-            );
+    fn opposite_channels_do_not_cancel_out() {
+        let got = seen(48_000, |t| [sine(1000.0, t), -sine(1000.0, t)]);
+        assert!(got.spectrum[band(1000.0)] > -1.6, "{:?}", got.spectrum);
+        let one_side = seen(48_000, |t| [sine(1000.0, t), 0.0]);
+        let level = one_side.spectrum[band(1000.0)];
+        assert!((-4.6..-2.9).contains(&level), "{level}");
+    }
+
+    #[test]
+    fn pink_noise_gives_level_bars() {
+        // Kellet's filter on a reproducible white noise.
+        let mut state = 1_u32;
+        let mut b = [0.0_f32; 3];
+        let samples: Vec<f32> = (0..48_000 * 4)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = state as f32 / u32::MAX as f32 - 0.5;
+                b[0] = 0.99765 * b[0] + white * 0.099_046;
+                b[1] = 0.963 * b[1] + white * 0.296_516_4;
+                b[2] = 0.57 * b[2] + white * 1.052_691_3;
+                [0.1 * (b[0] + b[1] + b[2] + white * 0.1848); 2]
+            })
+            .collect();
+        let mut scope = stereo(48_000);
+        scope.push(&samples);
+        let mut mean = [0.0_f32; SPECTRUM_BANDS];
+        for i in 0..60 {
+            for (mean, level) in mean.iter_mut().zip(scope.look(20_000 + i * 2_500).spectrum) {
+                *mean += level / 60.0;
+            }
+        }
+        let low = mean.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = mean.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(high - low < 6.0, "{mean:?}");
+    }
+
+    #[test]
+    fn silence_and_a_constant_show_nothing() {
+        assert_eq!(seen(48_000, |_| [0.0; 2]), Visuals::silence());
+        let constant = seen(48_000, |_| [0.8; 2]).spectrum;
+        assert!(constant.iter().all(|&l| l < -90.0), "{constant:?}");
+    }
+
+    #[test]
+    fn a_steady_tone_stands_still() {
+        let mut scope = stereo(48_000);
+        let samples: Vec<f32> = (0..48_000)
+            .flat_map(|n| [0.7 * sine(200.0, n as f32 / 48_000.0); 2])
+            .collect();
+        scope.push(&samples);
+        let first = scope.look(24_000).waveform;
+        assert_eq!(first.len(), WAVEFORM_COLUMNS);
+        assert!(first[0].0.abs() < 0.05, "{:?}", first[0]);
+        for now in [24_111, 24_777, 25_013] {
+            for (a, b) in scope.look(now).waveform.iter().zip(&first) {
+                assert!((a.0 - b.0).abs() < 0.03 && (a.1 - b.1).abs() < 0.03);
+            }
         }
     }
 
     #[test]
-    fn compute_waveform_silence_is_all_zeros() {
-        let silence = vec![0.0_f32; FFT_SIZE * 2];
-        let snap = compute_waveform(&silence);
-        assert!(snap.mins.iter().all(|&v| v == 0.0));
-        assert!(snap.maxs.iter().all(|&v| v == 0.0));
+    fn fast_waves_keep_their_height() {
+        let got = seen(44_100, |t| [sine(8000.0, t); 2]).waveform;
+        assert!(got.iter().all(|(lo, hi)| lo <= hi));
+        assert!(got.iter().map(|c| c.1).fold(0.0, f32::max) > 0.95);
+        assert!(got.iter().map(|c| c.0).fold(0.0, f32::min) < -0.95);
     }
 
     #[test]
-    fn compute_waveform_captures_full_amplitude_via_min_max() {
-        // A full-scale 8 kHz sine at 44.1 kHz has ~5.5 samples per
-        // period — far less than one period per column at
-        // WAVEFORM_FRAMES / WAVEFORM_COLUMNS = 4 samples per column. The
-        // nearest-neighbor decimation (v1) would have picked one sample
-        // per column and showed an alias; min/max decimation must
-        // preserve the ±1.0 excursion on most columns.
-        let samples = stereo_sine(8000.0, 44100.0, FFT_SIZE, 1.0);
-        let snap = compute_waveform(&samples);
-        let max_amp = snap.maxs.iter().copied().fold(0.0_f32, f32::max);
-        let min_amp = snap.mins.iter().copied().fold(0.0_f32, f32::min);
-        assert!(max_amp > 0.95, "lost positive excursion: {}", max_amp);
-        assert!(min_amp < -0.95, "lost negative excursion: {}", min_amp);
-    }
-
-    #[test]
-    fn meter_peak_captures_max_abs_across_frames() {
-        let mut m = PeakRmsMeter::new(44100.0);
-        let samples = [0.2_f32, -0.4, 0.9, -0.1, 0.5, 0.5];
-        m.process(&samples, 2);
-        let snap = m.snapshot();
-        // L peaks: |0.2|, |0.9|, |0.5| → 0.9
-        // R peaks: |-0.4|, |-0.1|, |0.5| → 0.5
-        assert!((snap.peak_l - 0.9).abs() < 1e-5, "peak_l = {}", snap.peak_l);
-        assert!((snap.peak_r - 0.5).abs() < 1e-5, "peak_r = {}", snap.peak_r);
-    }
-
-    #[test]
-    fn meter_snapshot_resets_peak_but_keeps_rms() {
-        let mut m = PeakRmsMeter::new(44100.0);
-        let samples: Vec<f32> = (0..2000).map(|_| 0.7_f32).collect();
-        m.process(&samples, 2);
-        let first = m.snapshot();
-        // Second snapshot on quiet input — peak should reset to 0,
-        // RMS should still reflect the long preceding loud signal.
-        m.process(&[0.0_f32; 2], 2);
-        let second = m.snapshot();
-        assert_eq!(second.peak_l, 0.0);
-        assert_eq!(second.peak_r, 0.0);
-        // RMS persists (decaying smoothly, but still > 0 a few ms in).
-        assert!(second.rms_l > 0.1, "rms_l = {}", second.rms_l);
-        // First snapshot's peak should reflect the loud input.
-        assert!(first.peak_l > 0.69 && first.peak_l < 0.71);
-    }
-
-    #[test]
-    fn meter_rms_converges_to_steady_state_for_sine() {
-        // RMS of a full-scale sine ≈ 1/√2 ≈ 0.707. With τ = 300 ms,
-        // after ~1.5 s (5 time constants) the smoother should be
-        // within 1% of that target.
-        let mut m = PeakRmsMeter::new(44100.0);
-        let sr = 44100.0_f32;
-        let freq = 1000.0_f32;
-        let frames = (sr * 1.5) as usize;
-        let mut samples = Vec::with_capacity(frames * 2);
-        for n in 0..frames {
-            let s = (std::f32::consts::TAU * freq * n as f32 / sr).sin();
-            samples.push(s);
-            samples.push(s);
+    fn the_meter_has_a_side_for_each_channel() {
+        let got = seen(48_000, |t| [sine(1000.0, t), 0.25 * sine(1000.0, t)]);
+        for (got, want) in [
+            (got.peak[0], 1.0),
+            (got.peak[1], 0.25),
+            (got.rms[0], 0.5_f32.sqrt()),
+            (got.rms[1], 0.25 * 0.5_f32.sqrt()),
+        ] {
+            assert!((got - want).abs() < 0.01, "{got} instead of {want}");
         }
-        m.process(&samples, 2);
-        let snap = m.snapshot();
-        let expected = 1.0 / std::f32::consts::SQRT_2;
-        assert!(
-            (snap.rms_l - expected).abs() < 0.02,
-            "RMS should converge to ≈ {} after 1.5s, got {}",
-            expected,
-            snap.rms_l
-        );
     }
 
     #[test]
-    fn find_rising_zero_crossing_picks_first_transition() {
-        // negative → positive in slot 4
-        let buf = [-0.5, -0.3, -0.1, -0.05, 0.2, 0.4];
-        assert_eq!(find_rising_zero_crossing(&buf, buf.len()), 4);
+    fn what_is_shown_is_what_is_heard() {
+        let mut scope = stereo(48_000);
+        scope.push(&vec![0.0; 48_000 * 2]);
+        scope.push(&vec![0.5; 48_000 * 2]);
+        assert_eq!(scope.look(47_000).peak, [0.0; 2]);
+        assert_eq!(scope.look(48_500).peak, [0.5; 2]);
+        // Nothing needed goes, nor does the count.
+        let before = scope.look(60_000);
+        scope.trim(60_000);
+        assert_eq!(scope.look(60_000), before);
+        assert!(scope.heard.frames.len() < 96_000 - 45_000);
+        // Past the end, and past what was dropped: silence.
+        assert_eq!(scope.look(200_000), Visuals::silence());
+        scope.restart(70_000);
+        scope.push(&vec![0.25; 48_000 * 2]);
+        assert_eq!(scope.look(65_000), Visuals::silence());
+        assert_eq!(scope.look(80_000).peak, [0.25; 2]);
     }
 
     #[test]
-    fn find_rising_zero_crossing_returns_zero_on_no_transition() {
-        let buf = [-0.5, -0.4, -0.3, -0.2, -0.1];
-        assert_eq!(find_rising_zero_crossing(&buf, buf.len()), 0);
-    }
-
-    #[test]
-    fn find_rising_zero_crossing_ignores_falling_edges() {
-        let buf = [0.5, 0.2, -0.1, -0.3, -0.2, 0.1];
-        // First rising edge is from -0.2 → 0.1 at index 5.
-        assert_eq!(find_rising_zero_crossing(&buf, buf.len()), 5);
+    fn every_channel_of_a_wide_output_is_seen() {
+        let layout = ChannelLayout::default_for(6).unwrap();
+        let mut scope = Scope::new(48_000, &layout);
+        let samples: Vec<f32> = (0..48_000)
+            .flat_map(|n| [0.0, 0.0, 0.0, 0.0, sine(1000.0, n as f32 / 48_000.0), 0.0])
+            .collect();
+        scope.push(&samples);
+        let got = scope.look(24_000);
+        assert!(got.peak[0] > 0.1 && got.peak[1] == 0.0, "{:?}", got.peak);
+        let mut mono = Scope::new(48_000, &ChannelLayout::MONO);
+        mono.push(&vec![0.5; 48_000]);
+        assert_eq!(mono.look(24_000).peak, [0.5; 2]);
     }
 }

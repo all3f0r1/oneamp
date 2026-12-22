@@ -156,9 +156,6 @@ impl WszWindowCoordinator {
         &mut self,
         ctx: &egui::Context,
         audio_engine: Option<&oneamp_core::AudioEngine>,
-        spectrum_data: &[f32],
-        waveform_data: &oneamp_core::WaveformSnapshot,
-        meter_data: &oneamp_core::MeterSnapshot,
         events: &[oneamp_core::AudioEvent],
         playlist_entries: &[oneamp_core::PlaylistEntry],
         playlist_current: Option<usize>,
@@ -220,9 +217,7 @@ impl WszWindowCoordinator {
         self.main_window.set_menu_context(menu);
 
         // Always show main window
-        let mut main_action =
-            self.main_window
-                .show(ctx, audio_engine, spectrum_data, waveform_data, meter_data);
+        let mut main_action = self.main_window.show(ctx, audio_engine);
         let mut playlist_action = PlaylistAction::None;
 
         // Show shade window if in shade mode

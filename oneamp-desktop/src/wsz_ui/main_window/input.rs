@@ -4,32 +4,14 @@ use crate::audio::Transport;
 use crate::wsz_ui::components::MenuKind;
 use egui::{Pos2, Rect, Ui, Vec2};
 
-/// Map a 0..1 horizontal position across the spectrum strip to the
-/// closest of the 10 EQ band indices. The strip is shown on a
-/// log-frequency scale spanning ≈21 Hz → ≈21 kHz (FFT bin range with
-/// the 0.95 × Nyquist cap); we mirror that here so a click halfway
-/// across the strip lands on the band sitting at the geometric mean
-/// of the range.
-fn nearest_eq_band(frac: f32) -> usize {
-    // Same band centres the engine uses; duplicated to avoid pulling
-    // the whole oneamp_core::equalizer_presets module just for the
-    // constant. Keep this in sync with EQ_FREQUENCIES.
-    const EQ_HZ: [f32; 10] = [
-        31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
-    ];
-    let f_lo = 21.0_f32.ln();
-    let f_hi = 21_000.0_f32.ln();
-    let target_ln = f_lo + frac.clamp(0.0, 1.0) * (f_hi - f_lo);
-    let mut best = 0usize;
-    let mut best_dist = f32::INFINITY;
-    for (i, &hz) in EQ_HZ.iter().enumerate() {
-        let d = (hz.ln() - target_ln).abs();
-        if d < best_dist {
-            best_dist = d;
-            best = i;
-        }
-    }
-    best
+/// The band of the equalizer closest to what the spectrum shows at `across`
+/// of its width.
+fn nearest_eq_band(across: f32) -> usize {
+    let shown = oneamp_core::visualization::spectrum_hz(across.clamp(0.0, 1.0));
+    let away = |band: usize| (oneamp_core::EQ_FREQUENCIES[band] / shown).ln().abs();
+    (0..oneamp_core::EQ_FREQUENCIES.len())
+        .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+        .unwrap_or(0)
 }
 
 impl WszMainWindow {
@@ -260,5 +242,16 @@ impl WszMainWindow {
     /// none, and shows no seek bar.
     pub(super) fn can_seek(&self) -> bool {
         self.play_state != PlayState::Stopped && self.clock.total > 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_click_on_the_spectrum_finds_the_band_under_it() {
+        let bands: Vec<usize> = (0..=9)
+            .map(|x| super::nearest_eq_band(x as f32 / 9.0))
+            .collect();
+        assert_eq!(bands, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }
