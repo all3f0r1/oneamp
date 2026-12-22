@@ -3,8 +3,10 @@
 //! The engine writes processed `f32` frames into an [`OutputStream`]
 //! obtained from an [`OutputBackend`]. Shipped backends:
 //!
-//! * [`cpal`] (feature `cpal-output`) — the desktop device, opened at
-//!   the stream's native rate when the device accepts it.
+//! * [`system`] (feature `system-output`) — the devices of the machine:
+//!   through the PipeWire or PulseAudio server on Linux, through cpal
+//!   elsewhere. Opened at the stream's native rate when the device
+//!   accepts it.
 //! * [`pull`] — the host pulls frames from a lock-free ring on its own
 //!   audio thread (Android `AudioTrack`/AAudio, tests, offline capture).
 //!
@@ -13,10 +15,14 @@
 //! never drop audio: what does not fit stays pending in the writer and
 //! the engine stops producing until it drains.
 
-#[cfg(feature = "cpal-output")]
+#[cfg(feature = "system-output")]
 pub mod cpal;
 pub mod pull;
+#[cfg(all(feature = "system-output", target_os = "linux"))]
+mod pulse;
 pub(crate) mod ring;
+#[cfg(feature = "system-output")]
+pub mod system;
 
 use crate::error::PlayerError;
 use ring::RingWriter;
@@ -58,6 +64,9 @@ pub struct OutputInfo {
     /// The device is shared: an OS mixer downstream may still resample,
     /// mix or apply its own volume. True for every shipped backend.
     pub shared_mode: bool,
+    /// Rate that mixer runs at, when known. It resamples if this is not
+    /// `device_rate`.
+    pub mixer_rate: Option<u32>,
 }
 
 /// Counters for diagnosing glitches.
@@ -144,17 +153,23 @@ pub(crate) fn report(slot: &FaultSlot, fault: OutputFault) {
     }
 }
 
+/// What empties the ring for as long as it is kept.
+pub(crate) trait Device {
+    /// Playback resumes after a pause.
+    fn wake(&self) {}
+}
+
 /// The stream of every shipped backend: the engine's end of the ring, and
-/// the `device` that empties it for as long as it is kept.
+/// the device at the other one.
 pub(crate) struct RingOutput<D> {
     pub writer: RingWriter,
     pub info: OutputInfo,
     pub fault: FaultSlot,
     pub last_error: Option<String>,
-    pub _device: D,
+    pub device: D,
 }
 
-impl<D> OutputStream for RingOutput<D> {
+impl<D: Device> OutputStream for RingOutput<D> {
     fn info(&self) -> OutputInfo {
         self.info.clone()
     }
@@ -172,6 +187,9 @@ impl<D> OutputStream for RingOutput<D> {
     }
     fn set_paused(&mut self, paused: bool) {
         self.writer.set_paused(paused);
+        if !paused {
+            self.device.wake();
+        }
     }
     fn set_volume(&mut self, volume: f32) {
         self.writer.set_volume(volume);

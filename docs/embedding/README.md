@@ -35,12 +35,12 @@ balance → 2 ms lookahead limiter.
 | *(none)* | `dsp`, `settings`, `queue`, EQ presets | the processor; builds for `wasm32-unknown-unknown` |
 | `player` | symphonia, decode workers, engine, pull output, visualisation analysis | `AudioEngine` with a host output |
 | `http` | ureq (rustls), Range and live sources, access contract | remote media |
-| `cpal-output` | cpal | the desktop output backend |
+| `system-output` | cpal, pulseaudio (Linux) | the output on the machine's own devices |
 | `skins` | zip, image | Winamp `.wsz` skins |
 | `tags` | lofty | tag editing |
 | `desktop` | `player` + `http` + `skins` + `tags`, playlist files, recent files | the desktop app |
 
-Default: `desktop` + `cpal-output`. The CLI uses `player,http,cpal-output`;
+Default: `desktop` + `system-output`. The CLI uses `player,http,system-output`;
 the Android bridge `player,http`; the wasm crate none.
 
 ## Boundaries
@@ -193,7 +193,8 @@ Positions are `Duration`s; internally frames (`u64`) at the source rate.
 The audible position is the decoded position minus everything between
 the decoder and the speaker — the chain lookahead, the output ring, a
 resampler, and the device latency as the backend reports it (cpal:
-callback timestamps; pull hosts: `PullHandle::set_latency`), and it moves on between two blocks. Its
+callback timestamps; sound server: its own measure; pull hosts:
+`PullHandle::set_latency`), and it moves on between two blocks. Its
 accuracy is bounded by that report; tests check it within 80 ms of what a
 memory device consumed. The end of the last media is announced 100 ms
 after it was heard, by the same report: a host that never tells its
@@ -257,8 +258,11 @@ ITU-R BS.775 weights, normalised so the fold cannot clip, unless
 the limiter apply, and the snapshot shows the stereo stages inactive).
 Nothing is silently dropped any more.
 
-Outputs implement `output::OutputBackend` / `OutputStream`: `cpal`
-(desktop), `pull` (host-driven: Android, offline render, tests). Writes
+Outputs implement `output::OutputBackend` / `OutputStream`: `system`
+(desktop: the PipeWire/PulseAudio server on Linux, cpal elsewhere and
+without a server), `pull` (host-driven: Android, offline render, tests).
+A sound server gets the stream at the rate its device really runs at, so
+that only the output's own resampler converts it. Writes
 never drop audio; what the ring cannot take stays pending
 (`overflow_waits`). Device loss and route changes reopen the output and
 resume from the audible frame (`output_reopens`).

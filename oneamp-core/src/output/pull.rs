@@ -15,8 +15,8 @@
 
 use super::ring::{RingReader, ring};
 use super::{
-    FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput,
-    report,
+    Device, FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream,
+    RingOutput, report,
 };
 use crate::error::PlayerError;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,6 +133,7 @@ impl OutputBackend for PullBackend {
             dither: false,
             device_bits: None,
             shared_mode: true,
+            mixer_rate: None,
         };
         *self
             .bridge
@@ -146,7 +147,7 @@ impl OutputBackend for PullBackend {
             info,
             fault: self.bridge.fault.clone(),
             last_error: None,
-            _device: SlotGuard(self.bridge.clone()),
+            device: SlotGuard(self.bridge.clone()),
         }))
     }
 
@@ -157,6 +158,8 @@ impl OutputBackend for PullBackend {
 
 /// Keeps the host's end of the ring in its slot.
 struct SlotGuard(Arc<Bridge>);
+
+impl Device for SlotGuard {}
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {

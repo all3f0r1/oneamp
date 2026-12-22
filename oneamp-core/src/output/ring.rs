@@ -422,6 +422,24 @@ impl RingReader {
         self.shared.heard_at.store(heard_at, Ordering::Release);
     }
 
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Relaxed)
+    }
+
+    /// Paused or emptied, and the end of the fade has been heard.
+    pub fn is_at_rest(&self) -> bool {
+        self.shared.silent.load(Ordering::Relaxed) && self.shared.latency().is_zero()
+    }
+
+    /// The ring holds enough to leave silence with a block of `samples`.
+    pub fn can_start(&self, samples: usize) -> bool {
+        let queued = self.cons.occupied_len();
+        // The writer stops at `refill`: more than that never comes.
+        let wanted = self.wanted.max(samples).min(self.refill);
+        let more_to_come = self.shared.armed.load(Ordering::Acquire);
+        queued >= wanted || (queued > 0 && !more_to_come)
+    }
+
     fn skip_to(&mut self, at: u64) {
         if self.taken < at {
             self.taken += self.cons.skip((at - self.taken) as usize) as u64;
@@ -481,8 +499,7 @@ impl RingReader {
         let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
         let exact = self.shared.exact.load(Ordering::Relaxed);
         let armed = self.shared.armed.load(Ordering::Acquire);
-        // The writer stops at `refill`: more than that never comes.
-        let wanted = self.wanted.max(out.len()).min(self.refill);
+        let block = out.len();
         let mut unity = true;
         let mut real = 0;
         let mut starved = false;
@@ -500,7 +517,7 @@ impl RingReader {
             }
             let mut playing = !paused && !leaving;
             if playing && self.fade == 0.0 {
-                playing = !armed || self.cons.occupied_len() >= wanted;
+                playing = self.can_start(block);
                 // Out of silence the volume has nothing to glide from, and
                 // a track's first sample is played as it is.
                 self.gain = target;
@@ -553,7 +570,7 @@ impl RingReader {
         }
         self.last_exact = !releasing && (real == 0 || (exact && unity));
         self.next_at = self.next_at.max(self.shared.now());
-        self.next_at += self.nanos((out.len() / self.channels) as u64);
+        self.next_at += self.nanos((block / self.channels) as u64);
         self.publish_heard();
         let silent = self.fade == 0.0 && self.release == 0.0;
         self.shared.silent.store(silent, Ordering::Release);

@@ -20,18 +20,18 @@ rustdoc-args = ["--enable-index-page", "-Z", "unstable-options"]
 #               Builds for wasm32-unknown-unknown.
 #   player      decoding (symphonia), decode workers, the playback engine,
 #               transitions, visualisation analysis. Output is supplied by
-#               the host (`output::pull`) unless `cpal-output` is on.
-#   cpal-output the desktop output backend.
+#               the host (`output::pull`) unless `system-output` is on.
+#   system-output the desktop output backend.
 #   http        on-demand (Range) and live (ICY) HTTP sources.
 #   skins       Winamp `.wsz` skin loading.
 #   tags        tag editing (lofty).
 #   desktop     the desktop player's own services: Winamp playlist
 #               files (M3U/PLS with tag scanning), recent files.
 [features]
-default = ["desktop", "cpal-output"]
+default = ["desktop", "system-output"]
 desktop = ["player", "http", "skins", "tags"]
 player = ["dep:symphonia", "dep:rubato", "dep:ebur128", "dep:crossbeam-channel", "dep:arc-swap", "dep:rustfft", "dep:ringbuf"]
-cpal-output = ["player", "dep:cpal"]
+system-output = ["player", "dep:cpal", "dep:pulseaudio", "dep:audio_thread_priority"]
 http = ["player", "dep:ureq"]
 skins = ["dep:zip", "dep:image"]
 tags = ["dep:lofty"]
@@ -61,6 +61,8 @@ arc-swap = { workspace = true, optional = true }
 # dependency of the desktop app (MPRIS), so this adds nothing new.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { workspace = true, optional = true, features = ["realtime-dbus"] }
+pulseaudio = { workspace = true, optional = true }
+audio_thread_priority = { workspace = true, optional = true }
 
 [[example]]
 name = "wsz_loader_example"
@@ -68,7 +70,7 @@ required-features = ["skins"]
 
 [[example]]
 name = "remote_playback"
-required-features = ["player", "http", "cpal-output"]
+required-features = ["player", "http", "system-output"]
 
 [[test]]
 name = "stream_responsiveness"

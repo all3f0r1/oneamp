@@ -406,10 +406,10 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     /// The desktop engine: cpal output, default configuration.
-    #[cfg(feature = "cpal-output")]
+    #[cfg(feature = "system-output")]
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self::with_backend(
-            Box::new(crate::output::cpal::CpalBackend),
+            Box::new(crate::output::system::SystemBackend::default()),
             EngineConfig::default(),
         )?)
     }

@@ -50,6 +50,11 @@ symphonia = { version = "0.6", features = [
 # interpolation. Opening cpal ourselves lets the stream run at the
 # track's native rate.
 cpal = "0.18"
+# The PulseAudio protocol (pure Rust), which PipeWire speaks too: it tells
+# the rate a sink really runs at, which no ALSA plugin does.
+pulseaudio = "0.3"
+# Already in the tree through cpal.
+audio_thread_priority = "0.35"
 
 # Band-limited (sinc) resampling, used only when the device refuses the
 # track's native sample rate.

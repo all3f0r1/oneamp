@@ -94,7 +94,7 @@ pub use http_stream::is_stream_url;
 pub use media::{
     CancelToken, Delivery, MediaDescriptor, MediaId, MediaLocation, MediaMetadata, SourceFactory,
 };
-#[cfg(feature = "cpal-output")]
+#[cfg(feature = "system-output")]
 pub use output::cpal::list_output_devices;
 #[cfg(feature = "player")]
 pub use track::TrackInfo;

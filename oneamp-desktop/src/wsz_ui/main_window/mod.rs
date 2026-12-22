@@ -466,7 +466,7 @@ impl WszMainWindow {
         self.track_notifications_enabled = on;
     }
 
-    /// Push the live cpal-output-device list + current selection in so
+    /// Push the live system-output-device list + current selection in so
     /// the Options menu renders matching radio rows. Called once per
     /// frame from the coordinator; cheap to re-set even when unchanged.
     pub fn set_output_device_state(&mut self, devices: Vec<String>, current: Option<String>) {

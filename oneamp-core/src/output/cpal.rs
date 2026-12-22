@@ -8,16 +8,14 @@
 //! device accepts it, in the most precise sample format it offers, so a
 //! 16-bit FLAC at unity volume with no DSP reaches the device bit for
 //! bit. "Device" is cpal's shared-mode endpoint (WASAPI shared, ALSA
-//! default / PipeWire, CoreAudio): the OS mixer behind it may still
-//! convert — there is no exclusive mode, so the path is "untouched up
-//! to the OS mixer", never claimed bit-perfect end to end. Only when the
-//! device refuses the native rate does a band-limited FFT resampler
-//! (rubato) kick in.
+//! default, CoreAudio): the OS mixer behind it may still convert, so the
+//! path is "untouched up to the OS mixer", never claimed bit-perfect end
+//! to end. Only when the device refuses the native rate does a
+//! band-limited FFT resampler (rubato) kick in.
 
 use super::ring::{RingReader, ring};
 use super::{
-    FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput,
-    report,
+    Device, FaultSlot, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput, report,
 };
 use crate::error::{ErrorCategory, PlayerError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -143,7 +141,7 @@ impl DitherRng {
 /// and wraps I24 at +1.0), then hand to cpal's converter, which is exact
 /// on grid values.
 #[inline]
-fn to_device<T: Sample + FromSample<f32>>(v: f32, quant: Option<f32>) -> T {
+pub(super) fn to_device<T: Sample + FromSample<f32>>(v: f32, quant: Option<f32>) -> T {
     let v = match quant {
         Some(q) => (v * q).round().clamp(-q, q - 1.0) / q,
         None => v.clamp(-1.0, 1.0),
@@ -209,76 +207,55 @@ where
         .map_err(|e| output_error(format!("failed to open audio output stream: {e}")))
 }
 
-/// The desktop output: cpal's default host.
-#[derive(Default)]
-pub struct CpalBackend;
+impl Device for cpal::Stream {}
 
-impl OutputBackend for CpalBackend {
-    fn open(&mut self, req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
-        let device = pick_device(req.device.as_deref())
-            .ok_or_else(|| output_error("no audio output device"))?;
-        let (config, format) = choose_config(&device, req.sample_rate, req.channels)?;
-        let dev_rate = config.sample_rate;
-        let dev_ch = config.channels;
-        let (writer, reader) = ring(req.sample_rate, req.channels, dev_rate, dev_ch)?;
-        let fault = FaultSlot::default();
-        let f = fault.clone();
-        let stream = match format {
-            SampleFormat::F32 => build_stream::<f32>(&device, config, format, reader, f),
-            SampleFormat::F64 => build_stream::<f64>(&device, config, format, reader, f),
-            SampleFormat::I32 => build_stream::<i32>(&device, config, format, reader, f),
-            SampleFormat::I24 => build_stream::<cpal::I24>(&device, config, format, reader, f),
-            SampleFormat::I16 => build_stream::<i16>(&device, config, format, reader, f),
-            SampleFormat::U16 => build_stream::<u16>(&device, config, format, reader, f),
-            SampleFormat::I8 => build_stream::<i8>(&device, config, format, reader, f),
-            SampleFormat::U8 => build_stream::<u8>(&device, config, format, reader, f),
-            other => Err(output_error(format!(
-                "unsupported device sample format {other:?}"
-            ))),
-        }?;
-        stream
-            .play()
-            .map_err(|e| output_error(format!("failed to start audio output stream: {e}")))?;
-        let info = OutputInfo {
-            backend: "cpal".into(),
-            device: device_name(&device).unwrap_or_else(|| "default".into()),
-            input_rate: req.sample_rate,
-            input_channels: req.channels,
-            device_rate: dev_rate,
-            device_channels: dev_ch,
-            sample_format: format!("{format:?}"),
-            resampled: writer.resampling(),
-            channel_mapping: writer.channel_mapping(),
-            dither: quant_step(format).is_some(),
-            device_bits: (format.is_int() || format.is_uint()).then(|| format.bits_per_sample()),
-            shared_mode: true,
-        };
-        eprintln!(
-            "AudioOutput: {} — source {} Hz/{}ch → device {} Hz/{}ch {:?}{}",
-            info.device,
-            req.sample_rate,
-            req.channels,
-            dev_rate,
-            dev_ch,
-            format,
-            if info.resampled {
-                " (sinc resampling)"
-            } else {
-                " (native rate, before the OS mixer)"
-            }
-        );
-        Ok(Box::new(RingOutput {
-            writer,
-            info,
-            fault,
-            last_error: None,
-            _device: stream,
-        }))
-    }
-
-    fn name(&self) -> &str {
-        "cpal"
-    }
+pub(super) fn open(req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
+    let device =
+        pick_device(req.device.as_deref()).ok_or_else(|| output_error("no audio output device"))?;
+    let (config, format) = choose_config(&device, req.sample_rate, req.channels)?;
+    let dev_rate = config.sample_rate;
+    let dev_ch = config.channels;
+    let (writer, reader) = ring(req.sample_rate, req.channels, dev_rate, dev_ch)?;
+    let fault = FaultSlot::default();
+    let f = fault.clone();
+    let stream = match format {
+        SampleFormat::F32 => build_stream::<f32>(&device, config, format, reader, f),
+        SampleFormat::F64 => build_stream::<f64>(&device, config, format, reader, f),
+        SampleFormat::I32 => build_stream::<i32>(&device, config, format, reader, f),
+        SampleFormat::I24 => build_stream::<cpal::I24>(&device, config, format, reader, f),
+        SampleFormat::I16 => build_stream::<i16>(&device, config, format, reader, f),
+        SampleFormat::U16 => build_stream::<u16>(&device, config, format, reader, f),
+        SampleFormat::I8 => build_stream::<i8>(&device, config, format, reader, f),
+        SampleFormat::U8 => build_stream::<u8>(&device, config, format, reader, f),
+        other => Err(output_error(format!(
+            "unsupported device sample format {other:?}"
+        ))),
+    }?;
+    stream
+        .play()
+        .map_err(|e| output_error(format!("failed to start audio output stream: {e}")))?;
+    let info = OutputInfo {
+        backend: "cpal".into(),
+        device: device_name(&device).unwrap_or_else(|| "default".into()),
+        input_rate: req.sample_rate,
+        input_channels: req.channels,
+        device_rate: dev_rate,
+        device_channels: dev_ch,
+        sample_format: format!("{format:?}"),
+        resampled: writer.resampling(),
+        channel_mapping: writer.channel_mapping(),
+        dither: quant_step(format).is_some(),
+        device_bits: (format.is_int() || format.is_uint()).then(|| format.bits_per_sample()),
+        shared_mode: true,
+        mixer_rate: None,
+    };
+    Ok(Box::new(RingOutput {
+        writer,
+        info,
+        fault,
+        last_error: None,
+        device: stream,
+    }))
 }
 
 #[cfg(test)]
