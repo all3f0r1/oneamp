@@ -15,6 +15,7 @@ use egui::{Context, Pos2, Vec2};
 use oneamp_core::wsz::skin::WszSkin;
 use oneamp_core::{AudioEngine, AudioEvent};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Which visualizer is drawn in the main window's (24,43) 76×16 zone.
 /// Cycled by clicking the zone — same behaviour as classic Winamp 2.x.
@@ -267,7 +268,12 @@ impl WszMainWindow {
         self.renderer.set_scale(scale);
     }
 
-    pub fn new(skin: WszSkin, scale: f32, custom_chrome: bool) -> Self {
+    /// Dress the window in another skin; everything it shows stays.
+    pub fn set_skin(&mut self, skin: Arc<WszSkin>) {
+        self.renderer.set_skin(skin);
+    }
+
+    pub fn new(skin: Arc<WszSkin>, scale: f32, custom_chrome: bool) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
             buttons: ButtonManager::new(),

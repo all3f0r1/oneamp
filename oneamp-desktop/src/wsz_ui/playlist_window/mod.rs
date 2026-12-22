@@ -8,6 +8,7 @@ use egui::{Color32, Context, Pos2, Rect, Vec2};
 use oneamp_core::AudioEvent;
 use oneamp_core::PlaylistEntry;
 use oneamp_core::wsz::skin::WszSkin;
+use std::sync::Arc;
 
 /// Pick the FontId for playlist text. When the skin shipped a TTF in its
 /// archive (registered as `WSZ_PLEDIT_FONT_FAMILY` at load time, see
@@ -344,7 +345,12 @@ impl PlaylistWindow {
         self.renderer.set_scale(scale);
     }
 
-    pub fn new(skin: WszSkin, scale: f32) -> Self {
+    /// Dress the window in another skin; everything it shows stays.
+    pub fn set_skin(&mut self, skin: Arc<WszSkin>) {
+        self.renderer.set_skin(skin);
+    }
+
+    pub fn new(skin: Arc<WszSkin>, scale: f32) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
             scroll_offset: 0.0,

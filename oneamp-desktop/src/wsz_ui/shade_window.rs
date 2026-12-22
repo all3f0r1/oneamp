@@ -6,6 +6,7 @@ use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
 use oneamp_core::wsz::skin::{SkinComponent, WszSkin};
 use oneamp_core::{AudioCommand, AudioEngine, AudioEvent};
+use std::sync::Arc;
 
 pub struct ShadeWindow {
     renderer: WszRenderer,
@@ -24,7 +25,12 @@ impl ShadeWindow {
         self.renderer.set_scale(scale);
     }
 
-    pub fn new(skin: WszSkin, scale: f32) -> Self {
+    /// Dress the window in another skin; everything it shows stays.
+    pub fn set_skin(&mut self, skin: Arc<WszSkin>) {
+        self.renderer.set_skin(skin);
+    }
+
+    pub fn new(skin: Arc<WszSkin>, scale: f32) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
             volume_slider: VolumeSlider::new(),

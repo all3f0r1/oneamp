@@ -617,7 +617,7 @@ impl OneAmpApp {
         );
         let skin_font_data = skin.font_data.clone();
         let mut windows = WszWindowCoordinator::with_initial(
-            &skin,
+            skin,
             render_scale / native_ppp,
             use_custom_chrome,
             &config.equalizer.gains,

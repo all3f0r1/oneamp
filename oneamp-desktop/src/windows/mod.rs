@@ -7,6 +7,7 @@ pub mod layout;
 use eframe::egui;
 use egui::{Pos2, Rect, Vec2};
 use oneamp_core::wsz::skin::WszSkin;
+use std::sync::Arc;
 
 pub use super::wsz_ui::cursor::{CursorOverlay, HotArea};
 pub use super::wsz_ui::main_window::MainWindowAction;
@@ -37,29 +38,6 @@ enum Win {
 const EQ_VIEWPORT: &str = "oneamp_equalizer_window";
 const PL_VIEWPORT: &str = "oneamp_playlist_window";
 
-/// Coordinator-level window state. Layout and docking are not implemented
-/// yet, so this only tracks the rendering scale and shade-mode toggle.
-#[derive(Debug, Clone)]
-pub struct WindowState {
-    pub scale: f32,
-    pub shade_mode: bool,
-    pub custom_chrome: bool,
-}
-
-impl WindowState {
-    pub fn new(scale: f32, custom_chrome: bool) -> Self {
-        Self {
-            scale,
-            shade_mode: false,
-            custom_chrome,
-        }
-    }
-
-    pub fn toggle_shade(&mut self) {
-        self.shade_mode = !self.shade_mode;
-    }
-}
-
 /// Actions collected from windows in one update cycle.
 pub struct WindowActions {
     pub main: Option<MainWindowAction>,
@@ -73,7 +51,10 @@ pub struct WszWindowCoordinator {
     equalizer_window: Option<EqualizerWindow>,
     shade_window: Option<ShadeWindow>,
 
-    window_state: WindowState,
+    /// Points per skin pixel.
+    scale: f32,
+    /// Only the 14-pixel strip of the main window is shown.
+    shade_mode: bool,
     show_playlist: bool,
     show_equalizer: bool,
     /// Soft-focus tracker. Defaults to `Main` so a fresh launch matches
@@ -129,27 +110,28 @@ impl WszWindowCoordinator {
     /// Build a coordinator with an initial equalizer state (used so the EQ
     /// window can render the persisted curve from `AppConfig` immediately).
     pub fn with_initial(
-        skin: &WszSkin,
+        skin: WszSkin,
         scale: f32,
         custom_chrome: bool,
         eq_gains: &[f32],
         eq_preamp_db: f32,
         eq_enabled: bool,
     ) -> Self {
-        let window_state = WindowState::new(scale, custom_chrome);
+        let skin = Arc::new(skin);
 
         Self {
             main_window: WszMainWindow::new(skin.clone(), scale, custom_chrome),
             playlist_window: Some(PlaylistWindow::new(skin.clone(), scale)),
-            equalizer_window: Some(EqualizerWindow::with_gains(
+            equalizer_window: Some(EqualizerWindow::new(
                 skin.clone(),
                 scale,
                 eq_gains,
                 eq_preamp_db,
                 eq_enabled,
             )),
-            shade_window: Some(ShadeWindow::new(skin.clone(), scale)),
-            window_state,
+            shade_window: Some(ShadeWindow::new(skin, scale)),
+            scale,
+            shade_mode: false,
             show_playlist: false,
             show_equalizer: false,
             active_subwindow: ActiveSubWindow::Main,
@@ -284,7 +266,7 @@ impl WszWindowCoordinator {
                 mono_enabled,
                 loudness_enabled,
                 track_notifications_enabled,
-                shade_mode: self.window_state.shade_mode,
+                shade_mode: self.shade_mode,
                 eq_visible: self.show_equalizer,
                 playlist_visible: self.show_playlist,
                 detached_windows: self.detached,
@@ -307,7 +289,7 @@ impl WszWindowCoordinator {
         let mut playlist_action = PlaylistAction::None;
 
         // Show shade window if in shade mode
-        if self.window_state.shade_mode
+        if self.shade_mode
             && let Some(ref mut shade) = self.shade_window
             && let Some(action) = shade.show(ctx, audio_engine)
         {
@@ -329,7 +311,7 @@ impl WszWindowCoordinator {
                 main_action = eq_action;
             }
             playlist_action = pl_action;
-        } else if !self.window_state.shade_mode {
+        } else if !self.shade_mode {
             // Sub-windows dock under the main player in the order EQ → Playlist.
             // Each one shifts the next dock_y down by its own height (which
             // shrinks to 14 px when shaded), so a shaded EQ doesn't leave a
@@ -416,12 +398,8 @@ impl WszWindowCoordinator {
         let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
             return;
         };
-        let scale = self.window_state.scale;
-        let main_h = if self.window_state.shade_mode {
-            14.0
-        } else {
-            116.0
-        };
+        let scale = self.scale;
+        let main_h = if self.shade_mode { 14.0 } else { 116.0 };
         let window_w = 275.0 * scale;
         if pos.x < 0.0 || pos.x > window_w {
             return;
@@ -435,7 +413,7 @@ impl WszWindowCoordinator {
         }
 
         // Sub-windows are docked under main in the order EQ → Playlist.
-        if !self.window_state.shade_mode {
+        if !self.shade_mode {
             let mut next_top = main_y_end;
             if self.show_equalizer {
                 let eq_h = self
@@ -467,12 +445,8 @@ impl WszWindowCoordinator {
     /// Compute the OS viewport size needed to fit the main window plus any
     /// docked sub-windows. All sizes are in egui logical points.
     fn target_viewport_size(&self) -> egui::Vec2 {
-        let scale = self.window_state.scale;
-        let main_h = if self.window_state.shade_mode {
-            14.0
-        } else {
-            116.0
-        };
+        let scale = self.scale;
+        let main_h = if self.shade_mode { 14.0 } else { 116.0 };
         if self.detached {
             return egui::Vec2::new(275.0 * scale, main_h * scale);
         }
@@ -481,7 +455,7 @@ impl WszWindowCoordinator {
         // would draw when open. Reported in skin units relative to
         // the EQ window's bottom edge.
         let mut eq_menu_overflow = 0u32;
-        if !self.window_state.shade_mode {
+        if !self.shade_mode {
             if self.show_equalizer {
                 let eq_h = self
                     .equalizer_window
@@ -544,7 +518,7 @@ impl WszWindowCoordinator {
         display_format: &str,
     ) -> (Option<MainWindowAction>, PlaylistAction) {
         let ppp = ctx.pixels_per_point();
-        let scale = self.window_state.scale;
+        let scale = self.scale;
         // Viewport rect in points for a sub-window.
         let viewport_rect = |this: &Self, win: Win| -> Option<Rect> {
             let main = this.main_pos?;
@@ -583,7 +557,7 @@ impl WszWindowCoordinator {
                 .equalizer_window
                 .as_ref()
                 .map_or(0, |w| w.preset_menu_overlay_extra_skin());
-            rect.max.y += overflow as f32 * self.window_state.scale;
+            rect.max.y += overflow as f32 * self.scale;
             if self.spawned_at[0].is_none() {
                 self.enforce_until[0] = ctx.input(|i| i.time) + 0.5;
             }
@@ -713,7 +687,7 @@ impl WszWindowCoordinator {
     /// Skin-space size of a window as currently shown.
     fn window_size(&self, win: Win) -> Vec2 {
         let h = match win {
-            Win::Main if self.window_state.shade_mode => 14,
+            Win::Main if self.shade_mode => 14,
             Win::Main => 116,
             Win::Equalizer => self
                 .equalizer_window
@@ -764,13 +738,13 @@ impl WszWindowCoordinator {
     fn target_points(&self, vctx: &egui::Context, win: Win) -> Option<Pos2> {
         let ppp = vctx.pixels_per_point();
         let main = self.main_pos?;
-        Some((main + self.offset(win) * ppp * self.window_state.scale) / ppp)
+        Some((main + self.offset(win) * ppp * self.scale) / ppp)
     }
 
     /// True when `local` (window-local points) is on a draggable part of
     /// a sub-window's title bar, i.e. not on its close button.
     fn in_drag_strip(&self, win: Win, local: Pos2) -> bool {
-        let s = self.window_state.scale;
+        let s = self.scale;
         let (x, y) = (local.x / s, local.y / s);
         match win {
             Win::Main => false,
@@ -791,7 +765,7 @@ impl WszWindowCoordinator {
     /// the windows docked to it along and leave the others in place.
     fn track_main_window(&mut self, ctx: &egui::Context) {
         let ppp = ctx.pixels_per_point();
-        let px_per_skin = ppp * self.window_state.scale;
+        let px_per_skin = ppp * self.scale;
         let (outer, now) = ctx.input(|i| (i.viewport().outer_rect.map(|r| r.min), i.time));
         let Some(m) = outer.map(|o| (o.to_vec2() * ppp).to_pos2()) else {
             return;
@@ -851,7 +825,7 @@ impl WszWindowCoordinator {
         }
         let k = win as usize - 1;
         let ppp = cctx.pixels_per_point();
-        let px_per_skin = ppp * self.window_state.scale;
+        let px_per_skin = ppp * self.scale;
         if let (Some(c), Some(m)) = (outer, self.main_pos) {
             let offset = ((c.to_vec2() * ppp).to_pos2() - m) / px_per_skin;
             if (offset - self.offset(win)).length() * px_per_skin <= 1.0 {
@@ -900,7 +874,7 @@ impl WszWindowCoordinator {
                 Win::Main => {
                     if let Some(m) = self.main_pos {
                         let ppp = ctx.pixels_per_point();
-                        let p = (m + snap * ppp * self.window_state.scale) / ppp;
+                        let p = (m + snap * ppp * self.scale) / ppp;
                         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
                     }
                 }
@@ -966,10 +940,10 @@ impl WszWindowCoordinator {
     /// through egui's zoom, which is global to every viewport: dialogs
     /// render at native size without shrinking the player.
     pub fn set_scale(&mut self, scale: f32) {
-        if (self.window_state.scale - scale).abs() < 0.001 {
+        if (self.scale - scale).abs() < 0.001 {
             return;
         }
-        self.window_state.scale = scale;
+        self.scale = scale;
         self.main_window.set_scale(scale);
         if let Some(w) = self.playlist_window.as_mut() {
             w.set_scale(scale);
@@ -1024,12 +998,12 @@ impl WszWindowCoordinator {
     /// True when the main window is in compact (14-px) shade mode. Read
     /// at exit so the next launch can reopen in the same mode.
     pub fn is_shade_mode(&self) -> bool {
-        self.window_state.shade_mode
+        self.shade_mode
     }
 
     /// Force shade mode at boot.
     pub fn set_shade_mode(&mut self, on: bool) {
-        self.window_state.shade_mode = on;
+        self.shade_mode = on;
     }
 
     /// Borrow the main window so the app can poke at its visualiser mode
@@ -1098,19 +1072,22 @@ impl WszWindowCoordinator {
 
     /// Toggle shade mode
     pub fn toggle_shade(&mut self) {
-        self.window_state.toggle_shade();
+        self.shade_mode = !self.shade_mode;
     }
 
-    /// Update skin for all windows
-    pub fn update_skin(&mut self, skin: &WszSkin) {
-        let scale = self.window_state.scale;
-        let custom_chrome = self.window_state.custom_chrome;
-        self.main_window = WszMainWindow::new(skin.clone(), scale, custom_chrome);
-        let pl_height = self.playlist_height();
-        self.playlist_window = Some(PlaylistWindow::new(skin.clone(), scale));
-        self.set_playlist_height(pl_height);
-        self.equalizer_window = Some(EqualizerWindow::new(skin.clone(), scale));
-        self.shade_window = Some(ShadeWindow::new(skin.clone(), scale));
+    /// Dress every window in another skin.
+    pub fn set_skin(&mut self, skin: WszSkin) {
+        let skin = Arc::new(skin);
+        self.main_window.set_skin(skin.clone());
+        if let Some(w) = self.playlist_window.as_mut() {
+            w.set_skin(skin.clone());
+        }
+        if let Some(w) = self.equalizer_window.as_mut() {
+            w.set_skin(skin.clone());
+        }
+        if let Some(w) = self.shade_window.as_mut() {
+            w.set_skin(skin);
+        }
         // Cursor textures captured a previous skin's bitmaps — drop them
         // so the next paint rebuilds from the new skin's `.cur` files.
         self.cursor_overlay.clear();
@@ -1122,7 +1099,7 @@ impl WszWindowCoordinator {
     /// through to `HotArea::Normal` so the cursor stays sensible by
     /// default.
     pub fn pick_hot_area(&self, pointer: Pos2) -> HotArea {
-        let scale = self.window_state.scale;
+        let scale = self.scale;
         let to_skin = |abs: Pos2, top_y_skin: u32| -> Option<(i32, i32)> {
             let local_x = (abs.x / scale).round() as i32;
             let local_y = ((abs.y / scale) - top_y_skin as f32).round() as i32;
@@ -1130,23 +1107,19 @@ impl WszWindowCoordinator {
         };
 
         // Main window occupies skin-y 0..main_h.
-        let main_h = if self.window_state.shade_mode {
-            14
-        } else {
-            116
-        };
+        let main_h = if self.shade_mode { 14 } else { 116 };
         if let Some((x, y)) = to_skin(pointer, 0)
             && (0..275).contains(&x)
             && (0..main_h).contains(&y)
         {
-            return main_window_hot_area(x, y, self.window_state.shade_mode);
+            return main_window_hot_area(x, y, self.shade_mode);
         }
 
         // Sub-windows are docked below the main window in the order
         // EQ → Playlist (matching `collect_actions`). When shaded, each
         // shrinks to its 14-px strip.
         let mut next_top = main_h as u32;
-        if !self.window_state.shade_mode && self.show_equalizer {
+        if !self.shade_mode && self.show_equalizer {
             let eq_h = self
                 .equalizer_window
                 .as_ref()
@@ -1160,7 +1133,7 @@ impl WszWindowCoordinator {
             }
             next_top += eq_h;
         }
-        if !self.window_state.shade_mode && self.show_playlist {
+        if !self.shade_mode && self.show_playlist {
             let pl_h = self
                 .playlist_window
                 .as_ref()
@@ -1339,18 +1312,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_window_state_creation() {
-        let state = WindowState::new(2.0, false);
-        assert_eq!(state.scale, 2.0);
-        assert!(!state.shade_mode);
-        assert!(!state.custom_chrome);
-    }
+    fn another_skin_changes_nothing_else() {
+        use crate::wsz_ui::main_window::VisualizerMode::Oscilloscope;
+        let skin = WszSkin::synthetic_default();
+        let mut w =
+            WszWindowCoordinator::with_initial(skin.clone(), 1.0, false, &[3.0; 10], -1.5, true);
+        w.set_equalizer_current_preset(Some("Mine".into()));
+        w.main_window.set_visualizer_mode(Oscilloscope);
+        w.set_playlist_height(290);
 
-    #[test]
-    fn test_shade_toggle() {
-        let mut state = WindowState::new(1.0, false);
-        assert!(!state.shade_mode);
-        state.toggle_shade();
-        assert!(state.shade_mode);
+        let mut other = skin;
+        other.metadata.name = "Other".into();
+        w.set_skin(other);
+        assert_eq!(w.active_skin().metadata.name, "Other");
+        assert_eq!(w.equalizer_current_preset(), Some("Mine"));
+        assert_eq!(w.main_window.visualizer_mode(), Oscilloscope);
+        assert_eq!(w.playlist_height(), 290);
     }
 }

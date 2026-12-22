@@ -10,12 +10,16 @@ pub struct WszRenderer {
 }
 
 impl WszRenderer {
-    pub fn new(skin: WszSkin, scale: f32) -> Self {
+    pub fn new(skin: Arc<WszSkin>, scale: f32) -> Self {
         Self {
             texture_cache: TextureCache::new(),
-            skin: Arc::new(skin),
+            skin,
             scale,
         }
+    }
+
+    pub fn set_skin(&mut self, skin: Arc<WszSkin>) {
+        *self = Self::new(skin, self.scale);
     }
 
     pub fn get_scale(&self) -> f32 {

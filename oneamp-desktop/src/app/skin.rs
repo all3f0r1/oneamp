@@ -93,22 +93,25 @@ pub(super) fn apply_skin_fonts(ctx: &egui::Context, font_data: Option<&std::sync
 
 impl OneAmpApp {
     /// Load and apply a `.wsz` from disk. Used by both Alt+S and the
-    /// `PickSkin` menu entry — keeps the five-step "load, swap fonts,
-    /// rebuild windows, persist, mark dirty" sequence in one place.
+    /// `PickSkin` menu entry.
     pub(super) fn apply_skin_from_file(&mut self, path: PathBuf) {
         match WszLoader::load_from_file(&path) {
             Ok(skin) => {
-                self.skin_font_data = skin.font_data.clone();
-                self.fonts_dirty = true;
-                self.windows.update_skin(&skin);
+                self.apply_skin(skin);
                 self.config.skin_path = Some(path);
                 self.config.bundled_skin_name = None;
-                self.mark_dirty();
             }
             Err(e) => {
                 crate::dialog_util::show_error(&format!("Failed to load skin: {}", e));
             }
         }
+    }
+
+    fn apply_skin(&mut self, skin: WszSkin) {
+        self.skin_font_data = skin.font_data.clone();
+        self.fonts_dirty = true;
+        self.windows.set_skin(skin);
+        self.mark_dirty();
     }
 
     /// Apply a `SkinEntry` (bundled or on-disk) from the welcome screen
@@ -118,12 +121,9 @@ impl OneAmpApp {
         match entry.payload {
             SkinPayload::Embedded(bytes) => match WszLoader::load_from_bytes(bytes) {
                 Ok(skin) => {
-                    self.skin_font_data = skin.font_data.clone();
-                    self.fonts_dirty = true;
-                    self.windows.update_skin(&skin);
+                    self.apply_skin(skin);
                     self.config.skin_path = None;
                     self.config.bundled_skin_name = Some(entry.name);
-                    self.mark_dirty();
                 }
                 Err(e) => {
                     crate::dialog_util::show_error(&format!("Failed to load bundled skin: {}", e));

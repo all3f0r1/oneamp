@@ -5,6 +5,7 @@ use super::renderer::WszRenderer;
 use egui::{Context, Pos2, Rect, Vec2};
 use oneamp_core::wsz::skin::{SkinComponent, WszSkin};
 use oneamp_core::{AudioEngine, AudioEvent};
+use std::sync::Arc;
 
 /// Visual + audio range for the equalizer sliders, in decibels: ±12 dB,
 /// as printed on Winamp's EQ skin.
@@ -201,12 +202,13 @@ impl EqualizerWindow {
         self.renderer.set_scale(scale);
     }
 
-    pub fn new(skin: WszSkin, scale: f32) -> Self {
-        Self::with_gains(skin, scale, &[0.0; 10], 0.0, false)
+    /// Dress the window in another skin; everything it shows stays.
+    pub fn set_skin(&mut self, skin: Arc<WszSkin>) {
+        self.renderer.set_skin(skin);
     }
 
-    pub fn with_gains(
-        skin: WszSkin,
+    pub fn new(
+        skin: Arc<WszSkin>,
         scale: f32,
         gains: &[f32],
         preamp_db: f32,
