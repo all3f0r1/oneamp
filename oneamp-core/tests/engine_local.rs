@@ -85,7 +85,13 @@ fn load_paused_then_resume_and_seek_reaches_the_exact_frame() {
     let tail = &src[(44100 * 3 / 2) * 2..];
     let faded = 882 * 2;
     let at = find(&out, &tail[faded..faded + 2000]).expect("post-seek audio present");
-    assert_eq!(&out[at..], &tail[faded..]);
+    let end = at + tail.len() - faded;
+    assert_eq!(&out[at..end], &tail[faded..]);
+    // The media ends on a loud frame: it is let go, not cut.
+    assert!(out.len() - end <= faded, "{} samples more", out.len() - end);
+    for (n, s) in out[end..].iter().enumerate() {
+        assert!(s.abs() <= tail[tail.len() - 2 + n % 2].abs());
+    }
     for (got, want) in out[at - faded..at].iter().zip(tail) {
         assert!(got.abs() <= want.abs() && got.signum() == want.signum());
     }

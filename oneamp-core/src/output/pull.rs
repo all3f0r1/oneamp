@@ -98,7 +98,8 @@ impl PullHandle {
     }
 
     /// The host's measured output latency (e.g. `AudioTrack` timestamp
-    /// math). Used for the audible position.
+    /// math): how long after `render` a block begins to be heard. Used for
+    /// the audible position and for the end of a track.
     pub fn set_latency(&self, latency: Duration) {
         self.bridge
             .latency_ns
@@ -119,8 +120,6 @@ impl OutputBackend for PullBackend {
             .device_format
             .unwrap_or((req.sample_rate, req.channels));
         let (writer, reader) = ring(req.sample_rate, req.channels, rate, channels)?;
-        let latency = self.bridge.latency_ns.load(Ordering::Relaxed);
-        reader.set_latency(Duration::from_nanos(latency));
         let info = OutputInfo {
             backend: "pull".into(),
             device: "host".into(),
@@ -188,7 +187,7 @@ mod tests {
                 s.spawn(|| {
                     while !done.load(Ordering::Relaxed) {
                         assert_eq!(handle.format(), Some((48_000, 1)));
-                        handle.set_latency(Duration::from_millis(20));
+                        handle.set_latency(Duration::from_secs(20));
                     }
                 });
             }
@@ -199,7 +198,7 @@ mod tests {
             assert_eq!(silent, 0, "blocks lost");
         });
         handle.render(&mut [0.0; 8]);
-        assert_eq!(output.latency(), Duration::from_millis(20));
+        assert!(output.latency() > Duration::from_secs(19));
         drop(output);
         assert_eq!(handle.format(), None);
     }

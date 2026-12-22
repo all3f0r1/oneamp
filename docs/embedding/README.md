@@ -193,9 +193,11 @@ Positions are `Duration`s; internally frames (`u64`) at the source rate.
 The audible position is the decoded position minus everything between
 the decoder and the speaker — the chain lookahead, the output ring, a
 resampler, and the device latency as the backend reports it (cpal:
-callback timestamps; pull hosts: `PullHandle::set_latency`). Its accuracy
-is bounded by that report; tests check it within 80 ms of what a memory
-device consumed.
+callback timestamps; pull hosts: `PullHandle::set_latency`), and it moves on between two blocks. Its
+accuracy is bounded by that report; tests check it within 80 ms of what a
+memory device consumed. The end of the last media is announced 100 ms
+after it was heard, by the same report: a host that never tells its
+latency loses what its own buffer still holds then.
 
 Seeks use the demuxer's accurate mode and drop the samples between the
 packet it lands on and the target; the reported position is the frame

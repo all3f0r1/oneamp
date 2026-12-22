@@ -366,23 +366,16 @@ impl Pipeline {
     }
 }
 
-/// An output on its way out: kept until the device has played its fade.
+/// An output on its way out: kept until its fade has been heard.
 struct Closing {
     output: Box<dyn OutputStream>,
-    silent_at: Option<Instant>,
     deadline: Instant,
 }
 
 impl Closing {
-    fn done(&mut self) -> bool {
-        let now = Instant::now();
-        if self.silent_at.is_none() && self.output.is_silent() {
-            self.silent_at = Some(now);
-        }
-        now >= self.deadline
-            || self
-                .silent_at
-                .is_some_and(|t| now.duration_since(t) >= self.output.latency())
+    fn done(&self) -> bool {
+        Instant::now() >= self.deadline
+            || (self.output.is_silent() && self.output.latency().is_zero())
     }
 }
 
@@ -1105,14 +1098,13 @@ impl Core {
         }
         p.output.set_paused(true);
         self.closing = Some(Closing {
+            deadline: Instant::now() + p.output.latency() + CLOSE_TIMEOUT,
             output: p.output,
-            silent_at: None,
-            deadline: Instant::now() + CLOSE_TIMEOUT,
         });
     }
 
     fn poll_closing(&mut self) {
-        if self.closing.as_mut().is_some_and(|c| c.done()) {
+        if self.closing.as_ref().is_some_and(|c| c.done()) {
             self.closing = None;
         }
     }

@@ -112,8 +112,8 @@ pub trait OutputStream {
     fn wants_data(&mut self) -> bool;
     /// Input-format frames written but not yet handed to the device.
     fn buffered_frames(&self) -> u64;
-    /// Delay between handing a frame to the device and hearing it, as
-    /// far as the backend knows (0 when it cannot tell).
+    /// Time before the last frame handed to the device is heard, as far as
+    /// the backend knows. Runs down to 0 as the device plays.
     fn latency(&self) -> Duration;
     /// Pause or resume, through a short fade.
     fn set_paused(&mut self, paused: bool);
@@ -129,6 +129,7 @@ pub trait OutputStream {
     /// End of playback: flush internal buffers so everything written
     /// reaches the device; then [`is_drained`](Self::is_drained).
     fn finish(&mut self);
+    /// Everything written has been heard.
     fn is_drained(&mut self) -> bool;
     fn diagnostics(&self) -> OutputDiagnostics;
     fn take_fault(&mut self) -> Option<OutputFault>;

@@ -512,5 +512,6 @@ fn a_delivery_starting_mid_media_reports_the_media_timeline() {
     let out = audible(&rig.take());
     // From the seek target on, exact once its 20 ms fade-in is over.
     let tail = &src[(24000 + 960) * 2..];
-    assert_eq!(&out[out.len() - tail.len()..], tail);
+    let at = find(&out, &tail[..2000]).expect("post-seek audio present");
+    assert_eq!(&out[at..at + tail.len()], tail);
 }

@@ -11,7 +11,7 @@ use ringbuf::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Ring capacity in seconds: one decoder packet (50–200 ms) always fits
 /// after the refill gate opens; a seek drops a bounded amount.
@@ -25,11 +25,9 @@ const VOLUME_SMOOTH_SECS: f32 = 0.005;
 /// it (A-weighted, 100 Hz tone); this length of [`fade_curve`] brings the
 /// click to 93 dB below, a 10 ms one to 81 dB.
 const FADE_SECS: f32 = 0.020;
-/// Silence queued behind the last sample by `finish`, so it has left the
-/// device's own buffer by the time the ring reads empty.
-// ponytail: fixed pad, not the device's real latency (cpal doesn't
-// expose it before the first callback); raise if a backend buffers more.
-const DRAIN_PAD_SECS: f32 = 0.2;
+/// The end of a track counts as heard this long after the backend's
+/// latency says so: some report less than the device really holds.
+const DRAIN_MARGIN: Duration = Duration::from_millis(100);
 
 /// Smoothstep: the level leaves and reaches both ends without a corner.
 /// Exactly 0 at 0 and 1 at 1.
@@ -78,8 +76,11 @@ pub(crate) struct Shared {
     /// an underrun, not an idle output.
     armed: AtomicBool,
     pub underruns: AtomicU64,
-    pub latency_ns: AtomicU64,
     pub errors: AtomicU64,
+    /// When the last audio frame taken out of the ring is heard, in
+    /// nanoseconds after `epoch`.
+    heard_at: AtomicU64,
+    epoch: Instant,
 }
 
 impl Shared {
@@ -92,9 +93,20 @@ impl Shared {
             exact: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
-            latency_ns: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            heard_at: AtomicU64::new(0),
+            epoch: Instant::now(),
         }
+    }
+
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
+    }
+
+    /// Time before the last audio frame taken out of the ring is heard.
+    fn latency(&self) -> Duration {
+        let heard_at = self.heard_at.load(Ordering::Relaxed);
+        Duration::from_nanos(heard_at.saturating_sub(self.now()))
     }
 }
 
@@ -132,6 +144,11 @@ pub(crate) struct RingReader {
     taken: u64,
     pub shared: Arc<Shared>,
     channels: usize,
+    rate: u32,
+    /// When what is rendered next will be heard (see `Shared::heard_at`),
+    /// and the frames of silence rendered since the last audio.
+    next_at: u64,
+    silence: u64,
     gain: f32,
     smooth: f32,
     /// The cut this reader last acted on.
@@ -193,6 +210,9 @@ pub(crate) fn ring(
             taken: 0,
             shared,
             channels: dev_ch_n,
+            rate: dev_rate,
+            next_at: 0,
+            silence: 0,
             gain: 1.0,
             smooth: 1.0 - (-1.0 / (VOLUME_SMOOTH_SECS * dev_rate as f32)).exp(),
             cut: Cut::unpack(0),
@@ -293,7 +313,7 @@ impl RingWriter {
     }
 
     pub fn latency(&self) -> Duration {
-        Duration::from_nanos(self.shared.latency_ns.load(Ordering::Relaxed))
+        self.shared.latency()
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -351,14 +371,15 @@ impl RingWriter {
                 self.pending.extend_from_slice(&self.mapped);
             }
         }
-        let pad = (self.dev_rate as f32 * DRAIN_PAD_SECS) as usize * self.dev_ch;
-        self.pending.extend(std::iter::repeat_n(0.0, pad));
         self.push_pending();
         self.shared.armed.store(false, Ordering::Relaxed);
     }
 
     pub fn is_drained(&mut self) -> bool {
-        self.push_pending() && self.prod.is_empty()
+        let margin = DRAIN_MARGIN.as_nanos() as u64;
+        self.push_pending()
+            && self.prod.is_empty()
+            && self.shared.now() >= self.shared.heard_at.load(Ordering::Acquire) + margin
     }
 
     pub fn diagnostics(&self) -> OutputDiagnostics {
@@ -372,10 +393,20 @@ impl RingWriter {
 }
 
 impl RingReader {
-    pub fn set_latency(&self, latency: Duration) {
-        self.shared
-            .latency_ns
-            .store(latency.as_nanos() as u64, Ordering::Relaxed);
+    /// What is rendered next will be heard in `delay`. Without news from
+    /// the device, it is taken to follow what was rendered before.
+    pub fn set_latency(&mut self, delay: Duration) {
+        self.next_at = self.shared.now() + delay.as_nanos() as u64;
+        self.publish_heard();
+    }
+
+    fn nanos(&self, frames: u64) -> u64 {
+        frames * 1_000_000_000 / u64::from(self.rate)
+    }
+
+    fn publish_heard(&self) {
+        let heard_at = self.next_at.saturating_sub(self.nanos(self.silence));
+        self.shared.heard_at.store(heard_at, Ordering::Release);
     }
 
     fn skip_to(&mut self, at: u64) {
@@ -477,12 +508,14 @@ impl RingReader {
                 }
                 self.held.copy_from_slice(frame);
                 self.live = true;
+                self.silence = 0;
                 real += 1;
                 if leaving && self.taken >= cut.at {
                     self.let_go();
                 }
             } else {
                 frame.fill(0.0);
+                self.silence += 1;
                 starved |= self.live && !paused;
                 self.let_go();
             }
@@ -499,6 +532,9 @@ impl RingReader {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
         self.last_exact = !releasing && (real == 0 || (exact && unity));
+        self.next_at = self.next_at.max(self.shared.now());
+        self.next_at += self.nanos((out.len() / self.channels) as u64);
+        self.publish_heard();
         let silent = self.fade == 0.0 && self.release == 0.0;
         self.shared.silent.store(silent, Ordering::Release);
         real
@@ -699,8 +735,7 @@ mod tests {
         w.finish();
         let mut out = vec![0.0; 48_000 * 2];
         let frames = r.read_available(&mut out);
-        let pad = (RATE as f32 * DRAIN_PAD_SECS) as usize;
-        assert_eq!(frames - pad, 24_000);
+        assert_eq!(frames, 24_000);
         let expected = tone(0, 24_000);
         for n in 500..23_500 {
             let e = (out[2 * n] - expected[2 * n]).abs();
@@ -757,6 +792,46 @@ mod tests {
         }
         assert!(peak <= Limiter::CEILING + 1e-6, "guarded peak {peak}");
         // Nothing lost: the guard's lookahead was flushed by `finish`.
-        assert!(frames >= 24_000, "{frames} frames out");
+        assert_eq!(frames, 24_000);
+    }
+
+    #[test]
+    fn the_end_counts_as_played_once_it_was_heard() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.write(&tone(0, 4_800));
+        w.finish();
+        let device = Duration::from_millis(250);
+        let start = Instant::now();
+        r.set_latency(device);
+        play(&mut r, 4_800);
+        assert!(!w.is_drained());
+        // The silence that follows does not put the end off.
+        for _ in 0..10 {
+            play(&mut r, 480);
+        }
+        while !w.is_drained() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waited = start.elapsed();
+        let expected = device + Duration::from_millis(100) + DRAIN_MARGIN;
+        assert!(waited >= expected, "{waited:?}");
+        assert!(waited < expected + Duration::from_millis(100), "{waited:?}");
+    }
+
+    #[test]
+    fn latency_runs_down_between_two_blocks() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.write(&tone(0, 9_600));
+        assert_eq!(w.latency(), Duration::ZERO);
+        r.set_latency(Duration::from_secs(60));
+        play(&mut r, 4_800);
+        let first = w.latency();
+        let expected = Duration::from_millis(60_100);
+        assert!(first <= expected && first > expected - Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(w.latency() + Duration::from_millis(10) <= first);
+        // Without news, the next block follows this one.
+        play(&mut r, 4_800);
+        assert!(w.latency() > first);
     }
 }
