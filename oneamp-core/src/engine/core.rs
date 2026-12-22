@@ -22,7 +22,7 @@ use crate::dsp::channels::ChannelLayout;
 use crate::dsp::{Chain, TrackGain};
 use crate::error::{ErrorCategory, PlayerError};
 use crate::media::{MediaDescriptor, MediaId};
-use crate::output::{OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream};
+use crate::output::{Entry, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream};
 use crate::resample::Converter;
 use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::source::SourceConfig;
@@ -60,6 +60,9 @@ const FILL_BUDGET: usize = 16;
 const BUFFERING_SECS: f64 = 0.05;
 const REOPEN_RETRY: Duration = Duration::from_secs(1);
 const REOPEN_ATTEMPTS: u32 = 10;
+/// A closing output that never reports its silence (device gone, host no
+/// longer pulling) is dropped after this long.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(super) fn run(
     cfg: EngineConfig,
@@ -97,7 +100,8 @@ pub(super) fn run(
     // thread ends, so `shutdown()` returning means everything is closed.
     core.next = None;
     core.current = None;
-    core.pipeline = None;
+    core.close_pipeline();
+    core.await_closed();
 }
 
 /// What a worker reported besides audio.
@@ -311,6 +315,9 @@ struct Pipeline {
     layout: ChannelLayout,
     out_channels: u16,
     written: u64,
+    /// Frames of the chain's look-ahead still to drop: after a reset it
+    /// first gives that much silence, and the audio must start at once.
+    preroll: usize,
     segments: VecDeque<Segment>,
     pending_out: Vec<f32>,
     finish_requested: bool,
@@ -318,6 +325,29 @@ struct Pipeline {
 }
 
 impl Pipeline {
+    /// Drop everything under way: what is written next begins at `next`.
+    fn restart(&mut self, next: Entry) {
+        self.output.clear(next);
+        self.chain.reset();
+        self.preroll = self.chain.latency_frames();
+        self.segments.clear();
+        self.pending_out.clear();
+        self.finish_requested = false;
+        self.finished = false;
+    }
+
+    /// Run `chunk` through the chain; returns the frames of look-ahead
+    /// silence removed from its front.
+    fn process(&mut self, chunk: &mut Vec<f32>, tap: impl FnMut(&[f32], u16)) -> usize {
+        let n = self.chain.process_with_tap(chunk, tap);
+        let ch = usize::from(self.out_channels.max(1));
+        let dropped = self.preroll.min(n / ch);
+        self.preroll -= dropped;
+        chunk.truncate(n);
+        chunk.drain(..dropped * ch);
+        dropped
+    }
+
     fn audible_out(&self) -> u64 {
         let lat = (self.output.latency().as_secs_f64() * f64::from(self.rate)) as u64;
         let pending = (self.pending_out.len() / usize::from(self.out_channels.max(1))) as u64;
@@ -333,6 +363,26 @@ impl Pipeline {
         let s = self.segments.front()?;
         let secs = s.media_secs + out.saturating_sub(s.out_start) as f64 / f64::from(self.rate);
         Some((s.instance, secs.max(0.0)))
+    }
+}
+
+/// An output on its way out: kept until the device has played its fade.
+struct Closing {
+    output: Box<dyn OutputStream>,
+    silent_at: Option<Instant>,
+    deadline: Instant,
+}
+
+impl Closing {
+    fn done(&mut self) -> bool {
+        let now = Instant::now();
+        if self.silent_at.is_none() && self.output.is_silent() {
+            self.silent_at = Some(now);
+        }
+        now >= self.deadline
+            || self
+                .silent_at
+                .is_some_and(|t| now.duration_since(t) >= self.output.latency())
     }
 }
 
@@ -352,6 +402,7 @@ struct Core {
     eq_active: EqCurve,
     eq_auto_for: Option<MediaId>,
     pipeline: Option<Pipeline>,
+    closing: Option<Closing>,
     current: Option<Media>,
     next_desc: Option<MediaDescriptor>,
     next: Option<Media>,
@@ -405,6 +456,7 @@ impl Core {
             eq_auto_for: None,
             settings,
             pipeline: None,
+            closing: None,
             current: None,
             next_desc: None,
             next: None,
@@ -472,6 +524,7 @@ impl Core {
             || self.current.as_ref().is_some_and(|c| c.seeking.is_some())
             || self.pipeline.as_ref().is_some_and(|p| p.finish_requested)
             || self.reopen.is_some()
+            || self.closing.is_some()
     }
 
     fn new_instance(&mut self) -> PlaybackInstance {
@@ -746,7 +799,7 @@ impl Core {
                 self.complete(id, None, Ok(()));
             }
             OutputRouteChanged => {
-                let r = self.reopen_output();
+                let r = self.reopen_output(false);
                 self.complete(id, self.current.as_ref().map(|m| m.instance), r);
             }
             Shutdown => return false,
@@ -779,7 +832,7 @@ impl Core {
         self.next = None;
         self.next_desc = None;
         self.next_failed = false;
-        self.pipeline = None;
+        self.close_pipeline();
         self.pending_loaded.clear();
         self.shown = None;
         self.end_action = None;
@@ -795,12 +848,7 @@ impl Core {
         // A previous media's buffered audio must not play under the new
         // one; the output itself stays open if the format allows it.
         if let Some(p) = self.pipeline.as_mut() {
-            p.output.clear();
-            p.chain.reset();
-            p.segments.clear();
-            p.pending_out.clear();
-            p.finish_requested = false;
-            p.finished = false;
+            p.restart(Entry::TrackStart);
         }
         self.next = None;
         self.next_desc = None;
@@ -903,10 +951,7 @@ impl Core {
         m.load_cmd = cmd;
         self.current = Some(m);
         if let Some(p) = self.pipeline.as_mut() {
-            p.output.clear();
-            p.chain.reset();
-            p.segments.clear();
-            p.pending_out.clear();
+            p.restart(Entry::MidTrack);
         }
         self.last_error = None;
         self.set_state(PlayerState::Preparing);
@@ -967,12 +1012,11 @@ impl Core {
         }
         self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
-            p.output.clear();
-            p.chain.reset();
-            p.segments.clear();
-            p.pending_out.clear();
-            p.finish_requested = false;
-            p.finished = false;
+            p.restart(if frame == 0 {
+                Entry::TrackStart
+            } else {
+                Entry::MidTrack
+            });
         }
         self.pending_loaded.clear();
         if !self.paused {
@@ -1037,12 +1081,49 @@ impl Core {
         p.rate == rate && p.layout == layout
     }
 
+    /// Let go of the output. One that is playing fades out and closes a
+    /// moment later, in `tick`.
+    fn close_pipeline(&mut self) {
+        let Some(mut p) = self.pipeline.take() else {
+            return;
+        };
+        if p.finished && p.output.is_drained() {
+            return;
+        }
+        p.output.set_paused(true);
+        self.closing = Some(Closing {
+            output: p.output,
+            silent_at: None,
+            deadline: Instant::now() + CLOSE_TIMEOUT,
+        });
+    }
+
+    fn poll_closing(&mut self) {
+        if self.closing.as_mut().is_some_and(|c| c.done()) {
+            self.closing = None;
+        }
+    }
+
+    /// Only one output is ever open: an exclusive device refuses a second
+    /// one, and a pull host has a single slot.
+    fn await_closed(&mut self) {
+        loop {
+            self.poll_closing();
+            if self.closing.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn open_pipeline(&mut self, rate: u32, layout: ChannelLayout) -> Result<(), PlayerError> {
-        self.pipeline = None;
+        self.close_pipeline();
+        self.await_closed();
         let params = self.params();
         let chain = Chain::new(rate, layout, &params)
             .map_err(|e| PlayerError::unsupported(e.to_string()))?;
         let out_channels = chain.output_channels();
+        let preroll = chain.latency_frames();
         let req = OutputRequest {
             sample_rate: rate,
             channels: out_channels,
@@ -1062,6 +1143,7 @@ impl Core {
             layout,
             out_channels,
             written: 0,
+            preroll,
             segments: VecDeque::new(),
             pending_out: Vec::new(),
             finish_requested: false,
@@ -1097,9 +1179,16 @@ impl Core {
         })();
         let instance = cur.instance;
         let track = cur.info.as_ref().map(|i| i.track.clone());
+        let live = cur.info.as_ref().is_some_and(|i| i.live);
+        let entry = if live || cur.carry_secs > 0.0 {
+            Entry::MidTrack
+        } else {
+            Entry::TrackStart
+        };
         self.current = Some(cur);
         result?;
         if let Some(p) = self.pipeline.as_mut() {
+            p.output.clear(entry);
             p.output.set_paused(self.paused);
         }
         let track = track.expect("ready");
@@ -1110,13 +1199,17 @@ impl Core {
         Ok(())
     }
 
-    fn reopen_output(&mut self) -> Result<(), PlayerError> {
+    /// Replace the output and go on from what was being heard. A device
+    /// that is `gone` has no fade to wait for.
+    fn reopen_output(&mut self, gone: bool) -> Result<(), PlayerError> {
         let Some(p) = self.pipeline.as_ref() else {
             return Ok(());
         };
         let (rate, layout) = (p.rate, p.layout);
         let pos = self.position_secs();
-        self.pipeline = None;
+        if gone {
+            self.pipeline = None;
+        }
         match self.open_pipeline(rate, layout) {
             Ok(()) => {
                 self.output_reopens += 1;
@@ -1137,6 +1230,9 @@ impl Core {
     /// heard; a live one just continues.
     fn resync_after_reopen(&mut self, pos: f64) {
         self.pending_loaded.clear();
+        if let Some(p) = self.pipeline.as_mut() {
+            p.output.clear(Entry::MidTrack);
+        }
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1165,6 +1261,7 @@ impl Core {
     fn tick(&mut self) {
         self.poll_current();
         self.poll_next();
+        self.poll_closing();
         self.check_output();
         self.fill();
         self.handle_end();
@@ -1332,7 +1429,8 @@ impl Core {
                     error: PlayerError::new(ErrorCategory::Output, msg),
                 });
             }
-            if self.reopen_output().is_err() {
+            let gone = !matches!(f, OutputFault::RouteChanged);
+            if self.reopen_output(gone).is_err() {
                 self.pipeline = None;
             }
         }
@@ -1521,12 +1619,11 @@ impl Core {
         };
         let rate = p.rate;
         let capture = &self.capture;
-        let n = p.chain.process_with_tap(&mut chunk, |s, ch| {
+        let dropped = p.process(&mut chunk, |s, ch| {
             if let Ok(mut b) = capture.lock() {
                 b.update(s, rate, ch);
             }
         });
-        chunk.truncate(n);
         self.meter.process(&chunk, p.out_channels);
         let untouched = untouched_src
             && !crossfading
@@ -1534,13 +1631,13 @@ impl Core {
             && src_bits.is_some_and(|b| p.info.device_bits.is_none_or(|d| b <= d));
         self.untouched = untouched;
         p.output.set_exact(untouched);
-        let lat = p.chain.latency_frames() as f64 / f64::from(rate);
+        let lat = (p.chain.latency_frames() - dropped) as f64 / f64::from(rate);
         p.segments.push_back(Segment {
             out_start: p.written,
             instance,
             media_secs: secs - lat,
         });
-        p.written += (n / usize::from(p.out_channels.max(1))) as u64;
+        p.written += (chunk.len() / usize::from(p.out_channels.max(1))) as u64;
         let accepted = p.output.write(&chunk);
         if accepted < chunk.len() {
             p.pending_out.extend_from_slice(&chunk[accepted..]);
@@ -1552,9 +1649,8 @@ impl Core {
         if let Some(p) = self.pipeline.as_mut() {
             let in_ch = usize::from(p.layout.channels());
             let mut tail = vec![0.0; p.chain.latency_frames() * in_ch];
-            let n = p.chain.process(&mut tail);
-            tail.truncate(n);
-            p.written += (n / usize::from(p.out_channels.max(1))) as u64;
+            p.process(&mut tail, |_, _| {});
+            p.written += (tail.len() / usize::from(p.out_channels.max(1))) as u64;
             p.pending_out.extend_from_slice(&tail);
             p.finish_requested = true;
         }

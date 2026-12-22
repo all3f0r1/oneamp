@@ -510,6 +510,7 @@ fn a_delivery_starting_mid_media_reports_the_media_timeline() {
     assert!(load_result(&mut rig, id).is_ok());
     rig.finished(T);
     let out = audible(&rig.take());
-    let tail = &src[24000 * 2..];
+    // From the seek target on, exact once its 20 ms fade-in is over.
+    let tail = &src[(24000 + 960) * 2..];
     assert_eq!(&out[out.len() - tail.len()..], tail);
 }

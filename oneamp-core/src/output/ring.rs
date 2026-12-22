@@ -1,7 +1,7 @@
 //! The SPSC ring between the engine (writer) and a real-time consumer
 //! (reader), shared by every output backend.
 
-use super::OutputDiagnostics;
+use super::{Entry, OutputDiagnostics};
 use crate::dsp::channels::map_channels;
 use crate::dsp::stages::Limiter;
 use crate::resample::Resample;
@@ -20,18 +20,58 @@ const RING_SECS: f32 = 1.0;
 const REFILL_SECS: f32 = 0.5;
 /// One-pole smoothing of volume changes in the callback.
 const VOLUME_SMOOTH_SECS: f32 = 0.005;
+/// Length of the fades around a pause, a seek, a track change and a
+/// stop. Cutting a tone at its crest leaves a broadband click 32 dB below
+/// it (A-weighted, 100 Hz tone); this length of [`fade_curve`] brings the
+/// click to 93 dB below, a 10 ms one to 81 dB.
+const FADE_SECS: f32 = 0.020;
 /// Silence queued behind the last sample by `finish`, so it has left the
 /// device's own buffer by the time the ring reads empty.
 // ponytail: fixed pad, not the device's real latency (cpal doesn't
 // expose it before the first callback); raise if a backend buffers more.
 const DRAIN_PAD_SECS: f32 = 0.2;
 
+/// Smoothstep: the level leaves and reaches both ends without a corner.
+/// Exactly 0 at 0 and 1 at 1.
+#[inline]
+fn fade_curve(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Where the playback jumps: ring position (samples pushed since the ring
+/// was built) of the last clear, and how the audio behind it begins. One
+/// word, so the reader never sees half of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cut {
+    at: u64,
+    entry: Entry,
+}
+
+impl Cut {
+    fn pack(self) -> u64 {
+        self.at << 1 | u64::from(self.entry == Entry::MidTrack)
+    }
+
+    fn unpack(v: u64) -> Self {
+        Self {
+            at: v >> 1,
+            entry: if v & 1 == 1 {
+                Entry::MidTrack
+            } else {
+                Entry::TrackStart
+            },
+        }
+    }
+}
+
 /// Atomics shared with the real-time side.
 pub(crate) struct Shared {
-    /// Ring position (samples pushed since it was built) of the last
-    /// clear: the reader drops what came before it, and only that.
+    /// A packed [`Cut`]: the reader drops what came before it, and only
+    /// that.
     cut: AtomicU64,
     paused: AtomicBool,
+    /// The reader is paused or emptied, and its fade is over.
+    silent: AtomicBool,
     volume: AtomicU32,
     exact: AtomicBool,
     /// Data written since the last clear/finish: an empty ring then is
@@ -47,6 +87,7 @@ impl Shared {
         Self {
             cut: AtomicU64::new(0),
             paused: AtomicBool::new(false),
+            silent: AtomicBool::new(true),
             volume: AtomicU32::new(1.0_f32.to_bits()),
             exact: AtomicBool::new(false),
             armed: AtomicBool::new(false),
@@ -73,6 +114,9 @@ pub(crate) struct RingWriter {
     /// landing on the new grid), and `to_device` would clip those hard.
     /// Present only while resampling, so the native path stays untouched.
     guard: Option<Limiter>,
+    /// Frames of the guard's look-ahead still to drop, so that the audio
+    /// starts at once (the resampler trims its own delay).
+    guard_preroll: usize,
     guarded: Vec<f32>,
     mapped: Vec<f32>,
     /// Device-format samples converted but not yet in the ring.
@@ -90,9 +134,18 @@ pub(crate) struct RingReader {
     channels: usize,
     gain: f32,
     smooth: f32,
-    /// The last frame sent was silence: the volume has nothing to glide
-    /// from and applies at once.
-    silent: bool,
+    /// The cut this reader last acted on.
+    cut: Cut,
+    /// Where the fade stands, 0 (silent) to 1 (full level), and how much
+    /// it moves per frame.
+    fade: f32,
+    fade_step: f32,
+    /// The previous frame carried audio, kept in `held`. When the ring
+    /// has nothing left to fade out on, that frame is let go gently
+    /// (`release`, 1 to 0).
+    live: bool,
+    held: Vec<f32>,
+    release: f32,
     /// The last block must reach the device as it is: untouched PCM at
     /// unity gain, or digital silence.
     pub last_exact: bool,
@@ -112,7 +165,7 @@ pub(crate) fn ring(
     let (prod, cons) = HeapRb::<f32>::new(capacity.max(dev_ch_n)).split();
     let shared = Arc::new(Shared::new());
     let resampler = (in_rate != dev_rate)
-        .then(|| Resample::new(in_rate, dev_rate, usize::from(in_ch.max(1)), false))
+        .then(|| Resample::new(in_rate, dev_rate, usize::from(in_ch.max(1)), true))
         .transpose()?;
     let guard = resampler
         .is_some()
@@ -127,6 +180,7 @@ pub(crate) fn ring(
             in_rate,
             dev_rate,
             resampler,
+            guard_preroll: guard.as_ref().map_or(0, Limiter::latency_frames),
             guard,
             guarded: Vec::new(),
             mapped: Vec::new(),
@@ -141,7 +195,12 @@ pub(crate) fn ring(
             channels: dev_ch_n,
             gain: 1.0,
             smooth: 1.0 - (-1.0 / (VOLUME_SMOOTH_SECS * dev_rate as f32)).exp(),
-            silent: true,
+            cut: Cut::unpack(0),
+            fade: 0.0,
+            fade_step: 1.0 / (FADE_SECS * dev_rate as f32),
+            live: false,
+            held: vec![0.0; dev_ch_n],
+            release: 0.0,
             last_exact: false,
         },
     ))
@@ -169,7 +228,9 @@ impl RingWriter {
                 self.guarded.clear();
                 self.guarded.extend_from_slice(r.process(samples));
                 g.process(&mut self.guarded);
-                &self.guarded
+                let drop = self.guard_preroll.min(self.guarded.len() / self.in_ch);
+                self.guard_preroll -= drop;
+                &self.guarded[drop * self.in_ch..]
             }
             (Some(r), None) => r.process(samples),
             (None, _) => samples,
@@ -196,7 +257,7 @@ impl RingWriter {
     /// Samples in the ring that will be played: what a clear dropped may
     /// still be there until the reader's next turn.
     fn queued(&self) -> usize {
-        let since_cut = self.pushed - self.shared.cut.load(Ordering::Relaxed);
+        let since_cut = self.pushed - Cut::unpack(self.shared.cut.load(Ordering::Relaxed)).at;
         self.prod.occupied_len().min(since_cut as usize)
     }
 
@@ -251,15 +312,24 @@ impl RingWriter {
             .store(exact && self.resampler.is_none(), Ordering::Relaxed);
     }
 
-    pub fn clear(&mut self) {
+    pub fn is_silent(&self) -> bool {
+        self.shared.silent.load(Ordering::Acquire)
+    }
+
+    pub fn clear(&mut self, next: Entry) {
         self.pending.clear();
         self.shared.armed.store(false, Ordering::Relaxed);
-        self.shared.cut.store(self.pushed, Ordering::Release);
+        let cut = Cut {
+            at: self.pushed,
+            entry: next,
+        };
+        self.shared.cut.store(cut.pack(), Ordering::Release);
         if let Some(r) = self.resampler.as_mut() {
             r.reset();
         }
         if let Some(g) = self.guard.as_mut() {
             g.reset();
+            self.guard_preroll = g.latency_frames();
         }
     }
 
@@ -272,6 +342,7 @@ impl RingWriter {
                 let mut held = vec![0.0; g.latency_frames() * self.in_ch];
                 g.process(&mut held);
                 tail.extend_from_slice(&held);
+                tail.drain(..self.guard_preroll.min(tail.len() / self.in_ch) * self.in_ch);
             }
             if self.in_ch == self.dev_ch {
                 self.pending.extend_from_slice(&tail);
@@ -307,21 +378,31 @@ impl RingReader {
             .store(latency.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Drop what a clear left behind. Whatever was written since is kept,
-    /// however soon after the clear it came.
-    fn drop_cleared(&mut self) {
-        let cut = self.shared.cut.load(Ordering::Acquire);
-        if self.taken < cut {
-            self.taken += self.cons.skip((cut - self.taken) as usize) as u64;
+    fn skip_to(&mut self, at: u64) {
+        if self.taken < at {
+            self.taken += self.cons.skip((at - self.taken) as usize) as u64;
         }
     }
 
-    /// Pop only the whole frames already queued, volume applied, no
-    /// silence padding and no underrun accounting (offline rendering,
+    /// The audio stops here with nothing left to fade out on: its last
+    /// frame is released instead of dropped to zero.
+    fn let_go(&mut self) {
+        if self.live {
+            self.release = 1.0;
+            self.live = false;
+        }
+        self.fade = 0.0;
+    }
+
+    /// Pop only the whole frames already queued, volume applied, no fade,
+    /// no silence padding and no underrun accounting (offline rendering,
     /// tests). Returns the frames written to the front of `out`.
     pub fn read_available(&mut self, out: &mut [f32]) -> usize {
-        self.drop_cleared();
-        if self.shared.paused.load(Ordering::Relaxed) {
+        self.cut = Cut::unpack(self.shared.cut.load(Ordering::Acquire));
+        self.skip_to(self.cut.at);
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+        self.shared.silent.store(paused, Ordering::Release);
+        if paused {
             return 0;
         }
         let frames = (self.cons.occupied_len() / self.channels).min(out.len() / self.channels);
@@ -340,52 +421,86 @@ impl RingReader {
     }
 
     /// Fill `out` (interleaved device frames) with volume applied.
-    /// Silence when paused or starved. Returns the frames that carried
-    /// real audio.
+    /// Silence when paused or starved, reached and left through a fade.
+    /// Returns the frames that carried real audio.
     pub fn render(&mut self, out: &mut [f32]) -> usize {
-        self.drop_cleared();
-        if self.shared.paused.load(Ordering::Relaxed) {
-            out.fill(0.0);
-            self.silent = true;
-            self.last_exact = true;
-            return 0;
+        let cut = Cut::unpack(self.shared.cut.load(Ordering::Acquire));
+        if cut != self.cut {
+            self.cut = cut;
+            if self.taken >= cut.at {
+                // Everything before the cut was already played.
+                self.let_go();
+            }
         }
+        let paused = self.shared.paused.load(Ordering::Relaxed);
         let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
         let exact = self.shared.exact.load(Ordering::Relaxed);
         let mut unity = true;
         let mut real = 0;
         let mut starved = false;
+        let mut releasing = false;
         for frame in out.chunks_mut(self.channels) {
-            // Snap once close so unity stays bit-exact.
-            self.gain += (target - self.gain) * self.smooth;
-            if self.silent || (self.gain - target).abs() < 1e-6 {
-                self.gain = target;
-            }
-            unity &= self.gain == 1.0;
-            let mut got = true;
-            for s in frame.iter_mut() {
-                match self.cons.try_pop() {
-                    Some(v) => {
-                        self.taken += 1;
-                        *s = if self.gain != 1.0 { v * self.gain } else { v };
-                    }
-                    None => {
-                        *s = 0.0;
-                        got = false;
-                    }
+            // Audio from before the cut is only there to fade out on.
+            let mut leaving = self.taken < cut.at;
+            if paused || leaving {
+                self.fade = (self.fade - self.fade_step).max(0.0);
+                if self.fade == 0.0 {
+                    self.live = false;
+                    self.skip_to(cut.at);
+                    leaving = false;
                 }
             }
-            if got {
-                real += 1;
-            } else {
-                starved = true;
+            if !paused && !leaving {
+                if self.fade == 0.0 {
+                    // Out of silence the volume has nothing to glide from,
+                    // and a track's first sample is played as it is.
+                    self.gain = target;
+                    if self.taken == cut.at && cut.entry == Entry::TrackStart {
+                        self.fade = 1.0;
+                    }
+                }
+                self.fade = (self.fade + self.fade_step).min(1.0);
             }
-            self.silent = !got;
+            if self.fade > 0.0 && self.cons.occupied_len() >= self.channels {
+                self.gain += (target - self.gain) * self.smooth;
+                // Snap once close so unity stays bit-exact.
+                if (self.gain - target).abs() < 1e-6 {
+                    self.gain = target;
+                }
+                let level = self.gain * fade_curve(self.fade);
+                unity &= level == 1.0;
+                self.taken += self.cons.pop_slice(frame) as u64;
+                if level != 1.0 {
+                    for s in frame.iter_mut() {
+                        *s *= level;
+                    }
+                }
+                self.held.copy_from_slice(frame);
+                self.live = true;
+                real += 1;
+                if leaving && self.taken >= cut.at {
+                    self.let_go();
+                }
+            } else {
+                frame.fill(0.0);
+                starved |= self.live && !paused;
+                self.let_go();
+            }
+            if self.release > 0.0 {
+                self.release = (self.release - self.fade_step).max(0.0);
+                let level = fade_curve(self.release);
+                for (s, held) in frame.iter_mut().zip(&self.held) {
+                    *s += held * level;
+                }
+                releasing = true;
+            }
         }
         if starved && self.shared.armed.load(Ordering::Relaxed) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
-        self.last_exact = real == 0 || (exact && unity);
+        self.last_exact = !releasing && (real == 0 || (exact && unity));
+        let silent = self.fade == 0.0 && self.release == 0.0;
+        self.shared.silent.store(silent, Ordering::Release);
         real
     }
 }
@@ -448,7 +563,7 @@ mod tests {
         let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
         w.write(&tone(0, 9_600));
         play(&mut r, 2_400);
-        w.clear();
+        w.clear(Entry::TrackStart);
         // Written before the device asks for its next block.
         let new: Vec<f32> = (1..=4_800).flat_map(|n| [n as f32 / 1e4; 2]).collect();
         w.write(&new);
@@ -477,6 +592,126 @@ mod tests {
         w.set_paused(true);
         play(&mut r, 4_800);
         assert!(r.last_exact, "paused");
+    }
+
+    fn steepest_step(out: &[f32]) -> f32 {
+        out.chunks(2)
+            .zip(out.chunks(2).skip(1))
+            .fold(0.0, |m, (a, b)| m.max((b[0] - a[0]).abs()))
+    }
+
+    #[test]
+    fn pausing_and_resuming_do_not_click() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.write(&tone(0, 24_000));
+        let mut out = play(&mut r, 4_800);
+        w.set_paused(true);
+        out.extend(play(&mut r, 4_800));
+        assert_eq!(&out[out.len() - 512..], &[0.0; 512], "paused is silent");
+        w.set_paused(false);
+        out.extend(play(&mut r, 4_800));
+        let step = steepest_step(&out);
+        assert!(step < 0.01, "a step of {step}");
+    }
+
+    #[test]
+    fn a_seek_fades_out_then_in() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.write(&tone(0, 24_000));
+        let mut out = play(&mut r, 4_800);
+        w.clear(Entry::MidTrack);
+        // Lands on the opposite crest: the worst jump there is.
+        w.write(&tone(240, 24_000));
+        out.extend(play(&mut r, 9_600));
+        let step = steepest_step(&out);
+        assert!(step < 0.01, "a step of {step}");
+        // Back at full level once the fades are over.
+        let end = &out[out.len() - 960..];
+        assert!(end.iter().any(|&s| s > 0.499));
+    }
+
+    #[test]
+    fn running_dry_does_not_click_either() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        // Dries up on a crest, comes back on the opposite one, and is
+        // cleared once dry again.
+        w.write(&tone(0, 4_801));
+        let mut out = play(&mut r, 9_600);
+        w.write(&tone(240, 4_800));
+        out.extend(play(&mut r, 9_600));
+        w.clear(Entry::MidTrack);
+        w.write(&tone(0, 4_801));
+        out.extend(play(&mut r, 4_801));
+        w.clear(Entry::MidTrack);
+        out.extend(play(&mut r, 4_800));
+        let step = steepest_step(&out);
+        assert!(step < 0.01, "a step of {step}");
+        assert_eq!(w.diagnostics().underruns, 2);
+    }
+
+    #[test]
+    fn a_track_starts_untouched_even_over_the_end_of_another() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.set_exact(true);
+        let track: Vec<f32> = (1..=2_400).flat_map(|n| [n as f32 / 1e4; 2]).collect();
+        // Loaded paused, then resumed.
+        w.set_paused(true);
+        w.write(&track);
+        play(&mut r, 512);
+        w.set_paused(false);
+        assert_eq!(play(&mut r, 2_400), track);
+        assert!(r.last_exact);
+        // Replacing one that plays.
+        w.write(&tone(0, 9_600));
+        play(&mut r, 2_400);
+        w.clear(Entry::TrackStart);
+        w.write(&track);
+        let out = play(&mut r, 4_800);
+        let at = out.windows(4).position(|x| x == &track[..4]).unwrap();
+        assert_eq!(&out[at..at + track.len()], &track[..]);
+        assert!(at / 2 <= 960, "after the fade, no later: {}", at / 2);
+    }
+
+    #[test]
+    fn silence_is_reported_once_the_fade_is_over() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        assert!(w.is_silent(), "nothing played yet");
+        w.write(&tone(0, 9_600));
+        play(&mut r, 480);
+        assert!(!w.is_silent());
+        w.set_paused(true);
+        play(&mut r, 480);
+        assert!(!w.is_silent(), "still fading");
+        play(&mut r, 960);
+        assert!(w.is_silent());
+    }
+
+    #[test]
+    fn resampled_audio_starts_at_once_and_keeps_its_length() {
+        let (mut w, mut r) = ring(44_100, 2, RATE, 2).unwrap();
+        let input: Vec<f32> = (0..22_050)
+            .flat_map(|n| {
+                let s = 0.5 * (std::f32::consts::TAU * 100.0 * n as f32 / 44_100.0).cos();
+                [s, s]
+            })
+            .collect();
+        w.write(&input);
+        w.finish();
+        let mut out = vec![0.0; 48_000 * 2];
+        let frames = r.read_available(&mut out);
+        let pad = (RATE as f32 * DRAIN_PAD_SECS) as usize;
+        assert_eq!(frames - pad, 24_000);
+        let expected = tone(0, 24_000);
+        for n in 500..23_500 {
+            let e = (out[2 * n] - expected[2 * n]).abs();
+            assert!(e < 1e-3, "off by {e} at {n}");
+        }
+
+        // Entering on a crest does not click through the resampler either.
+        w.clear(Entry::MidTrack);
+        w.write(&input);
+        let step = steepest_step(&play(&mut r, 9_600));
+        assert!(step < 0.0085, "a step of {step}");
     }
 
     /// A full-scale square wave: legal for the chain (every sample is

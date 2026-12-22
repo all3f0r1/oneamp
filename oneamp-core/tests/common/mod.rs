@@ -27,6 +27,11 @@ pub fn wav(tag: u16, rate: u32, channels: u16, frames: usize) -> (Vec<u8>, Vec<f
             pcm.push(if v >= 0 { v + 1 } else { v });
         }
     }
+    let f32s = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+    (wav_bytes(&pcm, rate, channels), f32s)
+}
+
+fn wav_bytes(pcm: &[i16], rate: u32, channels: u16) -> Vec<u8> {
     let data_len = (pcm.len() * 2) as u32;
     let mut b = Vec::new();
     b.extend(b"RIFF");
@@ -41,11 +46,10 @@ pub fn wav(tag: u16, rate: u32, channels: u16, frames: usize) -> (Vec<u8>, Vec<f
     b.extend(16u16.to_le_bytes());
     b.extend(b"data");
     b.extend(data_len.to_le_bytes());
-    for s in &pcm {
+    for s in pcm {
         b.extend(s.to_le_bytes());
     }
-    let f32s = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-    (b, f32s)
+    b
 }
 
 /// Write a WAV to a temp file; returns its path and samples.
@@ -56,12 +60,36 @@ pub fn wav_file(
     channels: u16,
     frames: usize,
 ) -> (std::path::PathBuf, Vec<f32>) {
+    let (bytes, samples) = wav(tag, rate, channels, frames);
+    (temp_file(name, &bytes), samples)
+}
+
+fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("oneamp-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
-    let (bytes, samples) = wav(tag, rate, channels, frames);
     std::fs::write(&path, bytes).unwrap();
-    (path, samples)
+    path
+}
+
+/// A stereo 100 Hz tone at -6 dBFS. Its own steepest step at 44.1 kHz is
+/// 0.0072: see [`steepest_step`].
+pub fn tone_file(name: &str, rate: u32, secs: f32) -> std::path::PathBuf {
+    let pcm: Vec<i16> = (0..(rate as f32 * secs) as usize)
+        .flat_map(|n| {
+            let s = (std::f32::consts::TAU * 100.0 * n as f32 / rate as f32).sin();
+            [(s * 16384.0) as i16; 2]
+        })
+        .collect();
+    temp_file(name, &wav_bytes(&pcm, rate, 2))
+}
+
+/// The largest jump between two consecutive stereo frames: far above the
+/// tone's own slope, it is a click.
+pub fn steepest_step(out: &[f32]) -> f32 {
+    out.chunks_exact(2)
+        .zip(out.chunks_exact(2).skip(1))
+        .fold(0.0, |m, (a, b)| m.max((b[0] - a[0]).abs()))
 }
 
 /// An engine on a pull output, plus a collector thread acting as the
@@ -207,18 +235,6 @@ impl Drop for Rig {
     fn drop(&mut self) {
         self.stop_collector();
     }
-}
-
-/// Drop the limiter's leading silence and the drain padding: the audio
-/// proper, for exact comparisons. `latency` in frames.
-pub fn trim(out: &[f32], channels: usize, latency_frames: usize, len: usize) -> Vec<f32> {
-    let start = latency_frames * channels;
-    out[start.min(out.len())..(start + len).min(out.len())].to_vec()
-}
-
-/// The limiter lookahead at `rate` (2 ms rounded, minus one).
-pub fn latency(rate: u32) -> usize {
-    ((rate as f32 * 0.002).round() as usize).max(2) - 1
 }
 
 /// The output without silent samples: what was actually played,

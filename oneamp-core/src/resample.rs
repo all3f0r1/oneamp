@@ -62,13 +62,9 @@ impl Resample {
         self.fft.resample_ratio()
     }
 
-    /// Output frames of delay the resampler adds (0 when trimmed).
+    /// Output frames still inside the filter: taken in, not given back yet.
     pub fn delay_frames(&self) -> usize {
-        if self.trim_delay {
-            0
-        } else {
-            self.fft.output_delay()
-        }
+        self.fft.output_delay()
     }
 
     /// Input frames held back waiting for a full chunk.

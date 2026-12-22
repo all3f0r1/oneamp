@@ -16,7 +16,7 @@
 
 use super::ring::{RingReader, RingWriter, ring};
 use super::{
-    OutputBackend, OutputDiagnostics, OutputFault, OutputInfo, OutputRequest, OutputStream,
+    Entry, OutputBackend, OutputDiagnostics, OutputFault, OutputInfo, OutputRequest, OutputStream,
 };
 use crate::error::{ErrorCategory, PlayerError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -309,8 +309,11 @@ impl OutputStream for CpalStream {
     fn set_exact(&mut self, exact: bool) {
         self.writer.set_exact(exact);
     }
-    fn clear(&mut self) {
-        self.writer.clear();
+    fn is_silent(&self) -> bool {
+        self.writer.is_silent()
+    }
+    fn clear(&mut self, next: Entry) {
+        self.writer.clear(next);
     }
     fn finish(&mut self) {
         self.writer.finish();

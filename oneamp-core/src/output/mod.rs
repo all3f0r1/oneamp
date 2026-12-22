@@ -61,7 +61,7 @@ pub struct OutputInfo {
 /// Counters for diagnosing glitches.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct OutputDiagnostics {
-    /// Callbacks that found the ring empty while playing.
+    /// Times the audio stopped because the ring ran dry while playing.
     pub underruns: u64,
     /// Writes that had to wait because the ring was full (audio kept,
     /// not dropped).
@@ -69,6 +69,16 @@ pub struct OutputDiagnostics {
     /// Errors the backend reported.
     pub errors: u64,
     pub last_error: Option<String>,
+}
+
+/// Where the audio written after a [`clear`](OutputStream::clear) begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// At the first sample of a media: played as it is.
+    TrackStart,
+    /// Somewhere inside it (seek, resumed position, live stream, replaced
+    /// output): faded in, since it starts on an arbitrary level.
+    MidTrack,
 }
 
 /// Something the engine has to react to.
@@ -103,13 +113,17 @@ pub trait OutputStream {
     /// Delay between handing a frame to the device and hearing it, as
     /// far as the backend knows (0 when it cannot tell).
     fn latency(&self) -> Duration;
+    /// Pause or resume, through a short fade.
     fn set_paused(&mut self, paused: bool);
+    /// Paused or emptied, with its fade handed to the device.
+    fn is_silent(&self) -> bool;
     /// Attenuation in the real-time callback, 0..=1.
     fn set_volume(&mut self, volume: f32);
     /// The queued samples are the untouched decoded PCM.
     fn set_exact(&mut self, exact: bool);
-    /// Drop everything buffered (seek).
-    fn clear(&mut self);
+    /// Drop everything buffered: what is playing fades out, and what is
+    /// written next follows, beginning at `next`.
+    fn clear(&mut self, next: Entry);
     /// End of playback: flush internal buffers so everything written
     /// reaches the device; then [`is_drained`](Self::is_drained).
     fn finish(&mut self);

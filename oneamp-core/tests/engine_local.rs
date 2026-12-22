@@ -29,13 +29,9 @@ fn plays_a_file_bit_exact_and_finishes() {
     });
     rig.finished(T);
     let out = rig.take();
-    assert_eq!(trim(&out, 2, latency(48000), src.len()), src);
+    assert_eq!(out[..src.len()], src[..]);
     // Nothing but the drain padding after the media.
-    assert!(
-        out[latency(48000) * 2 + src.len()..]
-            .iter()
-            .all(|&s| s == 0.0)
-    );
+    assert!(out[src.len()..].iter().all(|&s| s == 0.0));
     let snap = rig.engine.snapshot();
     assert_eq!(snap.state, PlayerState::Ended);
 }
@@ -51,7 +47,7 @@ fn starts_at_a_position_without_playing_the_beginning() {
     rig.finished(T);
     let out = rig.take();
     let expect = &src[24000 * 2..];
-    assert_eq!(trim(&out, 2, latency(48000), expect.len()), expect);
+    assert_eq!(out[..expect.len()], expect[..]);
 }
 
 #[test]
@@ -84,11 +80,15 @@ fn load_paused_then_resume_and_seek_reaches_the_exact_frame() {
     ));
     rig.finished(T);
     let out = audible(&rig.take());
-    // The run after the seek is exactly the source from 1.5 s on.
+    // The run after the seek is the source from 1.5 s on, to the frame:
+    // its first 20 ms fade in, the rest is exact.
     let tail = &src[(44100 * 3 / 2) * 2..];
-    let probe = &tail[..2000];
-    let at = find(&out, probe).expect("post-seek audio present");
-    assert_eq!(&out[at..at + tail.len()], tail);
+    let faded = 882 * 2;
+    let at = find(&out, &tail[faded..faded + 2000]).expect("post-seek audio present");
+    assert_eq!(&out[at..], &tail[faded..]);
+    for (got, want) in out[at - faded..at].iter().zip(tail) {
+        assert!(got.abs() <= want.abs() && got.signum() == want.signum());
+    }
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn seeking_to_the_last_seconds_and_past_the_end_works() {
     rig.finished(T);
     let out = rig.take();
     let tail = &src[48000 * 5 / 2..];
-    assert_eq!(trim(&out, 1, latency(48000), tail.len()), tail);
+    assert_eq!(out[..tail.len()], tail[..]);
 
     // Past the end: reaches the end, finishes normally.
     rig.send(AudioCommand::Load {
@@ -136,7 +136,7 @@ fn gapless_join_has_no_loss_or_duplication() {
     let out = rig.take();
     let mut expect = sa.clone();
     expect.extend(&sb);
-    assert_eq!(trim(&out, 2, latency(44100), expect.len()), expect);
+    assert_eq!(out[..expect.len()], expect[..]);
     assert_eq!(
         rig.events
             .iter()
@@ -173,8 +173,7 @@ fn fixed_output_joins_different_rates_gaplessly() {
     assert_eq!(snap_reopens, 1, "one output for both rates");
     // 1 s at 44.1 k → exactly 48 000 frames, then 24 000 mono frames
     // duplicated to stereo: no gap, no overlap.
-    let lat = latency(48000) * 2;
-    let audio = &out[lat..lat + (48000 + 24000) * 2];
+    let audio = &out[..(48000 + 24000) * 2];
     let b_start = 48000 * 2;
     assert_eq!(audio[b_start], audio[b_start + 1], "mono duplicated");
     assert!(audio[..b_start].iter().any(|&s| s != 0.0));
@@ -230,18 +229,17 @@ fn crossfade_overlaps_by_its_length_and_keeps_each_media_gain() {
     rig.send(AudioCommand::SetNext(Some(MediaDescriptor::file(&b))));
     rig.finished(T);
     let out = rig.take();
-    let lat = latency(48000) * 2;
     // Non-silent span: 1 s + 1 s − 0.5 s overlap, to the frame.
     let last = out.iter().rposition(|&s| s != 0.0).unwrap() / 2;
     let first = out.iter().position(|&s| s != 0.0).unwrap() / 2;
     assert_eq!(last - first + 1, 72_000);
     // Before the fade: A at its own gain.
     for i in (0..20_000).step_by(997) {
-        assert!((out[lat + i] - sa[i] * 0.5).abs() < 1e-4, "A at {i}");
+        assert!((out[i] - sa[i] * 0.5).abs() < 1e-4, "A at {i}");
     }
     // After the fade: B untouched (its gain is unity, not A's).
     let b_solo = 24_000 * 2;
-    let got = &out[lat + 48_000 * 2..lat + 72_000 * 2];
+    let got = &out[48_000 * 2..72_000 * 2];
     assert_eq!(got, &sb[b_solo..]);
 }
 
@@ -260,14 +258,9 @@ fn repeat_one_replays_gaplessly_and_stops_when_turned_off() {
     rig.send(AudioCommand::SetRepeatMode(RepeatMode::Off));
     rig.finished(T);
     let out = rig.take();
-    let lat = latency(48000) * 2;
     let n = sa.len();
-    assert_eq!(&out[lat..lat + n], &sa[..]);
-    assert_eq!(
-        &out[lat + n..lat + 2 * n],
-        &sa[..],
-        "second pass joins with no gap"
-    );
+    assert_eq!(&out[..n], &sa[..]);
+    assert_eq!(&out[n..2 * n], &sa[..], "second pass joins with no gap");
 }
 
 #[test]
@@ -463,6 +456,39 @@ fn route_change_reopens_and_resumes_from_the_audible_frame() {
     assert!(find(&out, probe_end).is_some(), "played to the end");
     let nonzero = out.iter().filter(|&&s| s != 0.0).count();
     assert!(nonzero >= src.iter().filter(|&&s| s != 0.0).count());
+}
+
+#[test]
+fn no_transport_command_clicks() {
+    let a = tone_file("click-a.wav", 48000, 3.0);
+    // Another rate: the output itself has to be replaced.
+    let b = tone_file("click-b.wav", 44100, 3.0);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    let load = |path: &std::path::Path| AudioCommand::Load {
+        media: MediaDescriptor::file(path),
+        paused: false,
+    };
+    let after = |rig: &mut Rig, name: &str, cmd: AudioCommand| {
+        rig.wait_state(T, PlayerState::Playing);
+        std::thread::sleep(Duration::from_millis(130));
+        rig.send(cmd);
+        std::thread::sleep(Duration::from_millis(130));
+        let step = steepest_step(&rig.take());
+        assert!(step < 0.01, "{name}: a step of {step}");
+    };
+    rig.send(load(&a));
+    after(
+        &mut rig,
+        "seek",
+        AudioCommand::Seek(Duration::from_millis(1005)),
+    );
+    after(&mut rig, "load, same format", load(&a));
+    after(&mut rig, "load, other format", load(&b));
+    after(&mut rig, "output route", AudioCommand::OutputRouteChanged);
+    after(&mut rig, "pause", AudioCommand::Pause);
+    rig.send(AudioCommand::Resume);
+    after(&mut rig, "stop", AudioCommand::Stop);
+    assert_eq!(rig.handle.format(), None, "stop releases the device");
 }
 
 #[test]
