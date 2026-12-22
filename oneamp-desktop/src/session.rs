@@ -58,8 +58,8 @@ impl Session {
 }
 
 /// Local file that no longer exists. URLs (stored as paths) are never
-/// flagged: their availability is only known by connecting.
-pub fn is_unavailable(path: &Path) -> bool {
+/// flagged: only connecting tells whether they are there.
+pub fn is_missing(path: &Path) -> bool {
     !(oneamp_core::is_stream_url(path) || path.exists())
 }
 
@@ -99,8 +99,8 @@ mod tests {
     }
 
     #[test]
-    fn urls_are_never_unavailable() {
-        assert!(!is_unavailable(Path::new("http://radio.example/stream")));
-        assert!(is_unavailable(Path::new("/definitely/not/here.mp3")));
+    fn urls_are_never_missing() {
+        assert!(!is_missing(Path::new("http://radio.example/stream")));
+        assert!(is_missing(Path::new("/definitely/not/here.mp3")));
     }
 }

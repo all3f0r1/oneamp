@@ -64,7 +64,7 @@ pub fn wav_file(
     (temp_file(name, &bytes), samples)
 }
 
-fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+pub fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("oneamp-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);

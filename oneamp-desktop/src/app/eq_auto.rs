@@ -7,7 +7,6 @@
 //! only persists the presets and forwards changes.
 
 use super::OneAmpApp;
-use super::track_path;
 use crate::config::AutoEqPreset;
 use oneamp_core::{AudioCommand, MediaId};
 
@@ -34,7 +33,7 @@ impl OneAmpApp {
     }
 
     pub(super) fn save_eq_auto_preset(&mut self) {
-        let Some(path) = self.state.current_track.as_ref().map(track_path) else {
+        let Some(path) = self.playing_path() else {
             self.push_toast("Play a track first", std::time::Duration::from_millis(1800));
             return;
         };
@@ -58,7 +57,7 @@ impl OneAmpApp {
     }
 
     pub(super) fn remove_eq_auto_preset(&mut self) {
-        let Some(path) = self.state.current_track.as_ref().map(track_path) else {
+        let Some(path) = self.playing_path() else {
             return;
         };
         if self

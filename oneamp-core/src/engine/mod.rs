@@ -353,7 +353,12 @@ pub enum AudioEvent {
     RepeatModeUpdated(RepeatMode),
     Error {
         instance: Option<PlaybackInstance>,
+        media_id: Option<MediaId>,
         error: PlayerError,
+        /// The media stopped because of it; when the error is recoverable,
+        /// `Resume` tries again from the same position. `false`: playback
+        /// goes on (a seek that failed, an output being reopened).
+        fatal: bool,
     },
     /// The consumer fell behind and this many events were dropped. The
     /// snapshot still holds the current state.

@@ -590,7 +590,7 @@ impl WszMainWindow {
                     self.is_paused = false;
                     self.play_state.set_state(PlayState::Playing);
                 }
-                AudioEvent::Paused => {
+                AudioEvent::Paused | AudioEvent::Error { fatal: true, .. } => {
                     self.is_paused = true;
                     self.play_state.set_state(PlayState::Paused);
                 }

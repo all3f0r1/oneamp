@@ -179,7 +179,9 @@ impl MediaControlsService {
                     .set_playback(MediaPlayback::Playing { progress: None });
                 self.last_status = LastStatus::Playing;
             }
-            AudioEvent::Paused if self.last_status != LastStatus::Paused => {
+            AudioEvent::Paused | AudioEvent::Error { fatal: true, .. }
+                if self.last_status != LastStatus::Paused =>
+            {
                 let _ = self
                     .controls
                     .set_playback(MediaPlayback::Paused { progress: None });

@@ -7,7 +7,7 @@
 //! sprawl. Keeping all of it in one place makes "where is the path
 //! that adds tracks from X?" answerable by reading a single file.
 
-use super::{AUDIO_EXTENSIONS, OneAmpApp, track_path};
+use super::{AUDIO_EXTENSIONS, OneAmpApp};
 use crate::windows::PlaylistAction;
 use oneamp_core::{AudioCommand, PlaylistEntry, SortOrder};
 use std::path::{Path, PathBuf};
@@ -86,11 +86,8 @@ impl OneAmpApp {
                 self.playlist.toggle_queued(idx);
             }
             PlaylistAction::PlayTrack(idx) => {
-                self.playlist.set_current(idx);
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
-                    self.play_audio_path(path);
-                }
+                self.recheck_missing();
+                self.play_entry(idx);
             }
             PlaylistAction::AddFiles => {
                 if let Some(paths) = rfd::FileDialog::new()
@@ -108,7 +105,7 @@ impl OneAmpApp {
                 self.remove_where(|i, _| !keep.contains(&i));
             }
             PlaylistAction::RemoveDead => {
-                let removed = self.remove_where(|_, e| crate::session::is_unavailable(&e.path));
+                let removed = self.remove_where(|_, e| crate::session::is_missing(&e.path));
                 self.push_toast(
                     format!("Removed {removed} dead file(s)"),
                     std::time::Duration::from_millis(1500),
@@ -256,7 +253,7 @@ impl OneAmpApp {
                 // The list comes back, not the Shuffle button as it was
                 // nor the track that was playing then.
                 prev.set_shuffle(self.playlist.is_shuffle_enabled());
-                let playing = self.state.current_track.as_ref().map(track_path);
+                let playing = self.playing_path();
                 if let Some(i) = prev
                     .entries()
                     .iter()

@@ -325,7 +325,7 @@ impl PlaylistWindow {
             } else {
                 normal_color
             };
-            let row_color = if entry.unavailable {
+            let row_color = if entry.problem.is_some() {
                 row_color.gamma_multiply(0.45)
             } else {
                 row_color
@@ -375,6 +375,11 @@ impl PlaylistWindow {
                 Sense::click_and_drag()
             };
             let response = ui.interact(row_rect, egui::Id::new(("pl_row", actual_idx)), sense);
+            if let Some(problem) = &entry.problem
+                && !over_menu
+            {
+                crate::wsz_ui::tip(ui, row_rect, &problem.to_string());
+            }
             if response.drag_started() {
                 self.row_drag = Some(actual_idx);
             }

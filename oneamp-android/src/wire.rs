@@ -288,8 +288,15 @@ pub fn event_json(e: &AudioEvent) -> Value {
         StreamReconnected => json!({"type": "streamReconnected"}),
         StreamReconnectFailed => json!({"type": "streamReconnectFailed"}),
         RepeatModeUpdated(m) => json!({"type": "repeat", "mode": format!("{m:?}").to_lowercase()}),
-        Error { instance, error } => json!({
-            "type": "error", "instance": instance.map(|i| i.0), "error": error_json(error),
+        Error {
+            instance,
+            media_id,
+            error,
+            fatal,
+        } => json!({
+            "type": "error", "instance": instance.map(|i| i.0),
+            "mediaId": media_id.as_ref().map(|m| m.as_str()),
+            "error": error_json(error), "fatal": fatal,
         }),
         EventsDropped(n) => json!({"type": "eventsDropped", "count": n}),
     }
@@ -443,10 +450,14 @@ mod tests {
         assert_eq!(v["positionMs"], 1234);
         let v = event_json(&AudioEvent::Error {
             instance: None,
+            media_id: Some(MediaId::new("m1")),
             error: PlayerError::new(ErrorCategory::Network, "x"),
+            fatal: true,
         });
         assert_eq!(v["error"]["category"], "Network");
         assert_eq!(v["error"]["recoverable"], true);
+        assert_eq!(v["mediaId"], "m1");
+        assert_eq!(v["fatal"], true);
         let s = snapshot_json(&PlaybackSnapshot::default());
         assert_eq!(s["state"], "idle");
         assert_eq!(s["protocol"], 1);

@@ -73,7 +73,7 @@ pub use equalizer_presets::{
 };
 pub use error::{ErrorCategory, PlayerError};
 #[cfg(feature = "desktop")]
-pub use playlist::{Playlist, PlaylistEntry, SortOrder};
+pub use playlist::{Playlist, PlaylistEntry, Problem, SortOrder};
 pub use queue::PlayQueue;
 #[cfg(feature = "desktop")]
 pub use recent_files::{RecentFile, RecentFiles};

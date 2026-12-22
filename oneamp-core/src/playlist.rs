@@ -16,6 +16,24 @@ use std::path::{Path, PathBuf};
 
 use crate::TrackInfo;
 
+/// Why an entry can't be played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The file isn't there: drive unplugged, file moved.
+    Missing,
+    /// It couldn't be read or decoded; this says why.
+    Unplayable(String),
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("File not found"),
+            Self::Unplayable(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Represents a single entry in a playlist
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaylistEntry {
@@ -44,11 +62,10 @@ pub struct PlaylistEntry {
     /// deserialize with `None`.
     #[serde(default)]
     pub genre: Option<String>,
-    /// The file couldn't be found when the entry was restored (drive
-    /// unplugged, file moved). Kept in the list and drawn dimmed rather
-    /// than dropped. Runtime-only.
+    /// Set by the host when the entry turned out not to be playable. It
+    /// stays in the list, and "next" and "previous" pass over it.
     #[serde(skip)]
-    pub unavailable: bool,
+    pub problem: Option<Problem>,
 }
 
 impl PlaylistEntry {
@@ -63,14 +80,19 @@ impl PlaylistEntry {
             tracknumber: None,
             year: None,
             genre: None,
-            unavailable: false,
+            problem: None,
         }
     }
 
     /// Entry for `path` with its tags read from disk. Unreadable files
-    /// still get an entry titled with the file name.
+    /// still get an entry titled with the file name, and a stream's is
+    /// titled with its URL until it says what it plays.
     pub fn from_file(path: PathBuf) -> Self {
         let mut entry = Self::new(path.clone());
+        if crate::is_stream_url(&path) {
+            entry.title = path.to_str().map(str::to_string);
+            return entry;
+        }
         match TrackInfo::from_file(&path) {
             Ok(info) => {
                 // Title falls back to the filename so an untagged file still
@@ -118,7 +140,7 @@ impl PlaylistEntry {
             tracknumber: None,
             year: None,
             genre: None,
-            unavailable: false,
+            problem: None,
         }
     }
 
@@ -493,19 +515,19 @@ impl Playlist {
         }
     }
 
-    /// Advance to the next track and return it. `None` when the playlist
-    /// is empty. In order of priority: the "play next" queue, the shuffle
+    /// Advance to the next track and return it. `None` when no entry can
+    /// be played. In order of priority: the "play next" queue, the shuffle
     /// pass, the list order. Past the last one it starts over; ask
     /// [`Playlist::at_end`] first to stop there instead.
     pub fn next_entry(&mut self) -> Option<&PlaylistEntry> {
         let step = self.next_step()?;
         self.leave_current();
         let next = match step {
-            Step::Queued(i) => {
-                self.queue.remove(0);
-                i
+            Step::Queued { position, index } => {
+                self.queue.drain(..=position);
+                index
             }
-            Step::Go(i) => i,
+            Step::Go(i) | Step::StartOver(i) => i,
             Step::NewPass { seed, first } => {
                 self.start_pass(seed);
                 first
@@ -520,27 +542,36 @@ impl Playlist {
     /// what comes next: gapless playback prepares the track ahead of time,
     /// so the answer must not change when the time comes.
     fn next_step(&self) -> Option<Step> {
+        let playable = |&i: &usize| self.playable(i);
+        if let Some(position) = self.queue.iter().position(playable) {
+            let index = self.queue[position];
+            return Some(Step::Queued { position, index });
+        }
         let len = self.entries.len();
-        if len == 0 {
-            return None;
-        }
-        if let Some(&i) = self.queue.first() {
-            return Some(Step::Queued(i));
-        }
         if !self.shuffle_enabled {
-            let i = self.current_index.map_or(self.resume_at, |c| c + 1);
-            return Some(Step::Go(if i < len { i } else { 0 }));
+            let from = self.current_index.map_or(self.resume_at, |c| c + 1);
+            return (from..len)
+                .find(playable)
+                .map(Step::Go)
+                .or_else(|| (0..from).find(playable).map(Step::StartOver));
         }
         if let Some(i) = self.unplayed_in_pass() {
             return Some(Step::Go(i));
         }
-        // A new pass must not open with the track that closes this one.
+        // A new pass must not open with the track that closes this one,
+        // unless it is the only one.
         let seed = next_seed(self.shuffle_seed);
         let first = shuffled(len, seed)
             .into_iter()
-            .find(|&i| Some(i) != self.current_index)
-            .unwrap_or(0);
+            .filter(|i| Some(*i) != self.current_index)
+            .chain(self.current_index)
+            .find(playable)?;
         Some(Step::NewPass { seed, first })
+    }
+
+    /// Whether the entry at `index` can be played, as far as is known.
+    fn playable(&self, index: usize) -> bool {
+        self.entries.get(index).is_some_and(|e| e.problem.is_none())
     }
 
     /// Next entry of the shuffle pass that hasn't played yet: onwards from
@@ -555,27 +586,29 @@ impl Playlist {
             .iter()
             .chain(&order[..start])
             .copied()
-            .find(|i| Some(*i) != self.current_index && !self.played.contains(i))
+            .find(|&i| {
+                Some(i) != self.current_index && !self.played.contains(&i) && self.playable(i)
+            })
     }
 
     /// True when [`Playlist::next_entry`] would start over instead of
     /// moving on: nothing queued, and the current track is the last of the
-    /// list or of the shuffle pass. With Repeat off this is where playback
-    /// stops.
+    /// list or of the shuffle pass (or nothing can be played at all). With
+    /// Repeat off this is where playback stops.
     pub fn at_end(&self) -> bool {
-        if self.entries.is_empty() || !self.queue.is_empty() {
-            return false;
-        }
-        if self.shuffle_enabled {
-            return self.unplayed_in_pass().is_none();
-        }
-        self.current_index.map_or(self.resume_at, |c| c + 1) >= self.entries.len()
+        matches!(
+            self.next_step(),
+            None | Some(Step::StartOver(_) | Step::NewPass { .. })
+        )
     }
 
     /// Index [`Playlist::next_entry`] would advance to.
     pub fn peek_next_index(&self) -> Option<usize> {
         self.next_step().map(|step| match step {
-            Step::Queued(i) | Step::Go(i) | Step::NewPass { first: i, .. } => i,
+            Step::Queued { index: i, .. }
+            | Step::Go(i)
+            | Step::StartOver(i)
+            | Step::NewPass { first: i, .. } => i,
         })
     }
 
@@ -607,23 +640,24 @@ impl Playlist {
     /// the track this one leaves. In list order it is the one above, the
     /// last one when at the top.
     pub fn previous_entry(&mut self) -> Option<&PlaylistEntry> {
-        let len = self.entries.len();
-        if len == 0 {
-            return None;
-        }
         let current = self.current_index;
-        let before = |i: usize| if i == 0 { len - 1 } else { i - 1 };
+        let len = self.entries.len();
+        // Upwards from `at`, then from the bottom.
+        let up = |at: usize| (0..at).rev().chain((at..len).rev());
         let prev = if self.shuffle_enabled {
             std::iter::from_fn(|| self.history.pop())
-                .find(|&i| Some(i) != current)
-                .unwrap_or_else(|| {
+                .find(|&i| Some(i) != current && self.entries[i].problem.is_none())
+                .or_else(|| {
                     let order = &self.shuffle_order;
-                    let pos = current.and_then(|c| order.iter().position(|&i| i == c));
-                    order[before(pos.unwrap_or(0))]
-                })
+                    let at = current.and_then(|c| order.iter().position(|&i| i == c));
+                    up(at.unwrap_or(0))
+                        .map(|p| order[p])
+                        .find(|&i| self.playable(i))
+                })?
         } else {
+            let prev = up(current.unwrap_or(self.resume_at)).find(|&i| self.playable(i))?;
             self.leave_current();
-            before(current.unwrap_or(self.resume_at))
+            prev
         };
         self.played.remove(&prev);
         self.current_index = Some(prev);
@@ -1139,9 +1173,15 @@ impl Playlist {
 
 /// What advancing to the next track does.
 enum Step {
-    /// Take the head of the "play next" queue.
-    Queued(usize),
+    /// Take the "play next" queue up to `position`, the first entry of it
+    /// that can be played.
+    Queued {
+        position: usize,
+        index: usize,
+    },
     Go(usize),
+    /// Past the end of the list, back to its beginning.
+    StartOver(usize),
     /// The shuffle pass is over: deal a new one and start with `first`.
     NewPass {
         seed: u64,
@@ -1236,7 +1276,7 @@ mod tests {
             tracknumber: None,
             year: None,
             genre: None,
-            unavailable: false,
+            problem: None,
         }
     }
 
@@ -1351,7 +1391,7 @@ mod tests {
     #[test]
     fn at_end_marks_the_last_track_of_a_pass() {
         let mut playlist = Playlist::new("Test".to_string());
-        assert!(!playlist.at_end(), "empty playlist has no end to stop at");
+        assert!(playlist.at_end(), "nothing follows in an empty list");
         for i in 0..3 {
             playlist.add_entry(PlaylistEntry::new(PathBuf::from(format!("song{}.mp3", i))));
         }
@@ -1905,5 +1945,82 @@ mod tests {
         assert_eq!(loaded.entries()[1].duration, None);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn numbered(n: usize) -> Playlist {
+        let mut pl = Playlist::default();
+        pl.add_entries(
+            (0..n)
+                .map(|i| entry(&format!("/m/{i}.mp3"), None, None))
+                .collect(),
+        );
+        pl
+    }
+
+    #[test]
+    fn entries_with_a_problem_are_passed_over() {
+        let mut pl = numbered(5);
+        for i in [1, 3, 4] {
+            pl.entries_mut()[i].problem = Some(Problem::Missing);
+        }
+        pl.set_current(0);
+        assert_eq!(pl.peek_next_index(), Some(2));
+        pl.next_entry();
+        assert_eq!(pl.current_index(), Some(2));
+        assert!(pl.at_end(), "nothing below can be played");
+        pl.previous_entry();
+        assert_eq!(pl.current_index(), Some(0));
+        pl.previous_entry();
+        assert_eq!(pl.current_index(), Some(2), "from the bottom");
+
+        // A queued one is dropped for the next that works.
+        pl.queue_track(1);
+        pl.queue_track(0);
+        assert_eq!(pl.peek_next_index(), Some(0));
+        pl.next_entry();
+        assert_eq!((pl.current_index(), pl.queue_len()), (Some(0), 0));
+    }
+
+    #[test]
+    fn shuffle_passes_over_entries_with_a_problem() {
+        let mut pl = numbered(6);
+        pl.entries_mut()[2].problem = Some(Problem::Unplayable("no".into()));
+        pl.set_shuffle(true);
+        let mut heard = Vec::new();
+        loop {
+            heard.push(pl.next_entry().unwrap().path.clone());
+            if pl.at_end() {
+                break;
+            }
+        }
+        heard.sort();
+        let playable: Vec<PathBuf> = [0, 1, 3, 4, 5].map(|i| format!("/m/{i}.mp3").into()).into();
+        assert_eq!(heard, playable);
+        for _ in 0..12 {
+            assert_ne!(pl.next_entry().unwrap().path, Path::new("/m/2.mp3"));
+        }
+        for _ in 0..12 {
+            assert_ne!(pl.previous_entry().unwrap().path, Path::new("/m/2.mp3"));
+        }
+    }
+
+    #[test]
+    fn nothing_follows_when_no_entry_can_be_played() {
+        for shuffle in [false, true] {
+            let mut pl = numbered(3);
+            pl.set_shuffle(shuffle);
+            pl.set_current(1);
+            for e in pl.entries_mut() {
+                e.problem = Some(Problem::Missing);
+            }
+            assert!(pl.at_end());
+            assert_eq!(pl.peek_next_index(), None);
+            assert!(pl.next_entry().is_none() && pl.previous_entry().is_none());
+            assert_eq!(pl.current_index(), Some(1));
+            // One left: it follows itself.
+            pl.entries_mut()[1].problem = None;
+            assert_eq!(pl.peek_next_index(), Some(1));
+            assert!(pl.at_end());
+        }
     }
 }

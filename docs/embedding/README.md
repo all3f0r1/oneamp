@@ -177,6 +177,9 @@ rules:
 States: `Idle`, `Preparing`, `Ready`, `Playing`, `Paused`, `Buffering`
 (data temporarily unavailable), `Ended` (normal end), `Error`
 (`last_error.recoverable` tells a network failure from a terminal one).
+The `Error` event is `fatal` when it stopped the media, once what was
+decoded before it has been heard; otherwise playback goes on (a seek that
+failed, an output being reopened).
 
 The snapshot also gives: `position` (audible), `decoded_position`,
 `duration`, `available` ranges, `capabilities` (seek / pause /

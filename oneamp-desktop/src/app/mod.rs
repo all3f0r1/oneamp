@@ -273,11 +273,10 @@ pub struct OneAmpApp {
     /// Configuration
     config: AppConfig,
 
-    /// Path last given to the engine as its next media
-    /// (`AudioCommand::SetNext`), so it is only resent when the playlist's
-    /// successor changes. Cleared when a `TrackLoaded` event arrives for
-    /// it (the engine switched to it) or on a user Play.
-    pending_next_path: Option<std::path::PathBuf>,
+    /// What the engine was last told comes next (`AudioCommand::SetNext`),
+    /// so it is only told again when that changes. Cleared when it starts,
+    /// and by any other track that is started.
+    pending_next: Option<oneamp_core::MediaId>,
 
     /// TTF/OTF bytes the current skin asked us to register as the
     /// playlist font. Bumped on every skin load (boot + Alt+S); the
@@ -311,7 +310,7 @@ pub struct OneAmpApp {
 
     /// Persistent "recently played" list surfaced in the clutterbar
     /// Options menu. Updated on every `Play` command via
-    /// `play_audio_path`; saved back to `AppConfig::recent_files` in
+    /// `load`; saved back to `AppConfig::recent_files` in
     /// `on_exit`.
     recent: RecentFiles,
 
@@ -536,11 +535,6 @@ pub struct OneAmpApp {
     session_checked_at: std::time::Instant,
 }
 
-/// The desktop's media ids are its playlist paths (or saved URLs).
-pub(crate) fn track_path(track: &oneamp_core::TrackInfo) -> std::path::PathBuf {
-    std::path::PathBuf::from(track.id.as_str())
-}
-
 impl OneAmpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -597,10 +591,12 @@ impl OneAmpApp {
             .unwrap_or_default();
         let mut playlist = Playlist::default();
         let mut entries = saved_session.entries.clone();
-        let mut unavailable = 0;
+        let mut missing = 0;
         for e in entries.iter_mut() {
-            e.unavailable = crate::session::is_unavailable(&e.path);
-            unavailable += usize::from(e.unavailable);
+            if crate::session::is_missing(&e.path) {
+                e.problem = Some(oneamp_core::Problem::Missing);
+                missing += 1;
+            }
         }
         playlist.add_entries(entries);
         if let Some(i) = saved_session.current {
@@ -703,7 +699,7 @@ impl OneAmpApp {
             playlist,
             windows,
             config,
-            pending_next_path: None,
+            pending_next: None,
             mac_menu,
             tray,
             menu_bindings,
@@ -766,9 +762,9 @@ impl OneAmpApp {
             saved_session,
             session_checked_at: std::time::Instant::now(),
         };
-        if unavailable > 0 {
+        if missing > 0 {
             app.push_toast(
-                format!("{unavailable} playlist file(s) not found"),
+                format!("{missing} playlist file(s) not found"),
                 std::time::Duration::from_millis(3000),
             );
         }
@@ -782,9 +778,7 @@ impl OneAmpApp {
         // rather than the engine's idle 0.
         let position_secs = match (&self.session_resume, self.playlist.current_entry()) {
             (Some((path, pos)), Some(e)) if &e.path == path => *pos,
-            _ if self.state.current_track.as_ref().map(track_path).as_ref()
-                == self.playlist.current_entry().map(|e| &e.path) =>
-            {
+            _ if self.playing_path().as_ref() == self.playlist.current_entry().map(|e| &e.path) => {
                 self.state.position.0
             }
             _ => 0.0,
@@ -916,10 +910,7 @@ impl OneAmpApp {
                     .iter()
                     .position(|e| e.display_name().to_lowercase().contains(&needle));
                 if let Some(idx) = hit {
-                    self.playlist.set_current(idx);
-                    if let Some(path) = self.playlist.current_entry().map(|e| e.path.clone()) {
-                        self.play_audio_path(path);
-                    }
+                    self.play_entry(idx);
                 }
             }
             self.playlist_filter.clear();
@@ -1084,21 +1075,22 @@ impl OneAmpApp {
 
         let screen = ctx.screen_rect();
         // Sized to the message so a short "Track added" doesn't sit on a
-        // huge plate, and a longer one still fits. Cap the width so we
-        // don't drag the chip past the player viewport edges.
-        let font = egui::FontId::proportional(10.0);
+        // huge plate. A long one wraps within the player's width.
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("toast_overlay"),
         ));
-        let galley = painter.layout_no_wrap(
-            toast.message.clone(),
-            font.clone(),
-            egui::Color32::from_rgba_unmultiplied(230, 230, 230, alpha),
-        );
         let pad_x = 10.0;
         let pad_y = 4.0;
-        let chip_w = (galley.size().x + pad_x * 2.0).min(screen.width() - 16.0);
+        let mut job = egui::text::LayoutJob::simple(
+            toast.message.clone(),
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_rgba_unmultiplied(230, 230, 230, alpha),
+            screen.width() - 16.0 - pad_x * 2.0,
+        );
+        job.wrap.max_rows = 3;
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let chip_w = galley.size().x + pad_x * 2.0;
         let chip_h = galley.size().y + pad_y * 2.0;
         let chip = egui::Rect::from_min_size(
             egui::pos2(
@@ -1600,28 +1592,7 @@ impl eframe::App for OneAmpApp {
                     // on `file://` / `ftp://`. The actual GET still
                     // runs on the audio thread.
                     match oneamp_core::http_stream::validate_stream_url(&url) {
-                        Ok(()) => {
-                            self.audio.send_command(AudioCommand::Load {
-                                media: oneamp_core::MediaDescriptor::http(
-                                    oneamp_core::MediaId::new(url.clone()),
-                                    url.clone(),
-                                ),
-                                paused: false,
-                            });
-                            // Append the URL to the playlist so the
-                            // user can re-open it without re-typing.
-                            // `add_track` would try to read tags from
-                            // disk; we instead push a synthetic entry
-                            // whose path is the URL itself.
-                            let entry = oneamp_core::PlaylistEntry::with_metadata(
-                                std::path::PathBuf::from(&url),
-                                Some(url.clone()),
-                                None,
-                                None,
-                                None,
-                            );
-                            self.playlist.add_entry(entry);
-                        }
+                        Ok(()) => self.play_path(url.into()),
                         Err(e) => {
                             crate::dialog_util::show_error(&format!("{}", e));
                         }

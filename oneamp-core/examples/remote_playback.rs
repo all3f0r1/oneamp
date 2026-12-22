@@ -122,9 +122,9 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             AudioEvent::OutputChanged(info) => println!("output: {info:?}"),
-            AudioEvent::Error { error, .. } => {
+            AudioEvent::Error { error, fatal, .. } => {
                 eprintln!("error: {error}");
-                if !error.recoverable {
+                if fatal {
                     anyhow::bail!(error);
                 }
             }

@@ -288,7 +288,7 @@ impl ShadeWindow {
                     self.is_playing = true;
                     self.is_paused = false;
                 }
-                AudioEvent::Paused => {
+                AudioEvent::Paused | AudioEvent::Error { fatal: true, .. } => {
                     self.is_paused = true;
                 }
                 AudioEvent::Stopped => {

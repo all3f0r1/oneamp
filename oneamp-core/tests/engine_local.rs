@@ -4,10 +4,14 @@ mod common;
 
 use common::*;
 use oneamp_core::dsp::MultichannelMode;
+use oneamp_core::symphonia_player::MediaSource;
 use oneamp_core::{
-    AudioCommand, AudioEvent, AudioSettings, EngineConfig, MediaDescriptor, OutputPolicy,
-    PlayerState, RepeatMode,
+    AudioCommand, AudioEvent, AudioSettings, CancelToken, EngineConfig, ErrorCategory,
+    MediaDescriptor, MediaId, MediaLocation, OutputPolicy, PlayerError, PlayerState, RepeatMode,
+    SourceFactory,
 };
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(10);
@@ -583,4 +587,119 @@ fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
     let snap = rig.engine.snapshot();
     assert_eq!(snap.eq.global, edited);
     assert_eq!(snap.eq.auto_for, None);
+}
+
+/// Media on a damaged disk: nothing can be read past `good` bytes, except
+/// the last 1024, where opening it looks for tags.
+#[derive(Debug, Clone)]
+struct Damaged {
+    data: Cursor<Vec<u8>>,
+    good: u64,
+}
+
+impl Read for Damaged {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.data.position();
+        if at + 1024 >= self.data.get_ref().len() as u64 {
+            return self.data.read(buf);
+        }
+        let left = self.good.saturating_sub(at) as usize;
+        if left == 0 {
+            return Err(std::io::Error::other("input/output error"));
+        }
+        let n = left.min(buf.len());
+        self.data.read(&mut buf[..n])
+    }
+}
+
+impl Seek for Damaged {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+impl MediaSource for Damaged {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.data.get_ref().len() as u64)
+    }
+}
+
+impl SourceFactory for Damaged {
+    fn open(&self, _: &CancelToken) -> Result<Box<dyn MediaSource>, PlayerError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+/// Wait for the error that stops the current media.
+fn fatal(rig: &mut Rig) -> (MediaId, PlayerError) {
+    let e = rig.wait_for(T, |e| matches!(e, AudioEvent::Error { fatal: true, .. }));
+    match e {
+        AudioEvent::Error {
+            media_id, error, ..
+        } => (media_id.expect("a media failed"), error),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn what_was_decoded_before_a_failure_is_heard() {
+    let (bytes, src) = wav(40, 48000, 2, 96000);
+    let source = Damaged {
+        data: Cursor::new(bytes),
+        good: 44 + 48000 * 4,
+    };
+    let id = MediaId::new("damaged");
+    let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::new(id.clone(), MediaLocation::Custom(Arc::new(source))),
+        paused: false,
+    });
+    assert_eq!(fatal(&mut rig).0, id);
+    assert_eq!(rig.engine.snapshot().state, PlayerState::Error);
+    let out = audible(&rig.take());
+    assert!(out.len() > 47000 * 2, "only {} frames heard", out.len() / 2);
+    assert_eq!(out[..], src[..out.len()]);
+}
+
+#[test]
+fn a_file_that_is_no_media_fails_for_good() {
+    for (name, bytes) in [("empty.mp3", &b""[..]), ("text.flac", b"not a flac file")] {
+        let path = temp_file(name, bytes);
+        let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+        rig.send(AudioCommand::Load {
+            media: MediaDescriptor::file(&path),
+            paused: false,
+        });
+        let (id, error) = fatal(&mut rig);
+        assert_eq!(id, MediaId::from_path(&path));
+        assert!(!error.recoverable, "{name}: {error}");
+        assert_ne!(error.category, ErrorCategory::Network, "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_next_media_that_failed_can_be_replaced_gaplessly() {
+    let (a, sa) = wav_file("nf-a.wav", 41, 48000, 2, 48000);
+    let (b, sb) = wav_file("nf-b.wav", 42, 48000, 2, 24000);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&a),
+        paused: false,
+    });
+    let gone = MediaDescriptor::file("/definitely/not/here.wav");
+    rig.send(AudioCommand::SetNext(Some(gone.clone())));
+    let failed = rig.wait_for(T, |e| matches!(e, AudioEvent::NextFailed { .. }));
+    let AudioEvent::NextFailed { media_id, error } = failed else {
+        unreachable!()
+    };
+    assert_eq!(media_id, gone.id);
+    assert_eq!(error.category, ErrorCategory::NotFound);
+    rig.send(AudioCommand::SetNext(Some(MediaDescriptor::file(&b))));
+    rig.finished(T);
+    let out = audible(&rig.take());
+    let played = [&sa[..], &sb[..]].concat();
+    assert_eq!(out[..played.len()], played[..]);
 }

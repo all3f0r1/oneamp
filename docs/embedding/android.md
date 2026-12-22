@@ -77,8 +77,8 @@ Events (`pollEvent(timeoutMs)`), each with a `type`: `commandCompleted`
 (`id`, `instance`, `ok`, `error`), `trackLoaded` (`instance`, `track`),
 `playing`, `paused`, `stopped`, `buffering`, `finished`, `position`
 (`positionMs`, `durationMs`), `seeked`, `nextPrepared`, `nextFailed`,
-`error` (`instance`, `error`), `icyMetadata`, `streamReconnecting`,
-`streamReconnected`, `streamReconnectFailed`, `outputChanged`, `volume`,
+`error` (`instance`, `mediaId`, `error`, `fatal`), `icyMetadata`,
+`streamReconnecting`, `streamReconnected`, `streamReconnectFailed`, `outputChanged`, `volume`,
 `balance`, `equalizer`, `preamp`, `eqAuto`, `replayGain`, `loudness`,
 `repeat`, `outputDevice`, `eventsDropped`.
 Errors: `{"category":"Network|Timeout|AccessExpired|AccessDenied|NotFound|ResourceChanged|InvalidResponse|Unsupported|Decode|Output|InvalidRequest|Cancelled|Internal","recoverable":bool,"message":"…"}`

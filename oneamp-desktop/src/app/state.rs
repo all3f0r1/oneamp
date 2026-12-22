@@ -103,7 +103,9 @@ impl AppState {
             oneamp_core::AudioEvent::Playing => {
                 self.playback = PlaybackState::Playing;
             }
-            oneamp_core::AudioEvent::Paused => {
+            // After an error, Play tries again from the same place.
+            oneamp_core::AudioEvent::Paused
+            | oneamp_core::AudioEvent::Error { fatal: true, .. } => {
                 self.playback = PlaybackState::Paused;
             }
             oneamp_core::AudioEvent::Stopped => {

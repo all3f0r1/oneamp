@@ -68,8 +68,17 @@ fn layout_of(channels: Option<&Channels>) -> Option<ChannelLayout> {
     }
 }
 
+/// The data just ends. Our network sources never raise this for a cut
+/// transfer (they raise a categorised error).
+fn is_plain_eof(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::UnexpectedEof && e.get_ref().is_none()
+}
+
 fn decode_error(context: &str, e: SymphoniaError) -> PlayerError {
     match e {
+        SymphoniaError::IoError(io) if is_plain_eof(&io) => {
+            PlayerError::new(ErrorCategory::Decode, format!("{context}: truncated media"))
+        }
         SymphoniaError::IoError(io) => PlayerError::from_io(&io),
         SymphoniaError::Unsupported(what) => {
             PlayerError::unsupported(format!("{context}: unsupported {what}"))
@@ -112,8 +121,8 @@ impl SymphoniaPlayer {
                 MetadataOptions::default(),
             )
             .map_err(|e| match e {
-                SymphoniaError::IoError(io) => PlayerError::from_io(&io),
-                other => PlayerError::unsupported(format!("unrecognised media format ({other})")),
+                SymphoniaError::IoError(_) => decode_error("probe", e),
+                _ => PlayerError::unsupported("unrecognised media format"),
             })?;
         Self::from_reader(format_reader, seekable)
     }
@@ -256,15 +265,8 @@ impl SymphoniaPlayer {
             let packet = match self.format_reader.next_packet() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return Ok(None),
-                // Symphonia reports the end of most containers as an
-                // unexpected EOF from the reader. Our network sources
-                // never raise a bare UnexpectedEof for a cut transfer
-                // (they raise a categorised error), so this is the end.
-                Err(SymphoniaError::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof && e.get_ref().is_none() =>
-                {
-                    return Ok(None);
-                }
+                // Symphonia reports the end of most containers this way.
+                Err(SymphoniaError::IoError(e)) if is_plain_eof(&e) => return Ok(None),
                 Err(SymphoniaError::ResetRequired) => {
                     self.reset_track()?;
                     continue;

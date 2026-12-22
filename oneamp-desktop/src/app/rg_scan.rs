@@ -186,7 +186,7 @@ impl OneAmpApp {
         // figures: album loudness needs every track.
         let mut albums: HashMap<PathAlbum, (bool, Vec<PathAlbum>)> = HashMap::new();
         for e in self.playlist.entries() {
-            if e.unavailable || oneamp_core::is_stream_url(&e.path) {
+            if e.problem.is_some() || oneamp_core::is_stream_url(&e.path) {
                 continue;
             }
             let slot = albums
@@ -257,7 +257,7 @@ impl OneAmpApp {
             self.rg_cache.save();
             // The prepared next track was described before its figures
             // existed: describe it again.
-            self.pending_next_path = None;
+            self.pending_next = None;
             self.sync_next();
             let msg = match scan.done {
                 0 => "ReplayGain: every file already has figures".to_string(),

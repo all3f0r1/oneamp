@@ -130,6 +130,9 @@ struct Media {
     /// Media time just past the last block received.
     decoded_secs: f64,
     worker_ended: bool,
+    /// The worker stopped on this error; what it decoded before is heard
+    /// first.
+    fails_with: Option<PlayerError>,
     failed: Option<PlayerError>,
     seeking: Option<(u32, Option<CommandId>)>,
     load_cmd: Option<CommandId>,
@@ -161,6 +164,7 @@ impl Media {
             carry_secs: start,
             decoded_secs: start,
             worker_ended: false,
+            fails_with: None,
             failed: None,
             seeking: None,
             load_cmd: None,
@@ -383,6 +387,8 @@ impl Closing {
 enum EndAction {
     Finished,
     StartNext,
+    /// Report the error the media ended on.
+    Fail,
 }
 
 struct Core {
@@ -796,8 +802,7 @@ impl Core {
         self.settings.output_device = name.clone();
         self.emit(AudioEvent::OutputDeviceUpdated(name));
         if let Err(error) = self.reopen_output(false) {
-            let instance = self.current.as_ref().map(|m| m.instance);
-            self.emit(AudioEvent::Error { instance, error });
+            self.report(error, false);
         }
     }
 
@@ -993,6 +998,7 @@ impl Core {
         cur.queued.clear();
         cur.carry.clear();
         cur.worker_ended = false;
+        cur.fails_with = None;
         if let Some(c) = cur.conv.as_mut() {
             c.reset();
         }
@@ -1242,6 +1248,7 @@ impl Core {
             cur.queued.clear();
             cur.carry.clear();
             cur.worker_ended = false;
+            cur.fails_with = None;
             if let Some(c) = cur.conv.as_mut() {
                 c.reset();
             }
@@ -1307,17 +1314,18 @@ impl Core {
                     // The worker went back to decoding where it was; let
                     // the caller know the target was not reached.
                     self.complete(cmd.unwrap_or(CommandId(0)), Some(instance), Err(e.clone()));
-                    self.emit(AudioEvent::Error {
-                        instance: Some(instance),
-                        error: e,
-                    });
+                    self.report(e, false);
                     if !self.paused {
                         self.set_state(PlayerState::Playing);
                     }
                 }
                 Notice::Failed(e) => {
                     let cmd = cur.load_cmd.take().or(cur.seeking.take().and_then(|s| s.1));
-                    self.fail_current(e, cmd);
+                    if cur.attached && cmd.is_none() {
+                        cur.fails_with = Some(e);
+                    } else {
+                        self.fail_current(e, cmd);
+                    }
                 }
             }
         }
@@ -1331,7 +1339,18 @@ impl Core {
         self.complete(cmd.unwrap_or(CommandId(0)), instance, Err(e.clone()));
         self.last_error = Some(e.clone());
         self.set_state(PlayerState::Error);
-        self.emit(AudioEvent::Error { instance, error: e });
+        self.report(e, true);
+    }
+
+    /// An error of the current media, `fatal` when it stopped it.
+    fn report(&self, error: PlayerError, fatal: bool) {
+        let current = self.current.as_ref();
+        self.emit(AudioEvent::Error {
+            instance: current.map(|c| c.instance),
+            media_id: current.map(|c| c.id().clone()),
+            error,
+            fatal,
+        });
     }
 
     fn poll_next(&mut self) {
@@ -1419,10 +1438,7 @@ impl Core {
                 OutputFault::RouteChanged => "audio route changed".into(),
             };
             if !matches!(f, OutputFault::RouteChanged) {
-                self.emit(AudioEvent::Error {
-                    instance: self.current.as_ref().map(|c| c.instance),
-                    error: PlayerError::new(ErrorCategory::Output, msg),
-                });
+                self.report(PlayerError::new(ErrorCategory::Output, msg), false);
             }
             let gone = !matches!(f, OutputFault::RouteChanged);
             if self.reopen_output(gone).is_err() {
@@ -1670,16 +1686,12 @@ impl Core {
                     self.next_failed = false;
                     self.pipeline = None;
                     self.current = Some(next);
-                    let instance = self.current.as_ref().map(|c| c.instance);
                     match self.start_current() {
                         Ok(()) => {
                             self.set_state(PlayerState::Playing);
                             self.emit(AudioEvent::Playing);
                         }
-                        Err(e) => {
-                            let _ = instance;
-                            self.fail_current(e, None);
-                        }
+                        Err(e) => self.fail_current(e, None),
                     }
                 }
                 EndAction::Finished => {
@@ -1691,6 +1703,12 @@ impl Core {
                     self.set_state(PlayerState::Ended);
                     self.emit(AudioEvent::Finished);
                 }
+                EndAction::Fail => {
+                    let failure = self.current.as_mut().and_then(|c| c.fails_with.take());
+                    if let Some(e) = failure {
+                        self.fail_current(e, None);
+                    }
+                }
             }
             return;
         }
@@ -1699,6 +1717,10 @@ impl Core {
             return;
         };
         if !cur.attached || !cur.exhausted() || cur.failed.is_some() {
+            return;
+        }
+        if cur.fails_with.is_some() {
+            self.request_finish(EndAction::Fail);
             return;
         }
         if self.stop_after_current {

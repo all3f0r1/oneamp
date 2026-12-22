@@ -183,12 +183,7 @@ impl OneAmpApp {
                 self.mark_dirty();
             }
             MainWindowAction::PlayRecent(path) => {
-                // Append the recent entry to the playlist (dedup'd by
-                // path inside `add_track`) so navigation N/P keeps
-                // working off it, then play. `play_audio_path` bumps
-                // its own slot in RecentFiles up to the head.
-                self.playlist.add_track(path.clone());
-                self.play_audio_path(path);
+                self.play_path(path);
             }
             MainWindowAction::LoadPlaylist => {
                 self.handle_playlist_action(PlaylistAction::LoadM3u);
