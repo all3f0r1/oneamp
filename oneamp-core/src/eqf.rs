@@ -107,7 +107,7 @@ pub fn read_eqf<R: Read>(r: &mut R) -> Result<EqfPreset> {
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(name_buf.len());
-    let name = String::from_utf8_lossy(&name_buf[..null]).into_owned();
+    let name = crate::text::decode(&name_buf[..null]).into_owned();
 
     let mut data = [0u8; EQ_BYTES];
     r.read_exact(&mut data).context("reading EQ bytes")?;

@@ -1,5 +1,5 @@
-//! Adding files, folders and playlist files (M3U, M3U8, PLS) without
-//! freezing the player: a worker thread walks folders and reads tags,
+//! Adding files, folders, streams and playlist files (M3U, M3U8, PLS)
+//! without freezing the player: a worker thread walks folders and reads tags,
 //! sending entries back in batches. The toast shows progress; Escape
 //! cancels.
 
@@ -57,7 +57,9 @@ fn worker(paths: &[PathBuf], tx: &Sender<Msg>) -> Result<(), crossbeam_channel::
     let mut sources = Vec::new();
     for path in paths {
         let mut files = Vec::new();
-        if path.is_dir() {
+        if oneamp_core::is_stream_url(path) {
+            sources.push(Source::List(vec![PlaylistEntry::new(path.clone())]));
+        } else if path.is_dir() {
             collect_audio_recursive(path, &mut files, 0);
         } else if is_playlist_file(path) {
             match oneamp_core::playlist_file::load(path) {

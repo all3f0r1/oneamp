@@ -422,11 +422,13 @@ impl RingReader {
         self.shared.heard_at.store(heard_at, Ordering::Release);
     }
 
+    #[cfg(all(feature = "system-output", target_os = "linux"))]
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Ordering::Relaxed)
     }
 
     /// Paused or emptied, and the end of the fade has been heard.
+    #[cfg(all(feature = "system-output", target_os = "linux"))]
     pub fn is_at_rest(&self) -> bool {
         self.shared.silent.load(Ordering::Relaxed) && self.shared.latency().is_zero()
     }

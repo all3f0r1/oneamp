@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use oneamp_core::access::{Access, AccessProvider, RedirectPolicy, RenewReason};
 use oneamp_core::{
-    AudioCommand, AudioEvent, EngineConfig, ErrorCategory, HttpConfig, MediaDescriptor, MediaId,
-    PlayerError, PlayerState, RepeatMode,
+    AudioCommand, AudioEvent, Delivery, EngineConfig, ErrorCategory, HttpConfig, MediaDescriptor,
+    MediaId, PlayerError, PlayerState, RepeatMode,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -390,7 +390,7 @@ fn live_streams_carry_icy_titles_and_cannot_seek() {
     let server = TestServer::start(
         bytes,
         Behavior {
-            icy: Some((8192, "Artist - Song".into())),
+            icy: Some((8192, b"Beyonc\xe9 - D\xe9j\xe0 Vu".to_vec())),
             ..Default::default()
         },
     );
@@ -399,8 +399,15 @@ fn live_streams_carry_icy_titles_and_cannot_seek() {
         media: MediaDescriptor::http(MediaId::new("station"), server.url("/live")),
         paused: false,
     });
+    let ev = rig.wait_for(T, |e| matches!(e, AudioEvent::TrackLoaded { .. }));
+    let AudioEvent::TrackLoaded { track, .. } = ev else {
+        unreachable!()
+    };
+    assert_eq!(track.title.as_deref(), Some("Café FM"));
+    assert_eq!(track.genre.as_deref(), Some("Jazz"));
+    assert_eq!(track.bitrate, Some(192_000));
     let ev = rig.wait_for(T, |e| matches!(e, AudioEvent::IcyMetadata(_)));
-    assert!(matches!(ev, AudioEvent::IcyMetadata(t) if t == "Artist - Song"));
+    assert!(matches!(ev, AudioEvent::IcyMetadata(t) if t == "Beyoncé - Déjà Vu"));
     let snap = rig.engine.snapshot();
     assert!(snap.capabilities.live);
     assert!(!snap.capabilities.seek);
@@ -476,6 +483,62 @@ fn segmented_delivery_is_refused_with_a_clear_error() {
     let e = load_result(&mut rig, id).unwrap_err();
     assert_eq!(e.category, ErrorCategory::Unsupported);
     assert!(e.message.contains("adapter"));
+}
+
+#[test]
+fn a_link_to_a_playlist_plays_the_first_stream_that_works() {
+    let (bytes, _) = wav(48, 48000, 2, 96000);
+    let station = TestServer::start(
+        bytes,
+        Behavior {
+            icy: Some((8192, b"Song".to_vec())),
+            ..Default::default()
+        },
+    );
+    let list = |content: String| {
+        TestServer::start(
+            content.into_bytes(),
+            Behavior {
+                content_type: Some("audio/x-scpls".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let m3u = list(format!("{}\n", station.url("/live")));
+    let pls = list(format!(
+        "[playlist]\nFile1=http://127.0.0.1:1/down\nFile2={}\nFile3=/etc/passwd\n",
+        m3u.url("/listen.m3u")
+    ));
+    let mut rig = Rig::new(cfg(), Pace::RealTime(1.0));
+    let id = rig.send(AudioCommand::Load {
+        media: MediaDescriptor::http(MediaId::new("station"), pls.url("/listen.pls")),
+        paused: false,
+    });
+    load_result(&mut rig, id).unwrap();
+    assert!(rig.engine.snapshot().capabilities.live);
+    rig.send(AudioCommand::Stop);
+
+    // What a host serves as a file, or where it forbids redirects, doesn't
+    // send the player anywhere.
+    station.state.lock().unwrap().requests.clear();
+    let mut fixed = Access::new(m3u.url("/song.mp3"));
+    fixed.redirects = RedirectPolicy::Refuse;
+    let media = |access| {
+        let provider = oneamp_core::StaticAccess::from_access(access);
+        MediaDescriptor::http_with(MediaId::new("file"), provider)
+    };
+    for media in [
+        media(fixed),
+        media(Access::new(m3u.url("/song.mp3"))).with_delivery(Delivery::OnDemand),
+    ] {
+        let id = rig.send(AudioCommand::Load {
+            media,
+            paused: false,
+        });
+        let e = load_result(&mut rig, id).unwrap_err();
+        assert_eq!(e.category, ErrorCategory::Unsupported);
+    }
+    assert!(station.requests().is_empty());
 }
 
 #[test]

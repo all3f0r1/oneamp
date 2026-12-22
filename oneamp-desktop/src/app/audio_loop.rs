@@ -123,6 +123,13 @@ impl OneAmpApp {
         })
     }
 
+    /// No station is listened to any more.
+    fn forget_song(&mut self) {
+        for e in self.playlist.entries_mut() {
+            e.now_playing = None;
+        }
+    }
+
     /// Files that were gone may be back: a drive plugged in again.
     pub(super) fn recheck_missing(&mut self) {
         for e in self.playlist.entries_mut() {
@@ -339,25 +346,24 @@ impl OneAmpApp {
                         self.notifications.notify_track(track);
                     }
                     // EQ AUTO is resolved by the engine from the media id.
+                    self.forget_song();
                     if let Some(i) = entry {
-                        self.playlist.entries_mut()[i].problem = None;
+                        let entry = &mut self.playlist.entries_mut()[i];
+                        entry.problem = None;
+                        entry.complete(track);
                     }
                 }
                 oneamp_core::AudioEvent::IcyMetadata(title) => {
-                    // Internet-radio "now playing" update. Rewrite the
-                    // currently-playing playlist entry's title so the
-                    // playlist row + title scroller surface the
-                    // upstream song instead of the stream URL. The
-                    // entry's path stays the URL — it's the dedupe
-                    // key, not a display field.
-                    let playing = self.state.current_track.as_ref();
-                    if let Some(i) = playing.and_then(|t| self.entry_index(&t.id)) {
-                        self.playlist.entries_mut()[i].title = Some(title.clone());
-                    }
-                    if self.config.track_notifications_enabled {
+                    let song = (!title.is_empty()).then(|| title.clone());
+                    if self.config.track_notifications_enabled && song.is_some() {
                         self.notifications.notify_icy(title);
                     }
+                    let playing = self.state.current_track.as_ref();
+                    if let Some(i) = playing.and_then(|t| self.entry_index(&t.id)) {
+                        self.playlist.entries_mut()[i].now_playing = song;
+                    }
                 }
+                oneamp_core::AudioEvent::Stopped => self.forget_song(),
                 oneamp_core::AudioEvent::StreamReconnecting { attempt } => {
                     self.push_toast(
                         format!("Stream lost — reconnecting (try {})…", attempt),

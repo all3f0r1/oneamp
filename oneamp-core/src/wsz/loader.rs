@@ -115,7 +115,7 @@ impl WszLoader {
                 let Ok(buffer) = read_bounded(&mut file, &mut total_decompressed) else {
                     continue;
                 };
-                let content = String::from_utf8_lossy(&buffer);
+                let content = crate::text::decode(&buffer);
                 match parse_region_file(&content) {
                     Ok(regions) => skin.regions = regions,
                     Err(e) => {
@@ -126,12 +126,12 @@ impl WszLoader {
                 let Ok(buffer) = read_bounded(&mut file, &mut total_decompressed) else {
                     continue;
                 };
-                skin.vis_colors = parse_viscolor(&String::from_utf8_lossy(&buffer));
+                skin.vis_colors = parse_viscolor(&crate::text::decode(&buffer));
             } else if filename_lower == "pledit.txt" {
                 let Ok(buffer) = read_bounded(&mut file, &mut total_decompressed) else {
                     continue;
                 };
-                let content = String::from_utf8_lossy(&buffer);
+                let content = crate::text::decode(&buffer);
                 match parse_pledit(&content) {
                     Ok(theme) => skin.pledit = theme,
                     Err(e) => {
@@ -140,7 +140,7 @@ impl WszLoader {
                 }
             } else if filename_lower == "readme.txt" || filename_lower == "read_me.txt" {
                 if let Ok(buffer) = read_bounded(&mut file, &mut total_decompressed) {
-                    skin.metadata.readme = Some(String::from_utf8_lossy(&buffer).into_owned());
+                    skin.metadata.readme = Some(crate::text::decode(&buffer).into_owned());
                 }
             } else if filename_lower.ends_with(".cur") || filename_lower.ends_with(".ani") {
                 let stem = filename.rsplit('/').next().unwrap_or(filename.as_str());

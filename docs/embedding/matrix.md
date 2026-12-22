@@ -47,6 +47,7 @@ local HTTP server, not a real device or network.
 | credentials redacted in errors / Debug | T `error::tests::redact_url_…`, `access::tests::static_access_…`, `a_renewed_access_rejected_again_is_final` |
 | cancel during connect / read / preparation | T `threads::every_scenario_releases_its_threads`, `stream_responsiveness` |
 | live ICY stream, titles, no seek | T `live_streams_carry_icy_titles_and_cannot_seek`, `http_stream` unit tests |
+| playlist files followed, never for on-demand media | T `a_link_to_a_playlist_plays_the_first_stream_that_works` |
 | HLS/DASH refused with a clear error | T `segmented_delivery_is_refused_with_a_clear_error` |
 | transcode starting mid-media (`timeline_offset`) | T `a_delivery_starting_mid_media_reports_the_media_timeline` |
 | against a real Tesserafin server | — |

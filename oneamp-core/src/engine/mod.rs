@@ -348,7 +348,8 @@ pub enum AudioEvent {
     OutputDeviceUpdated(Option<String>),
     /// An output was opened (load, format change, reopen after a fault).
     OutputChanged(OutputInfo),
-    /// ICY `StreamTitle` of a live stream.
+    /// What a live stream says it plays (ICY `StreamTitle`); empty when it
+    /// doesn't say any more.
     IcyMetadata(String),
     StreamReconnecting {
         attempt: u32,

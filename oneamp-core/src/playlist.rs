@@ -63,6 +63,9 @@ pub struct PlaylistEntry {
     /// stays in the list, and "next" and "previous" pass over it.
     #[serde(skip)]
     pub problem: Option<Problem>,
+    /// The song a station says it plays, as long as it is listened to.
+    #[serde(skip)]
+    pub now_playing: Option<String>,
 }
 
 impl PlaylistEntry {
@@ -78,6 +81,7 @@ impl PlaylistEntry {
             year: None,
             genre: None,
             problem: None,
+            now_playing: None,
         }
     }
 
@@ -141,6 +145,7 @@ impl PlaylistEntry {
             year: None,
             genre: None,
             problem: None,
+            now_playing: None,
         }
     }
 
@@ -213,7 +218,11 @@ fn expand_template(template: &str, entry: &PlaylistEntry) -> String {
 fn render_token(token: &str, entry: &PlaylistEntry) -> String {
     match token {
         "artist" => entry.artist.clone().unwrap_or_default(),
-        "title" => entry.display_name(),
+        "title" => match (&entry.now_playing, &entry.title) {
+            (Some(song), Some(station)) => format!("{song} ({station})"),
+            (Some(song), None) => song.clone(),
+            _ => entry.display_name(),
+        },
         "album" => entry.album.clone().unwrap_or_default(),
         "genre" => entry.genre.clone().unwrap_or_default(),
         "tracknumber" => entry
@@ -810,10 +819,7 @@ impl Playlist {
         &self.entries
     }
 
-    /// Mutable access to the entry slice. Used by ICY metadata
-    /// handling so the live-radio "now playing" title overwrites the
-    /// playlist row's cached title without rebuilding the playlist
-    /// (and losing selection / current-index state).
+    /// Mutable access to the entries, to complete what is known of them.
     pub fn entries_mut(&mut self) -> &mut [PlaylistEntry] {
         &mut self.entries
     }
@@ -1040,6 +1046,7 @@ mod tests {
             year: None,
             genre: None,
             problem: None,
+            now_playing: None,
         }
     }
 
@@ -1062,6 +1069,18 @@ mod tests {
         assert_eq!(e.format_display("{artist} - {title}"), "Band - x");
         let e = entry("http://h/live.mp3", None, None);
         assert_eq!(e.format_display("{artist} - {title}"), "http://h/live.mp3");
+    }
+
+    #[test]
+    fn a_station_is_named_after_the_song_it_plays() {
+        let mut e = entry("http://h/live", Some("Café FM"), None);
+        e.now_playing = Some("Artist - Song".into());
+        assert_eq!(
+            e.format_display("{artist} - {title}"),
+            "Artist - Song (Café FM)"
+        );
+        e.title = None;
+        assert_eq!(e.format_display("{artist} - {title}"), "Artist - Song");
     }
 
     #[test]

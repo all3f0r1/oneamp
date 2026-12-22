@@ -110,8 +110,16 @@ without range support means finite and forward-only. `OnDemand` and
   (`max_retries`, backoff). A server that ignores `Range` still plays,
   forward only, and reports `seek: false`.
 * **Live** (`http_stream::HttpStream`): ICY metadata stripped and
-  published (`IcyMetadata` events); a dropped connection reconnects at
-  the live edge (1, 2, 5, 10 s); never seekable.
+  published (`IcyMetadata` events, empty when the station has no title
+  to give any more), in UTF-8 or Windows-1252; the station's name, genre
+  and bitrate complete the `TrackInfo`; playback starts with 2 s
+  received, or after 2 s; a dropped connection reconnects at the live
+  edge (1, 2, 5, 10 s); never seekable.
+* **Playlist files** (M3U, PLS) that a link leads to: the first stream
+  that works among those listed is played, without the headers of the
+  host's `Access`. Refused with `Unsupported` for `Delivery::OnDemand`
+  and under `RedirectPolicy::Refuse`, so that a file can't send the
+  player to another server.
 * **Cancellation**: `Stop`, a new `Load` or a replaced `SetNext` cancel
   the worker; connects and reads notice within ~50 ms and the command
   returns at once. Ceiling, stated: an abandoned connect thread lives

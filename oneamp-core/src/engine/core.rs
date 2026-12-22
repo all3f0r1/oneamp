@@ -1953,7 +1953,7 @@ impl Core {
         let mut events = Vec::new();
         if let Some(h) = info.icy.as_ref() {
             let title = h.load_full();
-            if !title.is_empty() && title.as_str() != cur.last_icy {
+            if title.as_str() != cur.last_icy {
                 cur.last_icy = title.as_str().to_string();
                 events.push(AudioEvent::IcyMetadata(cur.last_icy.clone()));
             }

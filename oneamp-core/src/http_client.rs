@@ -49,6 +49,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// A response whose body is being read on a pump thread.
 pub(crate) struct Response {
     pub status: u16,
+    /// Where the redirects led.
+    pub url: String,
     headers: Vec<(String, String)>,
     pub body: PumpReader,
 }
@@ -86,7 +88,7 @@ fn origin(url: &str) -> Option<(String, String)> {
 }
 
 /// Resolve a `Location` against the URL that returned it.
-fn resolve(base: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve(base: &str, location: &str) -> Option<String> {
     if location.contains("://") {
         return Some(location.to_string());
     }
@@ -196,7 +198,10 @@ pub(crate) fn get(
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
-            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .map(|(k, v)| {
+                let value = crate::text::decode(v.as_bytes());
+                (k.as_str().to_string(), value.into_owned())
+            })
             .collect();
         if (300..400).contains(&status) && status != 304 {
             let location = headers
@@ -232,6 +237,7 @@ pub(crate) fn get(
         let (_, body) = response.into_parts();
         return Ok(Response {
             status,
+            url,
             headers,
             body: PumpReader::spawn(body.into_reader(), cfg, cancel.clone()),
         });
@@ -259,6 +265,8 @@ pub(crate) struct PumpReader {
     cancel: CancelToken,
     pending: Vec<u8>,
     pos: usize,
+    /// Raised while filling the buffer, for the read that gets there.
+    failure: Option<std::io::Error>,
 }
 
 impl PumpReader {
@@ -277,7 +285,26 @@ impl PumpReader {
             cancel,
             pending: Vec::new(),
             pos: 0,
+            failure: None,
         }
+    }
+
+    /// Wait until `bytes` are at hand, for `patience` at most, and show
+    /// what is: nothing is consumed.
+    pub fn buffer(&mut self, bytes: usize, patience: Duration) -> &[u8] {
+        let deadline = Instant::now() + patience;
+        self.pending.drain(..std::mem::take(&mut self.pos));
+        while self.pending.len() < bytes && self.failure.is_none() && !self.cancel.is_cancelled() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let rx = self.rx.get_mut().unwrap_or_else(|e| e.into_inner());
+            match rx.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(Ok(chunk)) => self.pending.extend(chunk),
+                Ok(Err(e)) => self.failure = Some(e),
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(_) => break,
+            }
+        }
+        &self.pending
     }
 
     fn pump(body: &mut impl Read, tx: &SyncSender<std::io::Result<Vec<u8>>>) {
@@ -308,6 +335,9 @@ impl PumpReader {
 impl Read for PumpReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos == self.pending.len() {
+            if let Some(e) = self.failure.take() {
+                return Err(e);
+            }
             let deadline = Instant::now() + self.idle;
             let chunk = loop {
                 if self.cancel.is_cancelled() {
@@ -386,6 +416,8 @@ mod tests {
     #[test]
     fn pump_reader_passes_bytes_then_eof_and_times_out_when_idle() {
         let mut r = PumpReader::from_reader(&b"hello"[..], Duration::from_secs(5));
+        assert_eq!(r.buffer(2, Duration::from_secs(5)), b"hello");
+        assert_eq!(r.buffer(99, Duration::from_secs(5)), b"hello");
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"hello");

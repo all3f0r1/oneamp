@@ -289,7 +289,7 @@ pub struct Behavior {
     /// Redirect every request to this absolute URL.
     pub redirect_to: Option<String>,
     /// Serve as a live ICY stream with this metaint and title.
-    pub icy: Option<(usize, String)>,
+    pub icy: Option<(usize, Vec<u8>)>,
     /// After this many requests, the resource changes (new ETag, new
     /// bytes).
     pub change_after: Option<usize>,
@@ -433,9 +433,10 @@ fn serve(
     if let Some((metaint, title)) = &b.icy {
         let _ = write!(
             sock,
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nicy-metaint: {metaint}\r\nicy-name: test\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nicy-metaint: {metaint}\r\nicy-br: 192,192\r\nicy-genre: Jazz\r\n"
         );
-        let mut meta = format!("StreamTitle='{title}';").into_bytes();
+        let _ = sock.write_all(b"icy-name: Caf\xe9 FM\r\nConnection: close\r\n\r\n");
+        let mut meta = [b"StreamTitle='", title.as_slice(), b"';"].concat();
         let blocks = meta.len().div_ceil(16);
         meta.resize(blocks * 16, 0);
         for chunk in body.chunks(*metaint) {
