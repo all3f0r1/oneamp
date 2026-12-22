@@ -90,6 +90,9 @@ pub(crate) struct RingReader {
     channels: usize,
     gain: f32,
     smooth: f32,
+    /// The last frame sent was silence: the volume has nothing to glide
+    /// from and applies at once.
+    silent: bool,
     /// The last rendered block was untouched PCM at unity gain.
     pub last_exact: bool,
 }
@@ -137,6 +140,7 @@ pub(crate) fn ring(
             channels: dev_ch_n,
             gain: 1.0,
             smooth: 1.0 - (-1.0 / (VOLUME_SMOOTH_SECS * dev_rate as f32)).exp(),
+            silent: true,
             last_exact: false,
         },
     ))
@@ -341,6 +345,7 @@ impl RingReader {
         self.drop_cleared();
         if self.shared.paused.load(Ordering::Relaxed) {
             out.fill(0.0);
+            self.silent = true;
             self.last_exact = false;
             return 0;
         }
@@ -352,7 +357,7 @@ impl RingReader {
         for frame in out.chunks_mut(self.channels) {
             // Snap once close so unity stays bit-exact.
             self.gain += (target - self.gain) * self.smooth;
-            if (self.gain - target).abs() < 1e-6 {
+            if self.silent || (self.gain - target).abs() < 1e-6 {
                 self.gain = target;
             }
             unity &= self.gain == 1.0;
@@ -374,6 +379,7 @@ impl RingReader {
             } else {
                 starved = true;
             }
+            self.silent = !got;
         }
         if starved && self.shared.armed.load(Ordering::Relaxed) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +457,14 @@ mod tests {
             .position(|x| x == &new[..4])
             .expect("first new frame");
         assert_eq!(&out[at..at + new.len()], &new[..]);
+    }
+
+    #[test]
+    fn playback_starts_at_the_set_volume() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.set_volume(0.1);
+        w.write(&[0.5; 960]);
+        assert_eq!(play(&mut r, 1)[0], 0.05);
     }
 
     /// A full-scale square wave: legal for the chain (every sample is
