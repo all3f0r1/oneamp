@@ -395,12 +395,7 @@ pub fn bindings(profile: KeyProfile) -> Vec<Binding> {
                 C::Action(A::ToggleStopAfterCurrent),
                 "Stop after current",
             ),
-            b(
-                ctrl(Key::W),
-                Global,
-                C::Action(A::ToggleShade),
-                "Window shade",
-            ),
+            b(ctrl(Key::W), Global, C::Action(A::ToggleMini), "Mini mode"),
             b(
                 ctrl(Key::A),
                 Global,
@@ -425,12 +420,7 @@ pub fn bindings(profile: KeyProfile) -> Vec<Binding> {
                 "Stop after current",
             ),
             b(k(Key::R), Global, C::Action(A::CycleRepeat), "Repeat mode"),
-            b(
-                alt(Key::M),
-                Global,
-                C::Action(A::ToggleShade),
-                "Window shade",
-            ),
+            b(alt(Key::M), Global, C::Action(A::ToggleMini), "Mini mode"),
             b(
                 ctrl(Key::T),
                 Global,

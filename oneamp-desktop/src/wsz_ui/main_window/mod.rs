@@ -1,4 +1,5 @@
 mod input;
+mod mini;
 mod paint;
 mod spots;
 
@@ -13,6 +14,10 @@ use oneamp_core::{AudioEngine, AudioEvent, RepeatMode};
 use spots::Spot;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the mini mode shows what was just set.
+const NOTICE: Duration = Duration::from_millis(1200);
 
 /// What the visualizer shows. A click on it goes on to the next one, as in
 /// Winamp.
@@ -60,8 +65,9 @@ pub enum MainWindowAction {
     /// (recursive, depth-capped) to the playlist. Triggered from the
     /// clutterbar Options menu or from `Shift+L` / `Ctrl+Shift+O`.
     OpenFolder,
-    /// Toggle main window shade mode (Windowshade button or double-click title).
-    ToggleShade,
+    /// To the mini mode, in which the main window is its title bar only, and
+    /// back.
+    ToggleMini,
     /// Show the About dialog (clicking the About hot area).
     ShowAbout,
     /// Flip shuffle on/off (Shuffle toggle).
@@ -224,8 +230,11 @@ impl Format {
 
 pub struct WszMainWindow {
     renderer: WszRenderer,
+    mini: bool,
     /// Where the button of the mouse went down, until it comes up.
     pressed: Option<Spot>,
+    /// The same for the right button, in skin pixels.
+    right_pressed: Option<Pos2>,
     position_slider: Slider,
     volume_slider: Slider,
     balance_slider: Slider,
@@ -235,6 +244,9 @@ pub struct WszMainWindow {
     format: Option<Format>,
     visualizer: Visualizer,
     title_scroller: TitleScroller,
+    /// Shown for a moment in place of the time in mini mode, where there is
+    /// no title display.
+    notice: Option<(String, Instant)>,
     /// Last volume and mute, and balance, heard of: a change is announced
     /// in the title display.
     volume: Option<(f32, bool)>,
@@ -267,7 +279,9 @@ impl WszMainWindow {
     pub fn new(skin: Arc<WszSkin>, scale: f32, custom_chrome: bool) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
+            mini: false,
             pressed: None,
+            right_pressed: None,
             position_slider: Slider::position(),
             volume_slider: Slider::volume(),
             balance_slider: Slider::balance(),
@@ -277,6 +291,7 @@ impl WszMainWindow {
             format: None,
             visualizer: Visualizer::default(),
             title_scroller: TitleScroller::new(),
+            notice: None,
             volume: None,
             balance: None,
             visualizer_mode: VisualizerMode::Spectrum,
@@ -300,7 +315,7 @@ impl WszMainWindow {
         &mut self,
         ctx: &Context,
         audio_engine: Option<&AudioEngine>,
-    ) -> Option<MainWindowAction> {
+    ) -> Vec<MainWindowAction> {
         // It stands still during a pause.
         if let Some(engine) = audio_engine
             && self.visualizer_mode != VisualizerMode::Off
@@ -309,7 +324,7 @@ impl WszMainWindow {
             self.visualizer.update(&engine.visuals());
         }
 
-        let size = Vec2::new(275.0, 116.0) * self.renderer.get_scale();
+        let size = self.size() * self.renderer.get_scale();
         egui::Area::new(egui::Id::new("wsz_main_window"))
             .fixed_pos(Pos2::ZERO)
             .order(egui::Order::Middle)
@@ -317,13 +332,35 @@ impl WszMainWindow {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
                 let offset = ui.max_rect().min;
-                let action = self.handle_input(ui, offset);
+                let mut actions = Vec::new();
+                self.handle_input(ui, offset, &mut actions);
                 self.paint(ui, offset, audio_engine.is_none());
-                let picked = self.show_menu(ctx);
+                actions.extend(self.show_menu(ctx));
                 self.render_tips(ui, offset);
-                action.or(picked)
+                actions
             })
             .inner
+    }
+
+    /// In skin pixels.
+    pub fn size(&self) -> Vec2 {
+        Vec2::new(275.0, if self.mini { 14.0 } else { 116.0 })
+    }
+
+    pub fn is_mini(&self) -> bool {
+        self.mini
+    }
+
+    pub fn set_mini(&mut self, mini: bool) {
+        self.mini = mini;
+        self.pressed = None;
+        let at = self.position_slider.value();
+        self.position_slider = if mini {
+            Slider::mini_position()
+        } else {
+            Slider::position()
+        };
+        self.position_slider.follow(at);
     }
 
     /// What the title display shows.
@@ -411,11 +448,14 @@ impl WszMainWindow {
                     self.volume_slider.follow(*volume / oneamp_core::MAX_VOLUME);
                     let now = (*volume, *muted);
                     if self.volume.replace(now).is_some_and(|before| before != now) {
-                        self.title_scroller.show_message(if *muted {
-                            "Mute".to_string()
+                        let percent = format!("{:.0}%", volume * 100.0);
+                        let (message, notice) = if *muted {
+                            ("Mute".to_string(), "Mute".to_string())
                         } else {
-                            format!("Volume: {:.0}%", volume * 100.0)
-                        });
+                            (format!("Volume: {percent}"), percent)
+                        };
+                        self.title_scroller.show_message(message);
+                        self.notice = Some((notice, Instant::now() + NOTICE));
                     }
                 }
                 AudioEvent::BalanceUpdated(balance) => {

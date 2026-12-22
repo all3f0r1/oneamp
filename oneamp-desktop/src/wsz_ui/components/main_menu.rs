@@ -433,7 +433,7 @@ struct Panel<'a> {
 
 /// The screen, seen from `corner`. Only its size is known: of several next to
 /// each other, the first one is taken for the others.
-fn around(corner: Pos2, screen: Vec2) -> Rect {
+pub(crate) fn around(corner: Pos2, screen: Vec2) -> Rect {
     let on_screen = Vec2::new(
         corner.x.rem_euclid(screen.x.max(1.0)),
         corner.y.rem_euclid(screen.y.max(1.0)),
@@ -494,7 +494,7 @@ pub struct MenuContext {
     pub mono_enabled: bool,
     pub loudness_enabled: bool,
     pub track_notifications_enabled: bool,
-    pub shade_mode: bool,
+    pub mini: bool,
     pub eq_visible: bool,
     pub playlist_visible: bool,
     pub detached_windows: bool,
@@ -655,7 +655,7 @@ fn main_menu(ctx: &MenuContext) -> Vec<MenuItem> {
     let display_menu = vec![
         MenuItem::parent("Scale", scale_menu),
         MenuItem::parent("Visualizer", visualizer_menu(ctx)),
-        MenuItem::toggle("Mini mode (shade)", A::ToggleShade, ctx.shade_mode).with_separator(),
+        MenuItem::toggle("Mini mode", A::ToggleMini, ctx.mini).with_separator(),
         MenuItem::toggle("Equalizer", A::ToggleEqualizer, ctx.eq_visible),
         MenuItem::toggle("Playlist", A::TogglePlaylist, ctx.playlist_visible),
         MenuItem::toggle(

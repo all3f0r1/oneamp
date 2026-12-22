@@ -1,6 +1,6 @@
 //! The time of the track, elapsed or remaining.
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Clock {
     /// Seconds.
     pub current: f32,

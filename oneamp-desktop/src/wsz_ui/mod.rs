@@ -4,14 +4,12 @@ pub mod equalizer_window;
 pub mod main_window;
 pub mod playlist_window;
 pub mod renderer;
-pub mod shade_window;
 pub mod skin_theme;
 pub mod texture_cache;
 
 pub use equalizer_window::EqualizerWindow;
 pub use main_window::WszMainWindow;
 pub use playlist_window::PlaylistWindow;
-pub use shade_window::ShadeWindow;
 
 /// Hover hint for a skinned control: the sprites only say "EJECT", "CROP",
 /// "O A I D V", so each window registers one per clickable area.
@@ -54,9 +52,67 @@ pub(crate) fn tip(ui: &egui::Ui, rect: egui::Rect, text: &str) {
         ui.ctx().request_repaint_after_secs(delay - still);
         return;
     }
-    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), r.id, |ui| {
-        ui.label(text);
+    // In mini mode it would cover the whole player.
+    let small = ui.ctx().screen_rect().height() < 60.0;
+    if !(small && floating_tip(ui, text)) {
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), r.id, |ui| {
+            ui.label(text);
+        });
+    }
+}
+
+/// `text` below the pointer, in a window of its own. False when the system
+/// doesn't tell where the player is, as on Wayland.
+fn floating_tip(ui: &egui::Ui, text: &str) -> bool {
+    let (window, pointer, screen) = ui.ctx().input(|i| {
+        let v = i.viewport();
+        (v.inner_rect, i.pointer.latest_pos(), v.monitor_size)
     });
+    let (Some(window), Some(pointer)) = (window, pointer) else {
+        return false;
+    };
+    let frame = egui::Frame::popup(ui.style());
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let size = ui.fonts(|f| f.layout_no_wrap(text.into(), font, ui.visuals().text_color()));
+    let size = size.size() + frame.total_margin().sum() + egui::Vec2::splat(2.0);
+
+    let pointer = window.min + pointer.to_vec2();
+    let room = components::main_menu::around(pointer, screen.unwrap_or(egui::Vec2::INFINITY));
+    // From the pointer: below it, or above at the bottom of the screen.
+    let below = 20.0;
+    let corner = egui::vec2(
+        0.0_f32.min(room.max.x - size.x).max(room.min.x),
+        if below + size.y < room.max.y {
+            below
+        } else {
+            -8.0 - size.y
+        },
+    );
+    ui.ctx().show_viewport_immediate(
+        egui::ViewportId::from_hash_of("oneamp_tip"),
+        egui::ViewportBuilder::default()
+            .with_title("OneAmp hint")
+            .with_position(pointer + corner)
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_active(false)
+            .with_taskbar(false)
+            .with_mouse_passthrough(true)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            .with_window_type(egui::X11WindowType::Notification),
+        |ctx, _| {
+            let hint = egui::Area::new(egui::Id::new("oneamp_tip"));
+            hint.fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+                ui.set_min_size(size);
+                frame.show(ui, |ui| {
+                    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
+                });
+            });
+        },
+    );
+    true
 }
 
 /// The mouse wheel in whole notches. A touchpad gives fractions of them,

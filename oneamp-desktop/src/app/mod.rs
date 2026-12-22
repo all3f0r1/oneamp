@@ -628,12 +628,12 @@ impl OneAmpApp {
         // re-opened sub-windows in one go.
         windows.set_equalizer_visible(config.show_equalizer);
         windows.set_playlist_visible(config.show_playlist);
-        windows.set_shade_mode(config.shade_mode);
         windows.set_detached(config.windows.detached && detached_windows_supported());
         windows.set_subwindow_offsets([
             config.windows.equalizer_offset,
             config.windows.playlist_offset,
         ]);
+        windows.set_mini(config.shade_mode, &cc.egui_ctx);
         if let Some(h) = config.windows.playlist_height {
             windows.set_playlist_height(h);
         }
@@ -1369,7 +1369,7 @@ impl eframe::App for OneAmpApp {
             mono_enabled: self.config.mono_enabled,
             loudness_enabled: self.config.loudness_enabled,
             track_notifications_enabled: self.config.track_notifications_enabled,
-            shade_mode: self.windows.is_shade_mode(),
+            mini: self.windows.is_mini(),
             eq_visible: self.windows.is_equalizer_visible(),
             playlist_visible: self.windows.is_playlist_visible(),
             detached_windows: self.windows.is_detached(),
@@ -1437,7 +1437,7 @@ impl eframe::App for OneAmpApp {
             &self.config.playlist_display_format,
         );
 
-        if let Some(action) = actions.main {
+        for action in actions.main {
             self.handle_main_window_action(action, ctx);
         }
         // Remap any filtered-space index inside the emitted

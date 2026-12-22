@@ -82,8 +82,8 @@ impl OneAmpApp {
             }
             MainWindowAction::OpenFile => self.open_files_replace(),
             MainWindowAction::OpenFolder => self.add_folder(),
-            MainWindowAction::ToggleShade => {
-                self.windows.toggle_shade();
+            MainWindowAction::ToggleMini => {
+                self.windows.set_mini(!self.windows.is_mini(), ctx);
             }
             MainWindowAction::ShowAbout => {
                 // Build-info block: version + git hash (when built from a

@@ -277,9 +277,7 @@ pub struct AppConfig {
     /// survives a restart.
     #[serde(default)]
     pub visualizer_options: crate::wsz_ui::components::visualizer::VisualizerOptions,
-    /// Whether the player was last in shade (compact 14-px) mode. Restored
-    /// at startup so a user who prefers the mini bar keeps it across
-    /// sessions.
+    /// Whether the player was in mini mode. Restored at startup.
     #[serde(default)]
     pub shade_mode: bool,
     /// Whether the equalizer sub-window was open at last close. Restored

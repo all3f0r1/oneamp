@@ -208,9 +208,9 @@ impl OneAmpApp {
                                         }
                                     }
                                 });
-                            let mut shade = self.windows.is_shade_mode();
-                            if ui.checkbox(&mut shade, "Mini mode (window shade)").changed() {
-                                actions.push(A::ToggleShade);
+                            let mut mini = self.windows.is_mini();
+                            if ui.checkbox(&mut mini, "Mini mode").changed() {
+                                actions.push(A::ToggleMini);
                             }
                             if ui.button("Language and welcome screen…").clicked() {
                                 actions.push(A::ShowWelcome);

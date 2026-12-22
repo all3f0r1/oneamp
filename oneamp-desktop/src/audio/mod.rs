@@ -4,8 +4,8 @@
 use oneamp_core::{AudioCommand, AudioEngine, AudioEvent, PlaybackSnapshot};
 use std::sync::Arc;
 
-/// A playback control. Every surface that has them (main window, shade
-/// bar, playlist, keyboard, tray, menu bar, media keys) emits these, and
+/// A playback control. Every surface that has them (main window,
+/// playlist, keyboard, tray, menu bar, media keys) emits these, and
 /// `OneAmpApp::transport` carries them out, so they all mean the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {

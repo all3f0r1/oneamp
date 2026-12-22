@@ -5,12 +5,21 @@ use super::spots::Spot;
 use super::{PlayState, WszMainWindow};
 use crate::wsz_ui::components::{Slider, bitmap_font};
 use crate::wsz_ui::renderer::Part;
-use egui::{Pos2, Ui};
+use egui::{Pos2, Rect, Ui};
 use oneamp_core::wsz::skin::SkinComponent as Sheet;
 
 impl WszMainWindow {
     /// `no_audio`: there is nothing to play with.
     pub(super) fn paint(&mut self, ui: &mut Ui, offset: Pos2, no_audio: bool) {
+        if self.mini {
+            self.paint_mini(ui, offset);
+        } else {
+            self.paint_full(ui, offset, no_audio);
+        }
+        self.paint_spots(ui, offset);
+    }
+
+    fn paint_full(&mut self, ui: &mut Ui, offset: Pos2, no_audio: bool) {
         self.draw(ui, offset, Sheet::Main, &[((0, 0, 275, 116), (0, 0))]);
         if self.custom_chrome {
             // Bright while the window has the focus, and another pair of
@@ -29,7 +38,7 @@ impl WszMainWindow {
             );
         }
         self.draw(ui, offset, Sheet::TitleBar, &[((304, 0, 8, 43), (10, 22))]);
-        self.paint_visualizer(ui, offset);
+        self.paint_visualizer(ui, offset, (24, 43), (76, 16));
         self.paint_play_state(ui, offset);
         self.paint_format(ui, offset);
         if self.play_state != PlayState::Stopped {
@@ -37,23 +46,34 @@ impl WszMainWindow {
         }
         self.title_scroller.render(&mut self.renderer, ui, offset);
         self.paint_sliders(ui, offset);
-        self.paint_spots(ui, offset);
     }
 
-    fn draw(&mut self, ui: &Ui, offset: Pos2, sheet: Sheet, parts: &[(Part, (u32, u32))]) {
+    pub(super) fn draw(
+        &mut self,
+        ui: &Ui,
+        offset: Pos2,
+        sheet: Sheet,
+        parts: &[(Part, (u32, u32))],
+    ) {
         self.renderer.draw(ui, offset, &sheet, parts);
     }
 
     /// Nothing while stopped: the background shows through.
-    fn paint_visualizer(&mut self, ui: &mut Ui, offset: Pos2) {
+    pub(super) fn paint_visualizer(
+        &self,
+        ui: &Ui,
+        offset: Pos2,
+        (x, y): (u32, u32),
+        size: (u32, u32),
+    ) {
         if self.play_state == PlayState::Stopped {
             return;
         }
         self.visualizer.paint(
             ui,
             self.visualizer_mode,
-            self.renderer.skin_to_screen(24, 43, offset),
-            (76, 16),
+            self.renderer.skin_to_screen(x, y, offset),
+            size,
             self.renderer.get_scale(),
             &self.renderer.get_skin().vis_colors,
         );
@@ -169,12 +189,12 @@ impl WszMainWindow {
 
     fn paint_spots(&mut self, ui: &mut Ui, offset: Pos2) {
         let held = self.held_spot(ui, offset);
-        for spot in Spot::ALL {
-            if spot.is_in_title_bar() && !self.custom_chrome {
-                continue;
-            }
-            if let Some((sheet, part)) = spot.sprite(held == Some(spot), self.is_on(spot)) {
-                self.draw(ui, offset, sheet, &[(part, spot.corner())]);
+        let shown: Vec<(Spot, Rect)> = self.spots().collect();
+        for (spot, place) in shown {
+            let sprite = spot.sprite(self.mini, held == Some(spot), self.is_on(spot));
+            if let Some((sheet, part)) = sprite {
+                let corner = (place.min.x as u32, place.min.y as u32);
+                self.draw(ui, offset, sheet, &[(part, corner)]);
             }
         }
     }

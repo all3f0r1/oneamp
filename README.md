@@ -48,7 +48,8 @@ So: build the thing.
     - *Spectrum* — 19 half-octave bars from 30 Hz to 18 kHz, whatever the sample rate. Each shows the power in its band, both channels together, over 60 dB: a tone reads its real level, and music, close to pink noise, fills the display evenly. Bars rise at once and fall slowly, with a mark hanging above them.
     - *Oscilloscope* — 13 ms, starting where the wave rises through zero so that a steady tone stands still, with the highest and lowest value of every column so that nothing fast is lost. Lines, dots or solid.
     - *Level meter* — left above right: the level of the last 300 ms over 40 dB, and a mark on the peaks.
-- **Custom chrome** — no OS title bar fighting the skin. Pixel-perfect drag, double-click to shade, the whole bit.
+- **Custom chrome** — no OS title bar fighting the skin, and a window you can drag by anything that isn't a button.
+- **Mini mode** — double-click the title bar and the player folds into it, with its own small displays, buttons and seek bar from the skin. Equalizer and playlist fold away with it and come back afterwards; the mouse wheel still sets the volume.
 - **Update check** — a one-shot background ping to the GitHub Releases API at startup, surfaced as a single desktop notification when a newer version ships. No download, no auto-install, no network call after the first second of launch.
 - **Distribution** — every tag produces a tarball, a `.deb`, an `.rpm`, a Flatpak bundle, a Snap, a Windows MSI + portable ZIP, and a macOS universal DMG. Arch users build from source via the [`PKGBUILD`](packaging/arch/PKGBUILD).
 
@@ -131,7 +132,7 @@ transport, letters jump in the playlist) is in *Preferences › Shortcuts*.
 | `Ctrl+F` | Filter the playlist |
 | `Ctrl+Z` | Undo playlist change |
 | `Alt+E` / `Alt+G` | Show / hide playlist / equalizer |
-| `Ctrl+W` | Window shade |
+| `Ctrl+W` | Mini mode |
 | `Ctrl+A` | Always on top |
 | `Ctrl+T` | Elapsed / remaining time |
 | `Ctrl+D` | Double size |

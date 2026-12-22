@@ -45,6 +45,16 @@ impl TitleScroller {
         }
     }
 
+    /// Where it is in the main window, in skin pixels.
+    pub fn display() -> Rect {
+        let (left, (top, bottom)) = (POSITION.0 as f32, DISPLAY);
+        Rect::from_x_y_ranges(left..=left + WIDTH, top as f32..=bottom as f32)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Show `message` in place of the title for a moment.
     pub fn show_message(&mut self, message: String) {
         self.message = Some((message, Instant::now() + MESSAGE));
@@ -58,7 +68,8 @@ impl TitleScroller {
         let scale = renderer.get_scale();
         let corner = |x: f32, y: u32| offset + vec2(x * scale, y as f32 * scale);
         let (x, y) = (POSITION.0 as f32, POSITION.1);
-        let display = Rect::from_min_max(corner(x, DISPLAY.0), corner(x + WIDTH, DISPLAY.1));
+        let display = Self::display() * scale;
+        let display = display.translate(offset.to_vec2());
         ui.scope(|ui| {
             ui.set_clip_rect(display.intersect(ui.clip_rect()));
             let text = self.message.as_ref().map_or(&self.text, |(m, _)| m);

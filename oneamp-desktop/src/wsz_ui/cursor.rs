@@ -13,10 +13,7 @@
 //! The cache also keeps the Arcs alive for the lifetime of the skin —
 //! `clear()` drops them when the skin changes.
 //!
-//! The hot-area picker (`pick_kind`) keeps the layout knowledge in one
-//! place rather than threading per-cursor decisions through every window.
-//! It's a coarse approximation: the bounding rects are pulled from
-//! `WSZ_FORMAT.md` and don't account for skin-specific region masks.
+//! Which area is where: `WszWindowCoordinator::hot_area`.
 
 use egui::{Context, CursorIcon, CustomCursorImage};
 use oneamp_core::wsz::cursor::{CursorImage, CursorKind};
@@ -50,6 +47,12 @@ pub enum HotArea {
     VolBar,
     /// Balance slider hot area.
     VolBal,
+    /// The mini mode: these buttons and its seek bar, and anywhere else.
+    MiniMin,
+    MiniClose,
+    MiniWinBut,
+    MiniPosBar,
+    MiniNormal,
     /// Equalizer window: title bar.
     EqTitle,
     /// Equalizer window: any of the 11 vertical sliders.
@@ -87,6 +90,23 @@ impl HotArea {
             HotArea::PosBar => &[CursorKind::PosBar, CursorKind::Normal],
             HotArea::VolBar => &[CursorKind::VolBar, CursorKind::Normal],
             HotArea::VolBal => &[CursorKind::VolBal, CursorKind::Normal],
+            HotArea::MiniMin => &[CursorKind::WsMin, CursorKind::WsNormal, CursorKind::Normal],
+            HotArea::MiniClose => &[
+                CursorKind::WsClose,
+                CursorKind::WsNormal,
+                CursorKind::Normal,
+            ],
+            HotArea::MiniWinBut => &[
+                CursorKind::WsWinBut,
+                CursorKind::WsNormal,
+                CursorKind::Normal,
+            ],
+            HotArea::MiniPosBar => &[
+                CursorKind::WsPosBar,
+                CursorKind::WsNormal,
+                CursorKind::Normal,
+            ],
+            HotArea::MiniNormal => &[CursorKind::WsNormal, CursorKind::Normal],
             HotArea::EqTitle => &[
                 CursorKind::EqTitle,
                 CursorKind::EqNormal,

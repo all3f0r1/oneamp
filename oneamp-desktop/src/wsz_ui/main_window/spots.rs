@@ -1,5 +1,5 @@
-//! What can be clicked in the main window, except the sliders: where it is
-//! and how the skin draws it.
+//! What can be clicked in the main window, except the sliders: where it is,
+//! in full and in mini mode, and how the skin draws it.
 
 use crate::wsz_ui::renderer::Part;
 use egui::{Pos2, Rect, Vec2};
@@ -38,7 +38,7 @@ pub enum Spot {
 use Spot::*;
 
 impl Spot {
-    pub const ALL: [Spot; 21] = [
+    const ALL: [Spot; 21] = [
         Menu,
         Minimize,
         Mini,
@@ -62,13 +62,24 @@ impl Spot {
         About,
     ];
 
-    /// Left, top, width and height, in skin pixels.
-    fn place(self) -> Part {
-        match self {
+    /// Left, top, width and height, in skin pixels. The mini mode does
+    /// without some.
+    fn place(self, mini: bool) -> Option<Part> {
+        Some(match self {
             Menu => (6, 3, 9, 9),
             Minimize => (244, 3, 9, 9),
             Mini => (254, 3, 9, 9),
             Close => (264, 3, 9, 9),
+            // The signs of these buttons are a part of the strip.
+            Previous if mini => (168, 2, 8, 10),
+            Play if mini => (176, 2, 10, 10),
+            Pause if mini => (186, 2, 9, 10),
+            Stop if mini => (195, 2, 10, 10),
+            Next if mini => (205, 2, 9, 10),
+            Eject if mini => (214, 2, 11, 10),
+            Visualizer if mini => (78, 3, 40, 9),
+            Time if mini => (125, 3, 33, 9),
+            _ if mini => return None,
             Options => (10, 25, 8, 8),
             OnTop => (10, 33, 8, 7),
             DoubleSize => (10, 47, 8, 8),
@@ -86,19 +97,17 @@ impl Spot {
             Visualizer => (24, 43, 76, 16),
             Time => (36, 26, 63, 13),
             About => (253, 91, 13, 15),
-        }
+        })
     }
 
-    /// In skin pixels.
-    pub fn rect(self) -> Rect {
-        let (x, y, w, h) = self.place();
-        Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(w as f32, h as f32))
-    }
-
-    /// The upper left corner, in skin pixels.
-    pub fn corner(self) -> (u32, u32) {
-        let (x, y, ..) = self.place();
-        (x, y)
+    /// What there is in this mode, and where, in skin pixels.
+    pub fn shown(mini: bool) -> impl Iterator<Item = (Spot, Rect)> {
+        Self::ALL.into_iter().filter_map(move |spot| {
+            let (x, y, w, h) = spot.place(mini)?;
+            let corner = Pos2::new(x as f32, y as f32);
+            let rect = Rect::from_min_size(corner, Vec2::new(w as f32, h as f32));
+            Some((spot, rect))
+        })
     }
 
     /// Part of the title bar, which a window with borders of the system
@@ -113,9 +122,9 @@ impl Spot {
 
     /// How the skin draws it, pressed or not and with what it switches on or
     /// off; `None` when the background shows it already.
-    pub fn sprite(self, pressed: bool, on: bool) -> Option<(SkinComponent, Part)> {
+    pub fn sprite(self, mini: bool, pressed: bool, on: bool) -> Option<(SkinComponent, Part)> {
         use SkinComponent::{CButtons, Shufrep, TitleBar};
-        let (_, y, w, h) = self.place();
+        let (_, y, w, h) = self.place(mini)?;
         let down = |by: u32| if pressed { by } else { 0 };
         // Four rows: off, off and pressed, on, on and pressed.
         let row = if on { 30 } else { 0 } + down(15);
@@ -123,7 +132,8 @@ impl Spot {
             Menu => (TitleBar, 0, down(9)),
             Minimize => (TitleBar, 9, down(9)),
             Close => (TitleBar, 18, down(9)),
-            Mini => (TitleBar, down(9), 18),
+            Mini => (TitleBar, down(9), if mini { 27 } else { 18 }),
+            _ if mini => return None,
             // A strip for each letter, in which it is lit.
             Options | OnTop | DoubleSize | VisualizerMenu if !(pressed || on) => return None,
             Options => (TitleBar, 304, y + 22),
@@ -146,10 +156,11 @@ impl Spot {
     }
 
     /// Hover hint (see `wsz_ui::tip`).
-    pub fn tip(self) -> &'static str {
+    pub fn tip(self, mini: bool) -> &'static str {
         match self {
             Menu | Options => "Main menu",
             Minimize => "Minimize",
+            Mini if mini => "Leave the mini mode",
             Mini => "Mini mode",
             Close => "Close",
             OnTop => "Always on top",
@@ -179,11 +190,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spots_do_not_overlap() {
-        for (i, a) in Spot::ALL.iter().enumerate() {
-            for b in &Spot::ALL[i + 1..] {
-                let both = a.rect().intersect(b.rect());
-                assert!(!both.is_positive(), "{a:?} and {b:?}");
+    fn spots_have_a_place_of_their_own() {
+        for (mini, height) in [(false, 116.0), (true, 14.0)] {
+            let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(275.0, height));
+            let shown: Vec<_> = Spot::shown(mini).collect();
+            for (i, (a, place)) in shown.iter().enumerate() {
+                assert!(window.contains_rect(*place), "{a:?}");
+                for (b, other) in &shown[i + 1..] {
+                    assert!(!place.intersect(*other).is_positive(), "{a:?} and {b:?}");
+                }
             }
         }
     }
@@ -193,8 +208,9 @@ mod tests {
     #[test]
     fn sprites_are_on_their_sheets() {
         for spot in Spot::ALL {
-            for (pressed, on) in [(false, false), (true, false), (false, true), (true, true)] {
-                let Some((sheet, (x, y, w, h))) = spot.sprite(pressed, on) else {
+            for bits in 0..8 {
+                let sprite = spot.sprite(bits & 1 > 0, bits & 2 > 0, bits & 4 > 0);
+                let Some((sheet, (x, y, w, h))) = sprite else {
                     continue;
                 };
                 let (width, height) = match sheet {

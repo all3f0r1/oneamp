@@ -43,6 +43,11 @@ impl Slider {
         Self::new((16, 72), (248, 10), 29, |value| value)
     }
 
+    /// The one of the mini mode.
+    pub fn mini_position() -> Self {
+        Self::new((226, 4), (17, 7), 3, |value| value)
+    }
+
     pub fn volume() -> Self {
         Self::new((107, 57), (68, 13), 14, |value| {
             let percent = (value * LOUDEST).round();

@@ -89,9 +89,8 @@ impl OneAmpApp {
         c.always_on_top = self.always_on_top;
         c.recent_files = self.recent.clone();
         c.user_scale = self.user_scale;
-        c.shade_mode = self.windows.is_shade_mode();
-        c.show_equalizer = self.windows.is_equalizer_visible();
-        c.show_playlist = self.windows.is_playlist_visible();
+        c.shade_mode = self.windows.is_mini();
+        [c.show_equalizer, c.show_playlist] = self.windows.open_windows();
         c.windows = self.live_window_layout();
         c.visualizer_mode = visualizer_to_config(self.windows.main_window_mut().visualizer_mode());
         c.show_remaining = self.windows.main_window_mut().show_remaining();
