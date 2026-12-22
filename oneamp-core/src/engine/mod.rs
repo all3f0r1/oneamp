@@ -122,11 +122,6 @@ pub enum AudioCommand {
     /// before it is heard; a `SetNext` arriving after that applies to the
     /// media after the committed one.
     SetNext(Option<MediaDescriptor>),
-    /// Legacy navigation: stops and asks the host for the next media
-    /// ([`AudioEvent::RequestNext`]).
-    Next,
-    /// Legacy navigation: stops and emits [`AudioEvent::RequestPrevious`].
-    Previous,
     SetVolume(f32),
     SetBalance(f32),
     SetMute(bool),
@@ -316,11 +311,8 @@ pub enum AudioEvent {
     Stopped,
     /// Playing, but waiting for data.
     Buffering,
-    /// The last media ended and nothing follows.
+    /// The media ended and nothing was set to follow it.
     Finished,
-    /// Legacy: nothing was queued at the end with Repeat All, or `Next`.
-    RequestNext,
-    RequestPrevious,
     /// Audible position (merged: only the latest is queued).
     Position {
         position: Duration,

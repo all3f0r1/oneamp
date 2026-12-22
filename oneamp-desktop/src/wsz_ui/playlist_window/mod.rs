@@ -3,10 +3,11 @@ mod paint;
 
 use super::renderer::WszRenderer;
 use crate::app::WSZ_PLEDIT_FONT_FAMILY;
+use crate::audio::Transport;
 use egui::{Color32, Context, Pos2, Rect, Vec2};
+use oneamp_core::AudioEvent;
 use oneamp_core::PlaylistEntry;
 use oneamp_core::wsz::skin::WszSkin;
-use oneamp_core::{AudioEngine, AudioEvent};
 
 /// Pick the FontId for playlist text. When the skin shipped a TTF in its
 /// archive (registered as `WSZ_PLEDIT_FONT_FAMILY` at load time, see
@@ -44,10 +45,7 @@ pub enum PlaylistAction {
     /// Mini-transport eject: Winamp's "Play file" (replace + play),
     /// same as the main window's eject.
     OpenFile,
-    /// Mini-transport play: Winamp `X` semantics (start / resume / restart).
-    TransportPlay,
-    /// Mini-transport pause: toggles pause, no-op when stopped.
-    TransportPause,
+    Transport(Transport),
     /// User picked "Add URL…" from a menu (clutterbar or playlist
     /// context menu). The app spawns a small dialog that asks for an
     /// HTTP(S) URL and either appends the stream to the playlist or
@@ -231,66 +229,49 @@ pub(super) const PARENTS: [ParentSpec; 5] = [
 ];
 
 /// Mini-transport buttons in the bottom-right control bar.
-#[derive(Debug, Clone, Copy)]
 pub(super) struct MiniTransport {
     pub(super) skin_x: u32,
     pub(super) w: u32,
-    pub(super) cmd: MiniCommand,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum MiniCommand {
-    Previous,
-    Play,
-    Pause,
-    Stop,
-    Next,
-    Open,
-}
-
-impl MiniCommand {
-    pub(super) fn tip(self) -> &'static str {
-        match self {
-            Self::Previous => "Previous track",
-            Self::Play => "Play",
-            Self::Pause => "Pause",
-            Self::Stop => "Stop",
-            Self::Next => "Next track",
-            Self::Open => "Open files (replaces the playlist)",
-        }
-    }
+    pub(super) action: PlaylistAction,
+    pub(super) tip: &'static str,
 }
 
 pub(super) const MINI_TRANSPORT: [MiniTransport; 6] = [
     MiniTransport {
         skin_x: 132,
         w: 7,
-        cmd: MiniCommand::Previous,
+        action: PlaylistAction::Transport(Transport::Previous),
+        tip: "Previous track",
     },
     MiniTransport {
         skin_x: 140,
         w: 8,
-        cmd: MiniCommand::Play,
+        action: PlaylistAction::Transport(Transport::Play),
+        tip: "Play",
     },
     MiniTransport {
         skin_x: 149,
         w: 9,
-        cmd: MiniCommand::Pause,
+        action: PlaylistAction::Transport(Transport::Pause),
+        tip: "Pause",
     },
     MiniTransport {
         skin_x: 159,
         w: 9,
-        cmd: MiniCommand::Stop,
+        action: PlaylistAction::Transport(Transport::Stop),
+        tip: "Stop",
     },
     MiniTransport {
         skin_x: 169,
         w: 7,
-        cmd: MiniCommand::Next,
+        action: PlaylistAction::Transport(Transport::Next),
+        tip: "Next track",
     },
     MiniTransport {
         skin_x: 177,
         w: 9,
-        cmd: MiniCommand::Open,
+        action: PlaylistAction::OpenFile,
+        tip: "Open files (replaces the playlist)",
     },
 ];
 
@@ -441,7 +422,6 @@ impl PlaylistWindow {
         &mut self,
         ctx: &Context,
         dock_y_skin: u32,
-        audio_engine: Option<&AudioEngine>,
         entries: &[PlaylistEntry],
         current_index: Option<usize>,
         selected: &std::collections::BTreeSet<usize>,
@@ -507,7 +487,7 @@ impl PlaylistWindow {
                 self.render_mini_time(ui, offset, entries, selected);
                 self.render_submenu(ui, offset);
 
-                let btn_action = self.handle_input(ui, offset, audio_engine, entries.len());
+                let btn_action = self.handle_input(ui, offset, entries.len());
                 self.render_tips(ui, offset);
                 if btn_action != PlaylistAction::None {
                     action = btn_action;

@@ -1,8 +1,8 @@
-use super::components::buttons::WinampButton;
 use super::components::display::DigitalDisplay;
 use super::components::sliders::VolumeSlider;
 use super::main_window::MainWindowAction;
 use super::renderer::WszRenderer;
+use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
 use oneamp_core::wsz::skin::{SkinComponent, WszSkin};
 use oneamp_core::{AudioCommand, AudioEngine, AudioEvent};
@@ -208,41 +208,41 @@ impl ShadeWindow {
                             offset + Vec2::new(80.0 * scale, 2.0 * scale),
                             Vec2::new(12.0 * scale, 10.0 * scale),
                         ),
-                        WinampButton::Previous,
+                        Transport::Previous,
                     ),
                     (
                         egui::Rect::from_min_size(
                             offset + Vec2::new(95.0 * scale, 2.0 * scale),
                             Vec2::new(12.0 * scale, 10.0 * scale),
                         ),
-                        WinampButton::Play,
+                        Transport::Play,
                     ),
                     (
                         egui::Rect::from_min_size(
                             offset + Vec2::new(110.0 * scale, 2.0 * scale),
                             Vec2::new(12.0 * scale, 10.0 * scale),
                         ),
-                        WinampButton::Pause,
+                        Transport::Pause,
                     ),
                     (
                         egui::Rect::from_min_size(
                             offset + Vec2::new(125.0 * scale, 2.0 * scale),
                             Vec2::new(12.0 * scale, 10.0 * scale),
                         ),
-                        WinampButton::Stop,
+                        Transport::Stop,
                     ),
                     (
                         egui::Rect::from_min_size(
                             offset + Vec2::new(140.0 * scale, 2.0 * scale),
                             Vec2::new(12.0 * scale, 10.0 * scale),
                         ),
-                        WinampButton::Next,
+                        Transport::Next,
                     ),
                 ];
 
                 for (rect, button) in button_rects.iter() {
                     if rect.contains(mouse_pos) {
-                        self.handle_button_click(*button, audio_engine);
+                        self.pending_action = Some(MainWindowAction::Transport(*button));
                         break;
                     }
                 }
@@ -278,24 +278,6 @@ impl ShadeWindow {
             }
 
             self.mouse_pressed = is_pressed;
-        }
-    }
-
-    fn handle_button_click(&mut self, button: WinampButton, audio_engine: Option<&AudioEngine>) {
-        match button {
-            WinampButton::Play => self.pending_action = Some(MainWindowAction::TransportPlay),
-            WinampButton::Pause => self.pending_action = Some(MainWindowAction::TransportPause),
-            _ => {
-                let Some(engine) = audio_engine else {
-                    return;
-                };
-                let _ = match button {
-                    WinampButton::Stop => engine.send_command(AudioCommand::Stop),
-                    WinampButton::Next => engine.send_command(AudioCommand::Next),
-                    WinampButton::Previous => engine.send_command(AudioCommand::Previous),
-                    _ => Ok(()),
-                };
-            }
         }
     }
 

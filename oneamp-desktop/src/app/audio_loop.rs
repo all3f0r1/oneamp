@@ -7,6 +7,7 @@
 //! lines of UI dispatch.
 
 use super::{OneAmpApp, PlaybackState, track_path};
+use crate::audio::Transport;
 use oneamp_core::{AudioCommand, MediaDescriptor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -100,24 +101,41 @@ impl OneAmpApp {
             .filter(|&saved| saved >= crate::resume_store::RESUME_MIN_OFFSET_SECS)
     }
 
-    /// Smart Play/Pause that mirrors the Space-key semantics in
-    /// `handle_keyboard`: toggle if playing or paused, start the
-    /// current playlist entry if stopped. Shared between the keyboard
-    /// shortcut, the macOS menu bar's `Play / Pause` item and the
-    /// tray icon so they never disagree about what "Play" means now.
-    pub(super) fn toggle_playback(&mut self) {
-        match self.state.playback {
-            PlaybackState::Playing => {
-                self.audio.send_command(AudioCommand::Pause);
-                self.state.playback = PlaybackState::Paused;
-            }
-            PlaybackState::Paused => {
+    /// Carry out a playback control, whichever surface it comes from.
+    pub(super) fn transport(&mut self, control: Transport) {
+        use PlaybackState::{Paused, Playing, Stopped};
+        use Transport as T;
+        match (control, self.state.playback) {
+            (T::Play | T::Pause | T::Toggle | T::MediaPlay, Paused) => {
                 self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
+                self.state.playback = Playing;
             }
-            PlaybackState::Stopped => {
-                let current = self.playlist.start_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
+            (T::Pause | T::Toggle | T::MediaPause, Playing) => {
+                self.audio.send_command(AudioCommand::Pause);
+                self.state.playback = Paused;
+            }
+            (T::Play, Playing | Stopped) | (T::Toggle | T::MediaPlay, Stopped) => {
+                let entry = self.playlist.start_entry().map(|e| e.path.clone());
+                if let Some(path) = entry {
+                    self.play_audio_path(path);
+                }
+            }
+            (T::MediaPlay, Playing) | (T::Pause, Stopped) | (T::MediaPause, Paused | Stopped) => {}
+            (T::Stop, _) => {
+                self.audio.send_command(AudioCommand::Stop);
+                self.state.stop();
+                // Playback ends now, not at the end of this track.
+                self.stop_after_current = false;
+            }
+            (T::Next, _) => {
+                let next = self.playlist.next_entry().map(|e| e.path.clone());
+                if let Some(path) = next {
+                    self.play_audio_path(path);
+                }
+            }
+            (T::Previous, _) => {
+                let previous = self.playlist.previous_entry().map(|e| e.path.clone());
+                if let Some(path) = previous {
                     self.play_audio_path(path);
                 }
             }
@@ -128,68 +146,6 @@ impl OneAmpApp {
     /// playback ends with it.
     fn repeat_off_at_end(&self) -> bool {
         matches!(self.state.repeat_mode, oneamp_core::RepeatMode::Off) && self.playlist.at_end()
-    }
-
-    /// "Play" from the OS media bus (media keys, MPRIS, lock screen):
-    /// resume when paused, start the current entry when stopped, and
-    /// leave a playing track alone — unlike Winamp's `X`, a media-key
-    /// Play must never restart the song.
-    pub(super) fn media_play(&mut self) {
-        if !matches!(self.state.playback, PlaybackState::Playing) {
-            self.toggle_playback();
-        }
-    }
-
-    /// Winamp's `X` ("play") semantics: start the current entry when
-    /// stopped, resume when paused, and **restart from the top** when
-    /// already playing — matching the muscle memory of every classic
-    /// Winamp user, for whom `X` is a hard "play this from the
-    /// beginning". Distinct from `Space`/`C`, which only toggle.
-    pub(super) fn transport_play(&mut self) {
-        match self.state.playback {
-            PlaybackState::Paused => {
-                self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
-            }
-            // Playing → restart, Stopped → start: both funnel through
-            // play_audio_path on the current entry, which (re)issues a
-            // fresh Play from position zero.
-            PlaybackState::Playing | PlaybackState::Stopped => {
-                let current = self.playlist.start_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
-                    self.play_audio_path(path);
-                }
-            }
-        }
-    }
-
-    /// Winamp's `C` ("pause") semantics: toggle pause when playing or
-    /// paused, no-op when stopped. Shares the pause/resume edges with
-    /// `toggle_playback` but, unlike it, never *starts* a stopped track
-    /// — pressing pause on a silent player should stay silent.
-    pub(super) fn transport_pause(&mut self) {
-        match self.state.playback {
-            PlaybackState::Playing => {
-                self.audio.send_command(AudioCommand::Pause);
-                self.state.playback = PlaybackState::Paused;
-            }
-            PlaybackState::Paused => {
-                self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
-            }
-            PlaybackState::Stopped => {}
-        }
-    }
-
-    /// Stop playback now and clear any armed "stop after current".
-    /// Shared by the `V` transport hotkey and the bare-`S` shortcut so
-    /// they can't drift apart.
-    pub(super) fn transport_stop(&mut self) {
-        self.audio.send_command(AudioCommand::Stop);
-        self.state.stop();
-        // An explicit Stop trumps any armed "stop after current" — the
-        // user wants playback ended *now*, not at the end of this track.
-        self.stop_after_current = false;
     }
 
     /// Arm/disarm "stop after current". The engine gets the flag too so
@@ -214,9 +170,9 @@ impl OneAmpApp {
         while let Some(event) = self.audio.try_recv_event() {
             // Mirror every audio-side state change onto the MPRIS bus so
             // the desktop's media widget tracks the player. This runs
-            // before the local match because `RequestNext` / `Finished`
-            // re-enter `play_audio_path` which would otherwise update
-            // metadata before MPRIS knew the old track ended.
+            // before the local match because `Finished` re-enters
+            // `play_audio_path`, which would otherwise update metadata
+            // before MPRIS knew the old track ended.
             if let Some(mpris) = self.mpris.as_mut() {
                 mpris.sync_audio_event(&event);
             }
@@ -226,18 +182,6 @@ impl OneAmpApp {
                     // replaced load, not something to tell the user.
                     if error.category != oneamp_core::ErrorCategory::Cancelled {
                         crate::dialog_util::show_error(&error.message);
-                    }
-                }
-                oneamp_core::AudioEvent::RequestNext => {
-                    let next = self.playlist.next_entry().map(|e| e.path.clone());
-                    if let Some(path) = next {
-                        self.play_audio_path(path);
-                    }
-                }
-                oneamp_core::AudioEvent::RequestPrevious => {
-                    let prev = self.playlist.previous_entry().map(|e| e.path.clone());
-                    if let Some(path) = prev {
-                        self.play_audio_path(path);
                     }
                 }
                 oneamp_core::AudioEvent::Finished => {
@@ -261,9 +205,9 @@ impl OneAmpApp {
                             std::time::Duration::from_millis(2000),
                         );
                     } else {
-                        // Track ended without repeat — auto-advance through
-                        // the playlist, but don't wrap: Repeat off stops
-                        // after the last track, which stays current.
+                        // Nothing was joined to the track: go on through
+                        // the playlist here. Repeat off stops after the
+                        // last track, which stays current.
                         let next = if self.repeat_off_at_end() {
                             None
                         } else {
@@ -292,9 +236,8 @@ impl OneAmpApp {
                 oneamp_core::AudioEvent::TrackLoaded { track, .. } => {
                     let path = track_path(track);
                     // A gapless/crossfade transition to the track we told
-                    // the engine comes next: advance the playlist to match
-                    // (the engine switched without going through
-                    // RequestNext). Otherwise just clear the marker.
+                    // the engine comes next: advance the playlist to match.
+                    // Otherwise just clear the marker.
                     if let Some(pending) = self.pending_next_path.take()
                         && pending == path
                     {

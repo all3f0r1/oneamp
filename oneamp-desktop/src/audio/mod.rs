@@ -10,6 +10,27 @@ use oneamp_core::{
 };
 use std::sync::Arc;
 
+/// A playback control. Every surface that has them (main window, shade
+/// bar, playlist, keyboard, tray, menu bar, media keys) emits these, and
+/// `OneAmpApp::transport` carries them out, so they all mean the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Winamp's `X`: start when stopped, resume when paused, back to the
+    /// beginning when already playing.
+    Play,
+    /// Winamp's `C`: pause or resume; a stopped player stays silent.
+    Pause,
+    /// Space: pause or resume, or start when stopped.
+    Toggle,
+    /// A media key's Play. Unlike `Play` it never restarts the track.
+    MediaPlay,
+    /// A media key's Pause. Unlike `Pause` it never resumes.
+    MediaPause,
+    Stop,
+    Next,
+    Previous,
+}
+
 pub struct AudioController {
     engine: Option<AudioEngine>,
     /// Empty-Vec snapshot returned by `get_spectrum_data` when the

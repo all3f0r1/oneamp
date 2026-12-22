@@ -594,7 +594,7 @@ impl PlaylistWindow {
                 bar_y + MINI_TRANSPORT_Y,
                 mt.w,
                 MINI_TRANSPORT_H,
-                mt.cmd.tip(),
+                mt.tip,
             );
         }
         tip(

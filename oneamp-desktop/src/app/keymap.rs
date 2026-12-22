@@ -4,6 +4,7 @@
 //! shortcut does exactly what the matching menu entry does. The F1
 //! cheat-sheet is generated from this table.
 
+use crate::audio::Transport as T;
 use crate::windows::MainWindowAction as A;
 use egui::Key;
 use serde::{Deserialize, Serialize};
@@ -29,12 +30,6 @@ pub enum Scope {
 #[derive(Debug, Clone)]
 pub enum Command {
     Action(A),
-    Prev,
-    Play,
-    Pause,
-    PlayPause,
-    Stop,
-    Next,
     VolumeUp { fine: bool },
     VolumeDown { fine: bool },
     SeekForward { long: bool },
@@ -103,6 +98,10 @@ const fn ctrl_shift(key: Key) -> Chord {
     }
 }
 
+const fn t(transport: T) -> Command {
+    Command::Action(A::Transport(transport))
+}
+
 pub struct Binding {
     pub chord: Chord,
     pub scope: Scope,
@@ -150,12 +149,12 @@ fn common() -> Vec<Binding> {
     use Command as C;
     use Scope::*;
     let mut v = vec![
-        b(k(Key::Z), Global, C::Prev, "Previous track"),
-        b(k(Key::X), Global, C::Play, "Play / restart"),
-        b(k(Key::C), Global, C::Pause, "Pause"),
-        b(k(Key::V), Global, C::Stop, "Stop"),
-        b(k(Key::B), Global, C::Next, "Next track"),
-        b(k(Key::Space), Global, C::PlayPause, "Play / pause"),
+        b(k(Key::Z), Global, t(T::Previous), "Previous track"),
+        b(k(Key::X), Global, t(T::Play), "Play / restart"),
+        b(k(Key::C), Global, t(T::Pause), "Pause"),
+        b(k(Key::V), Global, t(T::Stop), "Stop"),
+        b(k(Key::B), Global, t(T::Next), "Next track"),
+        b(k(Key::Space), Global, t(T::Toggle), "Play / pause"),
         b(
             k(Key::ArrowUp),
             Global,
@@ -420,9 +419,9 @@ pub fn bindings(profile: KeyProfile) -> Vec<Binding> {
             ),
         ]),
         KeyProfile::OneAmpLegacy => v.extend([
-            b(k(Key::N), Global, C::Next, "Next track"),
-            b(k(Key::P), Global, C::Prev, "Previous track"),
-            b(k(Key::S), Global, C::Stop, "Stop"),
+            b(k(Key::N), Global, t(T::Next), "Next track"),
+            b(k(Key::P), Global, t(T::Previous), "Previous track"),
+            b(k(Key::S), Global, t(T::Stop), "Stop"),
             b(
                 shift(Key::S),
                 Global,
@@ -552,7 +551,10 @@ mod tests {
             })
         ));
         // X plays from the playlist too (Winamp), R lowers band 4 in the EQ.
-        assert!(matches!(r(k(Key::X), Scope::Playlist), Some(Command::Play)));
+        assert!(matches!(
+            r(k(Key::X), Scope::Playlist),
+            Some(Command::Action(A::Transport(T::Play)))
+        ));
         assert!(matches!(
             r(k(Key::R), Scope::Equalizer),
             Some(Command::EqBand { band: 3, up: false })

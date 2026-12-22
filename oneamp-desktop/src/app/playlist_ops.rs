@@ -102,8 +102,7 @@ impl OneAmpApp {
             }
             PlaylistAction::AddDir => self.add_folder(),
             PlaylistAction::OpenFile => self.open_files_replace(),
-            PlaylistAction::TransportPlay => self.transport_play(),
-            PlaylistAction::TransportPause => self.transport_pause(),
+            PlaylistAction::Transport(t) => self.transport(t),
             PlaylistAction::Crop => {
                 let keep = self.playlist.selected_indices().clone();
                 self.remove_where(|i, _| !keep.contains(&i));

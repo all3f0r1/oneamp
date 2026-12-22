@@ -10,6 +10,7 @@ use super::components::{
     SpectrumAnalyzer, TitleScroller, build_menu_items,
 };
 use super::renderer::WszRenderer;
+use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
 use oneamp_core::wsz::skin::WszSkin;
 use oneamp_core::{AudioEngine, AudioEvent};
@@ -41,10 +42,7 @@ impl VisualizerMode {
 /// (because they require state outside the window itself, like the playlist).
 #[derive(Debug, Clone)]
 pub enum MainWindowAction {
-    /// Play button: start / resume / restart (`transport_play`).
-    TransportPlay,
-    /// Pause button: toggle pause, no-op when stopped (`transport_pause`).
-    TransportPause,
+    Transport(Transport),
     /// Open a file dialog to add and play a track (Eject button).
     OpenFile,
     /// Open a folder picker and append every audio file found inside

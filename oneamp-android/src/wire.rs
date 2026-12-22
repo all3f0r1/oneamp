@@ -262,8 +262,6 @@ pub fn event_json(e: &AudioEvent) -> Value {
         Stopped => json!({"type": "stopped"}),
         Buffering => json!({"type": "buffering"}),
         Finished => json!({"type": "finished"}),
-        RequestNext => json!({"type": "requestNext"}),
-        RequestPrevious => json!({"type": "requestPrevious"}),
         Position { position, duration } => json!({
             "type": "position", "positionMs": ms(*position), "durationMs": duration.map(ms),
         }),

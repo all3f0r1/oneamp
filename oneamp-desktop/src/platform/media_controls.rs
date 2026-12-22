@@ -26,7 +26,7 @@
 //! rest of the app keeps working unchanged. We never make media
 //! controls load-bearing.
 
-use crate::audio::AudioController;
+use crate::audio::{AudioController, Transport};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use oneamp_core::{AudioCommand, AudioEvent};
@@ -54,13 +54,6 @@ pub struct MediaControlsService {
     last_status: LastStatus,
     last_track_path: Option<String>,
     last_volume_milli: Option<i32>,
-}
-
-/// Transport requests the service can't resolve on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaIntent {
-    Play,
-    Toggle,
 }
 
 impl MediaControlsService {
@@ -103,24 +96,19 @@ impl MediaControlsService {
     /// Drain pending events that the OS posted (Play, Next, SetVolume,
     /// …) and translate them into the engine's command vocabulary.
     /// `Raise` and `Quit` go to the viewport instead — they're window
-    /// management, not playback. Play and Toggle are returned for the
-    /// app to apply: starting a stopped player needs the playlist, which
-    /// only the app has.
+    /// management, not playback. Playback controls are returned for the
+    /// app to carry out: they need the playlist, which only it has.
     #[must_use]
-    pub fn poll_events(
-        &mut self,
-        audio: &AudioController,
-        ctx: &egui::Context,
-    ) -> Vec<MediaIntent> {
-        let mut intents = Vec::new();
+    pub fn poll_events(&mut self, audio: &AudioController, ctx: &egui::Context) -> Vec<Transport> {
+        let mut controls = Vec::new();
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                MediaControlEvent::Play => intents.push(MediaIntent::Play),
-                MediaControlEvent::Pause => audio.send_command(AudioCommand::Pause),
-                MediaControlEvent::Toggle => intents.push(MediaIntent::Toggle),
-                MediaControlEvent::Next => audio.send_command(AudioCommand::Next),
-                MediaControlEvent::Previous => audio.send_command(AudioCommand::Previous),
-                MediaControlEvent::Stop => audio.send_command(AudioCommand::Stop),
+                MediaControlEvent::Play => controls.push(Transport::MediaPlay),
+                MediaControlEvent::Pause => controls.push(Transport::MediaPause),
+                MediaControlEvent::Toggle => controls.push(Transport::Toggle),
+                MediaControlEvent::Next => controls.push(Transport::Next),
+                MediaControlEvent::Previous => controls.push(Transport::Previous),
+                MediaControlEvent::Stop => controls.push(Transport::Stop),
                 MediaControlEvent::SetPosition(MediaPosition(pos)) => {
                     audio.send_command(AudioCommand::Seek(pos))
                 }
@@ -151,7 +139,7 @@ impl MediaControlsService {
                 | MediaControlEvent::OpenUri(_) => {}
             }
         }
-        intents
+        controls
     }
 
     /// Push an audio engine event into the media-controls service so

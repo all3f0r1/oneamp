@@ -1,4 +1,5 @@
 use super::{MainWindowAction, WszMainWindow, hit_rect};
+use crate::audio::Transport;
 use crate::wsz_ui::components::{TitlebarAction, WinampButton};
 use egui::{Context, Vec2};
 use oneamp_core::{AudioCommand, AudioEngine};
@@ -151,7 +152,7 @@ impl WszMainWindow {
                 } else if hit_rect(mouse_pos, offset, scale, 253, 91, 13, 15) {
                     action = Some(MainWindowAction::ShowAbout);
                 } else if let Some(button) = self.buttons.check_click(mouse_pos, offset, scale) {
-                    action = self.handle_button_click(button, audio_engine);
+                    action = Some(Self::button_action(button));
                 }
 
                 if self.position_slider.is_hovered(mouse_pos, offset, scale) {
@@ -277,40 +278,18 @@ impl WszMainWindow {
         }
     }
 
-    fn handle_button_click(
-        &mut self,
-        button: WinampButton,
-        audio_engine: Option<&AudioEngine>,
-    ) -> Option<MainWindowAction> {
+    fn button_action(button: WinampButton) -> MainWindowAction {
         match button {
-            // Play / Pause share the app's transport semantics (start,
-            // resume, restart; pause toggles) with the keyboard, shade and
-            // playlist surfaces.
-            WinampButton::Play => Some(MainWindowAction::TransportPlay),
-            WinampButton::Pause => Some(MainWindowAction::TransportPause),
-            WinampButton::Stop => {
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::Stop);
-                }
-                None
-            }
-            WinampButton::Next => {
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::Next);
-                }
-                None
-            }
-            WinampButton::Previous => {
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::Previous);
-                }
-                None
-            }
-            WinampButton::Eject => Some(MainWindowAction::OpenFile),
-            WinampButton::Shuffle => Some(MainWindowAction::ToggleShuffle),
-            WinampButton::Repeat => Some(MainWindowAction::CycleRepeat),
-            WinampButton::EqToggle => Some(MainWindowAction::ToggleEqualizer),
-            WinampButton::PlToggle => Some(MainWindowAction::TogglePlaylist),
+            WinampButton::Play => MainWindowAction::Transport(Transport::Play),
+            WinampButton::Pause => MainWindowAction::Transport(Transport::Pause),
+            WinampButton::Stop => MainWindowAction::Transport(Transport::Stop),
+            WinampButton::Next => MainWindowAction::Transport(Transport::Next),
+            WinampButton::Previous => MainWindowAction::Transport(Transport::Previous),
+            WinampButton::Eject => MainWindowAction::OpenFile,
+            WinampButton::Shuffle => MainWindowAction::ToggleShuffle,
+            WinampButton::Repeat => MainWindowAction::CycleRepeat,
+            WinampButton::EqToggle => MainWindowAction::ToggleEqualizer,
+            WinampButton::PlToggle => MainWindowAction::TogglePlaylist,
         }
     }
 

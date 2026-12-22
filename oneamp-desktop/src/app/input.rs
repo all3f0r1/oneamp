@@ -21,8 +21,7 @@ impl OneAmpApp {
         ctx: &egui::Context,
     ) {
         match action {
-            MainWindowAction::TransportPlay => self.transport_play(),
-            MainWindowAction::TransportPause => self.transport_pause(),
+            MainWindowAction::Transport(t) => self.transport(t),
             MainWindowAction::OpenFile => self.open_files_replace(),
             MainWindowAction::OpenFolder => self.add_folder(),
             MainWindowAction::ToggleShade => {
@@ -399,22 +398,6 @@ impl OneAmpApp {
         use keymap::Command as C;
         match cmd {
             C::Action(a) => self.handle_main_window_action(a, ctx),
-            C::Prev => {
-                let prev = self.playlist.previous_entry().map(|e| e.path.clone());
-                if let Some(path) = prev {
-                    self.play_audio_path(path);
-                }
-            }
-            C::Next => {
-                let next = self.playlist.next_entry().map(|e| e.path.clone());
-                if let Some(path) = next {
-                    self.play_audio_path(path);
-                }
-            }
-            C::Play => self.transport_play(),
-            C::Pause => self.transport_pause(),
-            C::PlayPause => self.toggle_playback(),
-            C::Stop => self.transport_stop(),
             C::VolumeUp { fine } | C::VolumeDown { fine } => {
                 let step = if fine { 0.01 } else { 0.05 };
                 let step = if matches!(cmd, C::VolumeUp { .. }) {

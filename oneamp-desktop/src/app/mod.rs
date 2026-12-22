@@ -30,7 +30,7 @@ use crate::audio::AudioController;
 use crate::config::{AppConfig, VisualizerModeConfig};
 use crate::dialog_util::DialogView;
 use crate::i18n::{Lang, Strings};
-use crate::platform::media_controls::{MediaControlsService, MediaIntent};
+use crate::platform::media_controls::MediaControlsService;
 use crate::platform::menu_bar::{MacMenuBar, MenuCommand, MenuId};
 use crate::platform::notifications::NotificationService;
 use crate::platform::tray::TrayService;
@@ -226,8 +226,7 @@ fn remap_filtered_playlist_action(
         | A::AddFiles
         | A::AddDir
         | A::OpenFile
-        | A::TransportPlay
-        | A::TransportPause
+        | A::Transport(_)
         | A::AddUrl
         | A::RemoveSelected
         | A::Crop
@@ -1349,15 +1348,12 @@ impl eframe::App for OneAmpApp {
         // clicks, `playerctl …`) and translate them into AudioCommands
         // / viewport commands. Done after `process_audio_events` so any
         // state change we react to is published outward first.
-        let media_intents = match self.mpris.as_mut() {
+        let controls = match self.mpris.as_mut() {
             Some(mpris) => mpris.poll_events(&self.audio, ctx),
             None => Vec::new(),
         };
-        for intent in media_intents {
-            match intent {
-                MediaIntent::Play => self.media_play(),
-                MediaIntent::Toggle => self.toggle_playback(),
-            }
+        for control in controls {
+            self.transport(control);
         }
 
         // Background update check: usually `None` for the first

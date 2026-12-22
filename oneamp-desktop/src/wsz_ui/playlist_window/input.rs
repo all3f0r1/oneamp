@@ -1,10 +1,9 @@
 use super::{
-    DragKind, MINI_TRANSPORT, MINI_TRANSPORT_H, MINI_TRANSPORT_Y, MiniCommand, PARENTS, PL_WIDTH,
+    DragKind, MINI_TRANSPORT, MINI_TRANSPORT_H, MINI_TRANSPORT_Y, PARENTS, PL_WIDTH,
     PlaylistAction, PlaylistWindow, RESIZE_HANDLE_H, RESIZE_HANDLE_W, RESIZE_HANDLE_X,
     RESIZE_HANDLE_Y, RIGHT_W, ROW_H_SKIN, skin_rect, snap_height,
 };
 use egui::Pos2;
-use oneamp_core::{AudioCommand, AudioEngine};
 
 impl PlaylistWindow {
     /// Refresh the close button's press visual at the top of `show()` so
@@ -24,7 +23,6 @@ impl PlaylistWindow {
         &mut self,
         ui: &mut egui::Ui,
         offset: Pos2,
-        audio_engine: Option<&AudioEngine>,
         entry_count: usize,
     ) -> PlaylistAction {
         let mut action = PlaylistAction::None;
@@ -109,21 +107,7 @@ impl PlaylistWindow {
                     MINI_TRANSPORT_H,
                 );
                 if rect.contains(mouse_pos) {
-                    // Play/Pause/Open go through the app so they share the
-                    // main window's playback-state semantics.
-                    let send = |cmd| {
-                        if let Some(engine) = audio_engine {
-                            let _ = engine.send_command(cmd);
-                        }
-                    };
-                    match mt.cmd {
-                        MiniCommand::Previous => send(AudioCommand::Previous),
-                        MiniCommand::Play => action = PlaylistAction::TransportPlay,
-                        MiniCommand::Pause => action = PlaylistAction::TransportPause,
-                        MiniCommand::Stop => send(AudioCommand::Stop),
-                        MiniCommand::Next => send(AudioCommand::Next),
-                        MiniCommand::Open => action = PlaylistAction::OpenFile,
-                    }
+                    action = mt.action.clone();
                     self.mouse_was_pressed = is_pressed;
                     return action;
                 }

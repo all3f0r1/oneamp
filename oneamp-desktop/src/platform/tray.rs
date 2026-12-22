@@ -26,9 +26,9 @@
 //!   3. The bindings map IS `Send`, so we ship it back to the main
 //!      thread over a one-shot channel after the menu is built.
 
+use crate::audio::Transport;
 use crate::platform::menu_bar::{MenuCommand, MenuId};
 use crate::windows::MainWindowAction;
-use oneamp_core::AudioCommand;
 use std::collections::HashMap;
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 
@@ -141,17 +141,17 @@ fn build_menu(bindings: &mut HashMap<MenuId, MenuCommand>) -> Menu {
     let menu = Menu::new();
 
     let play_pause = MenuItem::new("Play / Pause", true, None);
-    bindings.insert(play_pause.id().clone(), MenuCommand::TogglePlayback);
+    bindings.insert(
+        play_pause.id().clone(),
+        MenuCommand::Transport(Transport::Toggle),
+    );
     let previous = MenuItem::new("Previous", true, None);
     bindings.insert(
         previous.id().clone(),
-        MenuCommand::Audio(Box::new(AudioCommand::Previous)),
+        MenuCommand::Transport(Transport::Previous),
     );
     let next = MenuItem::new("Next", true, None);
-    bindings.insert(
-        next.id().clone(),
-        MenuCommand::Audio(Box::new(AudioCommand::Next)),
-    );
+    bindings.insert(next.id().clone(), MenuCommand::Transport(Transport::Next));
 
     let show = MenuItem::new("Show OneAmp", true, None);
     bindings.insert(show.id().clone(), MenuCommand::ShowWindow);

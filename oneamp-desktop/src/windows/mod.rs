@@ -354,7 +354,6 @@ impl WszWindowCoordinator {
                 playlist_action = win.show(
                     ctx,
                     next_dock_y,
-                    audio_engine,
                     playlist_entries,
                     playlist_current,
                     playlist_selected,
@@ -629,16 +628,7 @@ impl WszWindowCoordinator {
                         .playlist_window
                         .as_mut()
                         .map_or(PlaylistAction::None, |w| {
-                            w.show(
-                                cctx,
-                                0,
-                                audio_engine,
-                                entries,
-                                current,
-                                selected,
-                                queued,
-                                display_format,
-                            )
+                            w.show(cctx, 0, entries, current, selected, queued, display_format)
                         });
                     (action, cctx.input(|i| i.viewport().close_requested()))
                 },

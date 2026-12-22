@@ -113,7 +113,7 @@ fn play(items: Vec<MediaDescriptor>) -> Result<()> {
                 pb.set_position(position.as_secs());
             }
             AudioEvent::IcyMetadata(title) => pb.set_message(title),
-            AudioEvent::Finished | AudioEvent::Stopped | AudioEvent::RequestNext => {
+            AudioEvent::Finished | AudioEvent::Stopped => {
                 pb.finish_with_message("✓ Playback complete");
                 return Ok(());
             }

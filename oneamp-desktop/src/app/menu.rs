@@ -53,8 +53,7 @@ impl OneAmpApp {
         match cmd {
             MenuCommand::MainWindow(a) => self.handle_main_window_action(a, ctx),
             MenuCommand::Playlist(a) => self.handle_playlist_action(a),
-            MenuCommand::Audio(c) => self.audio.send_command(*c),
-            MenuCommand::TogglePlayback => self.toggle_playback(),
+            MenuCommand::Transport(t) => self.transport(t),
             MenuCommand::ShowWindow => {
                 // Focus brings the window to the foreground even when
                 // it's minimised or behind another window — what the

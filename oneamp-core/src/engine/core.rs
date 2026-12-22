@@ -382,7 +382,6 @@ impl Closing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EndAction {
     Finished,
-    RequestNext,
     StartNext,
 }
 
@@ -610,16 +609,6 @@ impl Core {
             SetNext(desc) => {
                 self.set_next(desc);
                 self.complete(id, None, Ok(()));
-            }
-            Next | Previous => {
-                let is_next = matches!(cmd, Next);
-                self.stop_all();
-                self.set_state(PlayerState::Idle);
-                self.emit(if is_next {
-                    AudioEvent::RequestNext
-                } else {
-                    AudioEvent::RequestPrevious
-                });
             }
             SetVolume(v) => {
                 self.settings.volume = if v.is_finite() {
@@ -1693,18 +1682,14 @@ impl Core {
                         }
                     }
                 }
-                EndAction::Finished | EndAction::RequestNext => {
+                EndAction::Finished => {
                     self.current = None;
                     self.next = None;
                     self.pipeline = None;
                     self.shown = None;
                     self.crossfading = false;
                     self.set_state(PlayerState::Ended);
-                    self.emit(if action == EndAction::Finished {
-                        AudioEvent::Finished
-                    } else {
-                        AudioEvent::RequestNext
-                    });
+                    self.emit(AudioEvent::Finished);
                 }
             }
             return;
@@ -1752,12 +1737,7 @@ impl Core {
                     self.spawn_next();
                     return;
                 }
-                let action = if self.settings.repeat == RepeatMode::All {
-                    EndAction::RequestNext
-                } else {
-                    EndAction::Finished
-                };
-                self.request_finish(action);
+                self.request_finish(EndAction::Finished);
             }
         }
     }
