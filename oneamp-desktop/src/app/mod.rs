@@ -477,6 +477,8 @@ pub struct OneAmpApp {
     /// painted as an unobtrusive chip at the bottom-center of the
     /// viewport until `expires_at`. Cleared on paint when expired.
     toast: Option<Toast>,
+    /// Title the window has in the taskbar.
+    window_title: String,
 
     /// `Some(t)` when the user explicitly triggered "Check for updates"
     /// from the menu at instant `t`. The poll loop watches for either
@@ -745,6 +747,7 @@ impl OneAmpApp {
             format_dialog: None,
             stop_after_current: false,
             toast: None,
+            window_title: String::new(),
             manual_update_check_pending: None,
             playlist_filter: String::new(),
             playlist_filter_open: false,
@@ -858,6 +861,40 @@ impl OneAmpApp {
             && let Err(e) = self.preset_manager.save(&path)
         {
             eprintln!("Failed to save preset store: {}", e);
+        }
+    }
+
+    /// Name the current track in the title display and in the taskbar.
+    fn show_title(&mut self, ctx: &egui::Context) {
+        let format = &self.config.playlist_display_format;
+        let current = self.playlist.current_index().and_then(|i| {
+            let entry = self.playlist.entries().get(i)?;
+            Some((
+                format!("{}. {}", i + 1, entry.format_display(format)),
+                entry,
+            ))
+        });
+        let (display, window) = match current {
+            Some((title, entry)) => {
+                let state = match self.state.playback {
+                    PlaybackState::Playing => "",
+                    PlaybackState::Paused => " [Paused]",
+                    PlaybackState::Stopped => " [Stopped]",
+                };
+                let window = format!("{title} - OneAmp{state}");
+                let length = entry.duration.map(crate::wsz_ui::fmt_hms);
+                let display = length.map_or(title.clone(), |l| format!("{title} ({l})"));
+                (display, window)
+            }
+            None => (
+                concat!("OneAmp ", env!("CARGO_PKG_VERSION")).to_string(),
+                "OneAmp".to_string(),
+            ),
+        };
+        self.windows.set_title(display);
+        if self.window_title != window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window.clone()));
+            self.window_title = window;
         }
     }
 
@@ -1328,6 +1365,7 @@ impl eframe::App for OneAmpApp {
         self.poll_imports(ctx);
         self.poll_replaygain_scan();
 
+        self.show_title(ctx);
         let spectrum = self.audio.get_spectrum_data();
         let waveform = self.audio.get_waveform_data();
         let meter = self.audio.get_meter_data();

@@ -197,6 +197,10 @@ pub struct WszMainWindow {
     pub(super) mono_stereo: MonoStereoDisplay,
     pub(super) bitrate_display: BitrateDisplay,
     pub(super) title_scroller: TitleScroller,
+    /// Last volume and mute, and balance, heard of: a change is announced
+    /// in the title display.
+    pub(super) volume: Option<(f32, bool)>,
+    pub(super) balance: Option<f32>,
     pub(super) titlebar: TitlebarButtons,
     pub(super) clutterbar: Clutterbar,
     /// Active visualizer in the (24,43) 76×16 zone. Cycled by clicking the
@@ -288,6 +292,8 @@ impl WszMainWindow {
             mono_stereo: MonoStereoDisplay::new(),
             bitrate_display: BitrateDisplay::new(),
             title_scroller: TitleScroller::new(),
+            volume: None,
+            balance: None,
             titlebar: TitlebarButtons::new(),
             clutterbar: Clutterbar::new(),
             visualizer_mode: VisualizerMode::Spectrum,
@@ -332,7 +338,6 @@ impl WszMainWindow {
         let window_size = Vec2::new(275.0 * scale, 116.0 * scale);
 
         let delta_time = ctx.input(|i| i.unstable_dt);
-        self.title_scroller.update();
 
         // Direct painting - no window wrapper. The Area closure returns the
         // action it produced; we extract it via InnerResponse so the borrow
@@ -391,8 +396,18 @@ impl WszMainWindow {
                 if self.has_track {
                     self.render_play_state(ui, offset);
                     self.render_display(ui, offset);
-                    self.render_info_displays(ui, offset);
+                    self.bitrate_display.render(&mut self.renderer, ui, offset);
                 }
+                if self.position_slider.is_dragging && self.display.total_time > 0.0 {
+                    let (to, total) = (self.position_slider.progress, self.display.total_time);
+                    self.title_scroller.show_message(format!(
+                        "Seek to: {}/{} ({:.0}%)",
+                        super::fmt_hms(to * total),
+                        super::fmt_hms(total),
+                        to * 100.0
+                    ));
+                }
+                self.title_scroller.render(&mut self.renderer, ui, offset);
                 self.render_position_slider(ui, offset);
                 self.render_buttons(ui, offset);
                 self.render_volume_slider(ui, offset);
@@ -412,6 +427,11 @@ impl WszMainWindow {
             });
 
         inner.inner
+    }
+
+    /// What the title display shows.
+    pub fn set_title(&mut self, title: String) {
+        self.title_scroller.set_text(title);
     }
 
     /// Sync toggle button on/off state with the rest of the app. Called from
@@ -621,23 +641,36 @@ impl WszMainWindow {
                         self.position_slider.set_progress(progress);
                     }
                 }
-                AudioEvent::VolumeUpdated(vol, _) if !self.volume_slider.is_dragging => {
-                    self.volume_slider.set_value(*vol / oneamp_core::MAX_VOLUME);
+                AudioEvent::VolumeUpdated(volume, muted) => {
+                    if !self.volume_slider.is_dragging {
+                        self.volume_slider
+                            .set_value(*volume / oneamp_core::MAX_VOLUME);
+                    }
+                    let now = (*volume, *muted);
+                    if self.volume.replace(now).is_some_and(|before| before != now) {
+                        self.title_scroller.show_message(if *muted {
+                            "Mute".to_string()
+                        } else {
+                            format!("Volume: {:.0}%", volume * 100.0)
+                        });
+                    }
                 }
-                AudioEvent::BalanceUpdated(balance) if !self.balance_slider.is_dragging => {
-                    self.balance_slider.set_value(*balance);
+                AudioEvent::BalanceUpdated(balance) => {
+                    if !self.balance_slider.is_dragging {
+                        self.balance_slider.set_value(*balance);
+                    }
+                    let before = self.balance.replace(*balance);
+                    if before.is_some_and(|before| before != *balance) {
+                        let percent = (balance.abs() * 100.0).round();
+                        self.title_scroller.show_message(match percent {
+                            0.0 => "Balance: center".to_string(),
+                            _ if *balance < 0.0 => format!("Balance: {percent}% left"),
+                            _ => format!("Balance: {percent}% right"),
+                        });
+                    }
                 }
                 AudioEvent::TrackLoaded { track, .. } => {
                     self.has_track = true;
-                    let title = track.title.clone().unwrap_or_else(|| {
-                        std::path::Path::new(track.id.as_str())
-                            .file_name()
-                            .and_then(|n: &std::ffi::OsStr| n.to_str())
-                            .unwrap_or("Unknown")
-                            .to_string()
-                    });
-                    self.title_scroller.set_track(title, track.duration_secs());
-
                     // TrackInfo.bitrate is in bits/sec; the display takes kbps.
                     let bitrate_kbps = track.bitrate.map(|b| b / 1000).unwrap_or(0);
                     let sample_rate_hz = track.sample_rate.unwrap_or(0);

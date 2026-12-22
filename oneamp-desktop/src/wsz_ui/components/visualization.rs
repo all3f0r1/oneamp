@@ -698,34 +698,13 @@ impl BitrateDisplay {
         let text = format_right_aligned(self.bitrate_kbps, 3);
         let (x, y) = Self::BITRATE_POS;
         let pos = offset + Vec2::new(x as f32 * scale, y as f32 * scale);
-        self.draw_field(renderer, ui, &text, pos, scale);
+        bitmap_font::draw(renderer, ui, &text, pos);
 
         let khz = self.sample_rate_hz / 1000;
         let text = format_right_aligned(khz, 2);
         let (x, y) = Self::SAMPLE_RATE_POS;
         let pos = offset + Vec2::new(x as f32 * scale, y as f32 * scale);
-        self.draw_field(renderer, ui, &text, pos, scale);
-    }
-
-    fn draw_field(
-        &self,
-        renderer: &mut WszRenderer,
-        ui: &mut egui::Ui,
-        text: &str,
-        pos: Pos2,
-        scale: f32,
-    ) {
-        if bitmap_font::render_text(renderer, ui, text, pos).is_none() {
-            // Skin's text atlas is too small / missing — fall back to egui
-            // proportional font so the user still sees the info.
-            ui.painter().text(
-                pos,
-                egui::Align2::LEFT_TOP,
-                text,
-                egui::FontId::proportional(7.0 * scale),
-                Color32::from_rgb(0, 255, 0),
-            );
-        }
+        bitmap_font::draw(renderer, ui, &text, pos);
     }
 
     pub fn set_info(&mut self, bitrate_kbps: u32, sample_rate_hz: u32) {

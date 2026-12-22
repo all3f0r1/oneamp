@@ -1041,6 +1041,11 @@ impl WszWindowCoordinator {
         }
     }
 
+    /// What the title display of the main window shows.
+    pub fn set_title(&mut self, title: String) {
+        self.main_window.set_title(title);
+    }
+
     /// Mirror the app-owned EQ AUTO state onto the AUTO button.
     pub fn set_eq_auto(&mut self, on: bool) {
         if let Some(eq) = self.equalizer_window.as_mut() {

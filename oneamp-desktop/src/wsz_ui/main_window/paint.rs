@@ -64,22 +64,14 @@ impl WszMainWindow {
         self.mono_stereo.render(&mut self.renderer, ui, offset);
     }
 
-    pub(super) fn render_info_displays(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        self.bitrate_display.render(&mut self.renderer, ui, offset);
-        self.title_scroller.render(&mut self.renderer, ui, offset);
-    }
-
     pub(super) fn render_play_state(&mut self, ui: &mut egui::Ui, offset: Pos2) {
         self.play_state.render(&mut self.renderer, ui, offset);
     }
 
     /// Render the four MM:SS digits from `nums.bmp`. The atlas holds 11
     /// 9×13 sprites laid out horizontally: `0`-`9` then a minus sign at
-    /// index 10. Winamp does NOT include a colon glyph in `nums.bmp` — the
-    /// player paints two small dots in the gap between minutes and seconds
-    /// itself, which we reproduce below.
+    /// index 10. The colon is part of `main.bmp`.
     pub(super) fn render_display(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        let scale = self.renderer.get_scale();
         let (display_x, display_y) = self.display.position();
         let (digit_w, digit_h) = self.display.digit_size();
         let time = self.display.time_digits();
@@ -114,24 +106,6 @@ impl WszMainWindow {
                 self.renderer
                     .render_region(ui, &region, pos, &format!("digit_{}", i));
             }
-        }
-
-        // Colon dots between slots 1 and 2. Approximate LCD green is good
-        // enough for stock skins; a future pass can sample the lit color
-        // from the atlas to match custom skins.
-        let colon_color = egui::Color32::from_rgb(0, 255, 0);
-        let dot = 2.0 * scale;
-        // Colon sits in the 9-px gap between digit 1 (ends at +21) and digit 2
-        // (starts at +30). +24 centers the 2-px dot in that gap.
-        for dy in [3u32, 8u32] {
-            let abs = self
-                .renderer
-                .skin_to_screen(display_x + 24, display_y + dy, offset);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(abs, egui::Vec2::splat(dot)),
-                0.0,
-                colon_color,
-            );
         }
     }
 

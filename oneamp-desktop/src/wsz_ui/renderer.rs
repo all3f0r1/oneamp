@@ -93,6 +93,22 @@ impl WszRenderer {
         rect
     }
 
+    /// The whole bitmap of `component` as a texture, with its size in
+    /// pixels, to draw parts of it.
+    pub fn sheet(
+        &mut self,
+        ctx: &egui::Context,
+        component: &SkinComponent,
+    ) -> Option<(egui::TextureId, Vec2)> {
+        let atlas = self.skin.get_bitmap(component)?;
+        let key = format!("{component:?}");
+        let texture = self.texture_cache.get_or_create(ctx, &key, atlas);
+        Some((
+            texture.id(),
+            Vec2::new(atlas.width as f32, atlas.height as f32),
+        ))
+    }
+
     pub fn skin_to_screen(&self, skin_x: u32, skin_y: u32, offset: Pos2) -> Pos2 {
         Pos2::new(
             offset.x + skin_x as f32 * self.scale,

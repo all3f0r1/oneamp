@@ -47,3 +47,23 @@ pub(crate) fn tip(ui: &egui::Ui, rect: egui::Rect, text: &str) {
         ui.label(text);
     });
 }
+
+/// `3:05`, or `1:02:05` from an hour on.
+pub(crate) fn fmt_hms(secs: f32) -> String {
+    let s = secs.max(0.0) as u32;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn times_have_hours_only_when_needed() {
+        assert_eq!(super::fmt_hms(0.0), "0:00");
+        assert_eq!(super::fmt_hms(125.9), "2:05");
+        assert_eq!(super::fmt_hms(3725.0), "1:02:05");
+    }
+}
