@@ -1230,6 +1230,8 @@ impl Core {
     /// heard; a live one just continues.
     fn resync_after_reopen(&mut self, pos: f64) {
         self.pending_loaded.clear();
+        // The end was queued in the old output: it is reached again.
+        self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
             p.output.clear(Entry::MidTrack);
         }

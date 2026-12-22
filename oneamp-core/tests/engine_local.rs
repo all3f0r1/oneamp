@@ -459,6 +459,21 @@ fn route_change_reopens_and_resumes_from_the_audible_frame() {
 }
 
 #[test]
+fn a_route_change_during_the_last_second_still_finishes() {
+    let p = tone_file("last-second.wav", 48000, 0.8);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&p),
+        paused: false,
+    });
+    rig.wait_state(T, PlayerState::Playing);
+    // Everything is decoded and queued by now; the output is draining.
+    std::thread::sleep(Duration::from_millis(500));
+    rig.send(AudioCommand::OutputRouteChanged);
+    rig.finished(Duration::from_secs(3));
+}
+
+#[test]
 fn no_transport_command_clicks() {
     let a = tone_file("click-a.wav", 48000, 3.0);
     // Another rate: the output itself has to be replaced.
