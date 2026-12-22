@@ -1,7 +1,8 @@
-use super::{MainWindowAction, WszMainWindow, hit_rect};
+use super::spots::Spot;
+use super::{Format, MainWindowAction, PlayState, WszMainWindow};
 use crate::audio::Transport;
-use crate::wsz_ui::components::{TitlebarAction, WinampButton};
-use egui::{Context, Vec2};
+use crate::wsz_ui::components::MenuKind;
+use egui::{Pos2, Rect, Ui, Vec2};
 
 /// Map a 0..1 horizontal position across the spectrum strip to the
 /// closest of the 10 EQ band indices. The strip is shown on a
@@ -32,277 +33,232 @@ fn nearest_eq_band(frac: f32) -> usize {
 }
 
 impl WszMainWindow {
-    /// Handle window dragging via the title bar strip of the skin. Only
-    /// active when the app draws its own chrome — otherwise the OS title bar
-    /// already moves the window and a second drag source fights it.
-    ///
-    /// `StartDrag` MUST be sent exactly once (on `drag_started`). Sending it
-    /// every dragged frame floods the WM with move requests and locks the
-    /// pointer in an interactive-move loop the user cannot escape.
-    ///
-    /// Returns `Some(action)` when a non-drag interaction (double-click)
-    /// requires the app loop to do something.
-    pub(super) fn handle_window_drag(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &Context,
-        offset: egui::Pos2,
-    ) -> Option<MainWindowAction> {
-        if !self.custom_chrome {
-            return None;
+    /// Where the pointer is, in skin pixels.
+    fn pointer(&self, ui: &Ui, offset: Pos2) -> Option<Pos2> {
+        let at = ui.input(|i| i.pointer.latest_pos())?;
+        Some(((at - offset) / self.renderer.get_scale()).to_pos2())
+    }
+
+    fn spot_at(&self, at: Pos2) -> Option<Spot> {
+        Spot::ALL.into_iter().find(|spot| {
+            // The right and lower edges belong to what follows.
+            let Rect { min, max } = spot.rect();
+            let inside = (min.x..max.x).contains(&at.x) && (min.y..max.y).contains(&at.y);
+            inside && (self.custom_chrome || !spot.is_in_title_bar())
+        })
+    }
+
+    /// The spot drawn as pressed.
+    pub(super) fn held_spot(&self, ui: &Ui, offset: Pos2) -> Option<Spot> {
+        let under = self.spot_at(self.pointer(ui, offset)?);
+        self.pressed.filter(|pressed| under == Some(*pressed))
+    }
+
+    pub(super) fn handle_input(&mut self, ui: &Ui, offset: Pos2) -> Option<MainWindowAction> {
+        let at = self.pointer(ui, offset)?;
+        let mut action = None;
+
+        // Pressed and let go can come in the same frame.
+        let (any_press, press, release, down, right_click) = ui.input(|i| {
+            let p = &i.pointer;
+            (
+                p.any_pressed(),
+                p.primary_pressed(),
+                p.primary_released(),
+                p.primary_down(),
+                p.secondary_clicked(),
+            )
+        });
+        let menu_was_open = any_press && self.main_menu.dismiss();
+        if press {
+            self.pressed = self.spot_at(at);
+            if menu_was_open && self.pressed.is_some_and(Spot::opens_menu) {
+                self.pressed = None;
+            }
+            if self.can_seek() {
+                self.position_slider.take(at);
+            }
+            self.volume_slider.take(at);
+            self.balance_slider.take(at);
         }
 
-        let scale = self.renderer.get_scale();
-        // Winamp title bar is the top 14 px of the 275x116 skin.
-        let drag_rect = egui::Rect::from_min_size(offset, Vec2::new(275.0 * scale, 14.0 * scale));
+        // The track goes on until the thumb is let go: one seek, not one per
+        // frame.
+        self.position_slider.drag(at);
+        if self.position_slider.is_held() {
+            let (to, total) = (self.position_slider.value(), self.clock.total);
+            self.title_scroller.show_message(format!(
+                "Seek to: {}/{} ({:.0}%)",
+                crate::wsz_ui::fmt_hms(to * total),
+                crate::wsz_ui::fmt_hms(total),
+                to * 100.0
+            ));
+        }
+        if let Some(value) = self.volume_slider.drag(at) {
+            let volume = value * oneamp_core::MAX_VOLUME;
+            action = Some(MainWindowAction::SetVolume(volume));
+        }
+        if let Some(value) = self.balance_slider.drag(at) {
+            action = Some(MainWindowAction::SetBalance(value * 2.0 - 1.0));
+        }
 
+        // Before letting go of anything: neither starts on a button.
+        if self.move_window(ui, offset, at) {
+            action = Some(MainWindowAction::ToggleShade);
+        }
+
+        if release
+            && let Some(spot) = self.pressed
+            && self.spot_at(at) == Some(spot)
+        {
+            action = self.click(ui, spot, at);
+        }
+        if !down {
+            self.pressed = None;
+            if let Some(value) = self.position_slider.release() {
+                action = Some(MainWindowAction::Seek(value * self.clock.total));
+            }
+            self.volume_slider.release();
+            self.balance_slider.release();
+        }
+
+        let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(275.0, 116.0));
+        if !window.contains(at) {
+            return action;
+        }
+        if right_click {
+            let kind = match self.spot_at(at) {
+                Some(Spot::Visualizer | Spot::VisualizerMenu) => MenuKind::Visualizer,
+                _ => MenuKind::Main,
+            };
+            self.main_menu.open(kind, at);
+        }
+        if let Some(notches) = self.wheel.turned(ui.ctx()) {
+            action = Some(if self.can_seek() && self.position_slider.contains(at) {
+                MainWindowAction::SeekBy(notches * 5.0)
+            } else if self.balance_slider.contains(at) {
+                MainWindowAction::StepBalance(notches * 10.0)
+            } else {
+                MainWindowAction::StepVolume(notches * 5.0)
+            });
+        }
+        action
+    }
+
+    /// Move the window by whatever isn't a button or a slider, unless the
+    /// system gave it a border to move it by. True for a double click on the
+    /// title bar.
+    ///
+    /// `StartDrag` must be sent once: more would lock the pointer in a move
+    /// that never ends.
+    fn move_window(&self, ui: &Ui, offset: Pos2, at: Pos2) -> bool {
+        if !self.custom_chrome {
+            return false;
+        }
+        let size = Vec2::new(275.0, 116.0) * self.renderer.get_scale();
         let response = ui.interact(
-            drag_rect,
+            Rect::from_min_size(offset, size),
             egui::Id::new("window_drag_area"),
             egui::Sense::click_and_drag(),
         );
-
-        if response.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        let sliders = [
+            &self.position_slider,
+            &self.volume_slider,
+            &self.balance_slider,
+        ];
+        if self.pressed.is_some() || sliders.iter().any(|slider| slider.is_held()) {
+            return false;
         }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        response.double_clicked() && at.y < 14.0
+    }
 
-        if response.double_clicked() {
-            return Some(MainWindowAction::ToggleShade);
+    fn click(&mut self, ui: &Ui, spot: Spot, at: Pos2) -> Option<MainWindowAction> {
+        use MainWindowAction as A;
+        // Menus open next to what opens them.
+        let Rect { min, max } = spot.rect();
+        match spot {
+            Spot::Menu => self
+                .main_menu
+                .open(MenuKind::Main, Pos2::new(min.x, max.y + 1.0)),
+            Spot::Options => self.main_menu.open(MenuKind::Main, Pos2::new(max.x, min.y)),
+            Spot::VisualizerMenu => self
+                .main_menu
+                .open(MenuKind::Visualizer, Pos2::new(max.x, min.y)),
+            Spot::Minimize => ui
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Spot::Close => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            Spot::Time => self.clock.show_remaining = !self.clock.show_remaining,
+            Spot::Visualizer if ui.input(|i| i.modifiers.shift) => {
+                let across = (at.x - min.x) / spot.rect().width();
+                return Some(A::OpenEqualizerAtBand(nearest_eq_band(across)));
+            }
+            Spot::Visualizer => self.visualizer_mode = self.visualizer_mode.next(),
+            Spot::Mini => return Some(A::ToggleShade),
+            Spot::OnTop => return Some(A::ToggleAlwaysOnTop),
+            Spot::DoubleSize => return Some(A::ToggleDoubleSize),
+            Spot::Previous => return Some(A::Transport(Transport::Previous)),
+            Spot::Play => return Some(A::Transport(Transport::Play)),
+            Spot::Pause => return Some(A::Transport(Transport::Pause)),
+            Spot::Stop => return Some(A::Transport(Transport::Stop)),
+            Spot::Next => return Some(A::Transport(Transport::Next)),
+            Spot::Eject => return Some(A::OpenFile),
+            Spot::Shuffle => return Some(A::ToggleShuffle),
+            Spot::Repeat => return Some(A::CycleRepeat),
+            Spot::Equalizer => return Some(A::ToggleEqualizer),
+            Spot::Playlist => return Some(A::TogglePlaylist),
+            Spot::About => return Some(A::ShowAbout),
         }
         None
     }
 
-    pub(super) fn handle_input(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &Context,
-        offset: egui::Pos2,
-    ) -> Option<MainWindowAction> {
-        let scale = self.renderer.get_scale();
-        let mut action = None;
-
-        if let Some(mouse_pos) = ui.ctx().pointer_latest_pos() {
-            let is_pressed = ui.ctx().input(|i| i.pointer.primary_down());
-            let click_just_started = is_pressed && !self.mouse_pressed;
-            // In skin pixels.
-            let at = ((mouse_pos - offset) / scale).to_pos2();
-            let mut titlebar_consumed_click = false;
-
-            // Update clutterbar visual state every frame; consumes the click
-            // when the pointer is over the strip so it doesn't fall through
-            // to slider drag-start logic below.
-            let clutter = self.clutterbar.handle_input(
-                mouse_pos,
-                offset,
-                scale,
-                is_pressed,
-                click_just_started,
-            );
-            match clutter.clicked {
-                Some(crate::wsz_ui::components::clutterbar::ClutterLetter::O) => {
-                    // The post-1.0 menu lives in the top-left titlebar
-                    // logo. Keep the clutterbar `O` working as a familiar
-                    // alias so long-time Winamp users (who muscle-memory'd
-                    // the strip) still land on something useful — it just
-                    // opens the hierarchical menu now instead of the
-                    // legacy flat popup.
-                    self.toggle_main_menu();
-                }
-                Some(crate::wsz_ui::components::clutterbar::ClutterLetter::D) => {
-                    // `D` = Winamp double-size. The app toggles the 1×/2×
-                    // user-scale override.
-                    action = Some(MainWindowAction::ToggleDoubleSize);
-                }
-                // A (always-on-top), I (ID3 editor) and V (vis plugin)
-                // stay cosmetic until they earn dedicated actions.
-                _ => {}
-            }
-
-            if self.custom_chrome
-                && let Some(tb_action) = self.titlebar.check_click(
-                    ui,
-                    mouse_pos,
-                    offset,
-                    scale,
-                    is_pressed,
-                    click_just_started,
-                )
-            {
-                titlebar_consumed_click = true;
-                action = self.handle_titlebar_action(tb_action, ctx);
-            }
-
-            if click_just_started && !titlebar_consumed_click && !clutter.inside {
-                if hit_rect(mouse_pos, offset, scale, 24, 43, 76, 16) {
-                    // Shift+click on the spectrum opens the EQ pinned
-                    // on the band closest to the clicked frequency.
-                    // Plain click keeps Winamp's classic cycle.
-                    let shift_held = ctx.input(|i| i.modifiers.shift);
-                    if shift_held {
-                        let zone_x = 24.0 * scale + offset.x;
-                        let local_x = (mouse_pos.x - zone_x).clamp(0.0, 76.0 * scale);
-                        let frac = local_x / (76.0 * scale);
-                        let band = nearest_eq_band(frac);
-                        action = Some(MainWindowAction::OpenEqualizerAtBand(band));
-                    } else {
-                        self.visualizer_mode = self.visualizer_mode.next();
-                    }
-                } else if hit_rect(mouse_pos, offset, scale, 48, 26, 51, 13) {
-                    self.display.show_remaining = !self.display.show_remaining;
-                } else if hit_rect(mouse_pos, offset, scale, 253, 91, 13, 15) {
-                    action = Some(MainWindowAction::ShowAbout);
-                } else if let Some(button) = self.buttons.check_click(mouse_pos, offset, scale) {
-                    action = Some(Self::button_action(button));
-                }
-
-                if self.can_seek() {
-                    self.position_slider.take(at);
-                }
-                self.volume_slider.take(at);
-                self.balance_slider.take(at);
-            }
-
-            // The track goes on until the thumb is let go: one seek, not one
-            // per frame.
-            self.position_slider.drag(at);
-            if let Some(value) = self.volume_slider.drag(at) {
-                let volume = value * oneamp_core::MAX_VOLUME;
-                action = Some(MainWindowAction::SetVolume(volume));
-            }
-            if let Some(value) = self.balance_slider.drag(at) {
-                action = Some(MainWindowAction::SetBalance(value * 2.0 - 1.0));
-            }
-            if !is_pressed {
-                if let Some(value) = self.position_slider.release() {
-                    let to = value * self.display.total_time;
-                    action = Some(MainWindowAction::Seek(to));
-                }
-                self.volume_slider.release();
-                self.balance_slider.release();
-            }
-
-            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(275.0, 116.0));
-            if window.contains(at)
-                && let Some(notches) = self.wheel.turned(ctx)
-            {
-                action = Some(if self.can_seek() && self.position_slider.contains(at) {
-                    MainWindowAction::SeekBy(notches * 5.0)
-                } else if self.balance_slider.contains(at) {
-                    MainWindowAction::StepBalance(notches * 10.0)
-                } else {
-                    MainWindowAction::StepVolume(notches * 5.0)
-                });
-            }
-
-            self.buttons
-                .update_all(Some(mouse_pos), is_pressed, offset, scale);
-            self.mouse_pressed = is_pressed;
-        } else {
-            self.buttons.update_all(None, false, offset, scale);
+    /// Whether what this spot switches is on.
+    pub(super) fn is_on(&self, spot: Spot) -> bool {
+        let Some(now) = &self.menu_context else {
+            return false;
+        };
+        match spot {
+            Spot::OnTop => now.always_on_top,
+            Spot::DoubleSize => now.double_size,
+            Spot::Shuffle => now.shuffle,
+            Spot::Repeat => now.repeat != oneamp_core::RepeatMode::Off,
+            Spot::Equalizer => now.eq_visible,
+            Spot::Playlist => now.playlist_visible,
+            _ => false,
         }
-
-        action
     }
 
     /// Hover hints for every clickable area (see `wsz_ui::tip`).
-    pub(super) fn render_tips(&self, ui: &egui::Ui, offset: egui::Pos2) {
+    pub(super) fn render_tips(&self, ui: &Ui, offset: Pos2) {
         let scale = self.renderer.get_scale();
-        let rect = |x: u32, y: u32, w: u32, h: u32| {
-            egui::Rect::from_min_size(
-                self.renderer.skin_to_screen(x, y, offset),
-                Vec2::new(w as f32 * scale, h as f32 * scale),
-            )
+        let tip = |place: Rect, text: &str| {
+            let rect =
+                Rect::from_min_size(offset + place.min.to_vec2() * scale, place.size() * scale);
+            crate::wsz_ui::tip(ui, rect, text);
         };
-        let tip = |(x, y, w, h, text): (u32, u32, u32, u32, &str)| {
-            crate::wsz_ui::tip(ui, rect(x, y, w, h), text)
-        };
-        if self.custom_chrome {
-            for t in [
-                (6, 3, 9, 9, "Main menu"),
-                (244, 3, 9, 9, "Minimize"),
-                (254, 3, 9, 9, "Mini mode"),
-                (264, 3, 9, 9, "Close"),
-            ] {
-                tip(t);
+        for spot in Spot::ALL {
+            if self.custom_chrome || !spot.is_in_title_bar() {
+                tip(spot.rect(), spot.tip());
             }
         }
-        // Clutterbar slots match `Clutterbar::letter_at_y`.
-        for t in [
-            (10, 22, 8, 9, "Main menu"),
-            (10, 31, 8, 9, "Always on top (not available yet)"),
-            (10, 40, 8, 9, "File info (not available yet)"),
-            (10, 49, 8, 8, "Double size"),
-            (10, 57, 8, 8, "Visualization plugins (not available yet)"),
-            (
-                24,
-                43,
-                76,
-                16,
-                "Click: change visualization\nShift+click: open the equalizer at this frequency",
-            ),
-            (48, 26, 51, 13, "Click: elapsed / remaining time"),
-            (107, 57, 68, 13, "Volume (mouse wheel: ±5%)"),
-            (177, 57, 38, 13, "Balance (mouse wheel: ±10%)"),
-            (253, 91, 13, 15, "About OneAmp"),
-        ] {
-            tip(t);
-        }
+        tip(self.volume_slider.rect(), "Volume (mouse wheel: ±5%)");
+        tip(self.balance_slider.rect(), "Balance (mouse wheel: ±10%)");
         if self.can_seek() {
-            tip((16, 72, 248, 10, "Seek (mouse wheel: ±5 s)"));
+            tip(self.position_slider.rect(), "Seek (mouse wheel: ±5 s)");
         }
-        for b in self.buttons.buttons() {
-            let (x, y) = b.button_type.position();
-            let (w, h) = b.button_type.size();
-            tip((x, y, w, h, b.button_type.tip()));
+        let format = self.format.as_ref().map(Format::describe);
+        if let Some(format) = format.filter(|text| !text.is_empty()) {
+            let displays = Rect::from_min_max(Pos2::new(109.0, 41.0), Pos2::new(268.0, 53.0));
+            tip(displays, &format);
         }
     }
 
     /// Whether there is a track with a known length: a radio station has
     /// none, and shows no seek bar.
     pub(super) fn can_seek(&self) -> bool {
-        (self.is_playing || self.is_paused) && self.display.total_time > 0.0
-    }
-
-    fn button_action(button: WinampButton) -> MainWindowAction {
-        match button {
-            WinampButton::Play => MainWindowAction::Transport(Transport::Play),
-            WinampButton::Pause => MainWindowAction::Transport(Transport::Pause),
-            WinampButton::Stop => MainWindowAction::Transport(Transport::Stop),
-            WinampButton::Next => MainWindowAction::Transport(Transport::Next),
-            WinampButton::Previous => MainWindowAction::Transport(Transport::Previous),
-            WinampButton::Eject => MainWindowAction::OpenFile,
-            WinampButton::Shuffle => MainWindowAction::ToggleShuffle,
-            WinampButton::Repeat => MainWindowAction::CycleRepeat,
-            WinampButton::EqToggle => MainWindowAction::ToggleEqualizer,
-            WinampButton::PlToggle => MainWindowAction::TogglePlaylist,
-        }
-    }
-
-    fn handle_titlebar_action(
-        &mut self,
-        action: TitlebarAction,
-        ctx: &Context,
-    ) -> Option<MainWindowAction> {
-        match action {
-            TitlebarAction::OpenMenu => {
-                // Top-left logo opens (or closes) the hierarchical
-                // titlebar menu. Toggling is enough — `MainMenu::render`
-                // handles click-outside dismissal on its own. Returns
-                // None because the menu's own picks come through as a
-                // separate action via `render_main_menu` later in the
-                // paint pipeline.
-                self.toggle_main_menu();
-                None
-            }
-            TitlebarAction::Minimize => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                None
-            }
-            TitlebarAction::ToggleShade => Some(MainWindowAction::ToggleShade),
-            TitlebarAction::Close => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                None
-            }
-        }
+        self.play_state != PlayState::Stopped && self.clock.total > 0.0
     }
 }

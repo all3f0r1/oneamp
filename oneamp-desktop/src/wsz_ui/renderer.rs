@@ -33,32 +33,6 @@ impl WszRenderer {
         self.scale = scale;
     }
 
-    pub fn render_component(
-        &mut self,
-        ui: &mut Ui,
-        component: &SkinComponent,
-        pos: Pos2,
-    ) -> Option<Rect> {
-        let atlas = self.skin.get_bitmap(component)?;
-        let key = format!("{:?}", component);
-        let texture = self.texture_cache.get_or_create(ui.ctx(), &key, atlas);
-
-        let size = Vec2::new(
-            atlas.width as f32 * self.scale,
-            atlas.height as f32 * self.scale,
-        );
-
-        let rect = Rect::from_min_size(pos, size);
-
-        let image = Image::from_texture(texture)
-            .fit_to_exact_size(size)
-            .sense(Sense::hover());
-
-        ui.put(rect, image);
-
-        Some(rect)
-    }
-
     pub fn render_region(
         &mut self,
         ui: &mut Ui,

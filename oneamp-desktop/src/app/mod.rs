@@ -20,7 +20,7 @@ use skin::load_skin_from_config;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
-use oneamp_core::{AudioCommand, RepeatMode};
+use oneamp_core::AudioCommand;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -36,6 +36,7 @@ use crate::platform::tray::TrayService;
 use crate::platform::updater::UpdateChecker;
 use crate::welcome::{self, SkinsDialog, Welcome, WelcomeAction};
 use crate::windows::WszWindowCoordinator;
+use crate::wsz_ui::components::MenuContext;
 use crate::wsz_ui::main_window::VisualizerMode;
 use oneamp_core::{Playlist, RecentFiles};
 
@@ -422,6 +423,8 @@ pub struct OneAmpApp {
     /// (the "Auto (DPI)" menu entry) re-applies whatever
     /// `pick_render_scale(native_ppp)` returns for the current display.
     user_scale: Option<f32>,
+    /// The scale of Winamp's double size: twice the one of the display.
+    double_size: f32,
 
     sleep_timer: Option<SleepTimer>,
 
@@ -732,6 +735,7 @@ impl OneAmpApp {
             config_dirty_since: None,
             config_save_failed: false,
             user_scale,
+            double_size: 2.0 * pick_render_scale(native_ppp),
             sleep_timer: None,
             welcome: welcome_state,
             skins_dialog: SkinsDialog::new(user_skins_dir_snapshot.as_deref()),
@@ -1268,9 +1272,9 @@ impl eframe::App for OneAmpApp {
         // every frame: native DPI changes when the window moves to
         // another monitor.
         if let Some(native_ppp) = ctx.native_pixels_per_point() {
-            let render_scale = self
-                .user_scale
-                .unwrap_or_else(|| pick_render_scale(native_ppp));
+            let auto = pick_render_scale(native_ppp);
+            self.double_size = 2.0 * auto;
+            let render_scale = self.user_scale.unwrap_or(auto);
             self.windows.set_scale(render_scale / native_ppp);
         }
         if (ctx.zoom_factor() - 1.0).abs() > 0.001 {
@@ -1358,12 +1362,31 @@ impl eframe::App for OneAmpApp {
         let spectrum = self.audio.get_spectrum_data();
         let waveform = self.audio.get_waveform_data();
         let meter = self.audio.get_meter_data();
-        let recent_paths: Vec<PathBuf> =
-            self.recent.files().iter().map(|r| r.path.clone()).collect();
-        let output_devices = self.refresh_output_devices().to_vec();
-        let current_output_device = self.config.output_device_name.clone();
-        let user_scale = self.user_scale;
-        let sleep_timer_minutes = self.sleep_timer.as_ref().map(|t| t.minutes);
+        let menu = MenuContext {
+            shuffle: self.playlist.is_shuffle_enabled(),
+            repeat: self.state.repeat_mode,
+            always_on_top: self.always_on_top,
+            muted: self.state.volume.muted,
+            crossfade_enabled: self.config.crossfade.enabled,
+            replaygain: self.config.replaygain,
+            mono_enabled: self.config.mono_enabled,
+            loudness_enabled: self.config.loudness_enabled,
+            track_notifications_enabled: self.config.track_notifications_enabled,
+            shade_mode: self.windows.is_shade_mode(),
+            eq_visible: self.windows.is_equalizer_visible(),
+            playlist_visible: self.windows.is_playlist_visible(),
+            detached_windows: self.windows.is_detached(),
+            visualizer_mode: self.windows.main_window_mut().visualizer_mode(),
+            visualizer_options: self.config.visualizer_options,
+            user_scale: self.user_scale,
+            double_size: self.user_scale == Some(self.double_size),
+            output_devices: self.refresh_output_devices().to_vec(),
+            current_output_device: self.config.output_device_name.clone(),
+            recent_paths: self.recent.files().iter().map(|r| r.path.clone()).collect(),
+            sleep_timer_minutes: self.sleep_timer.as_ref().map(|t| t.minutes),
+            stop_after_current: self.stop_after_current,
+            resume_long_files: self.config.resume_long_files,
+        };
 
         // Apply the inline filter (Ctrl+F) by computing a filtered view
         // of the playlist before handing it to the coordinator. The
@@ -1411,29 +1434,13 @@ impl eframe::App for OneAmpApp {
             current_view,
             selected_view,
             &queued_view,
-            self.playlist.is_shuffle_enabled(),
-            !matches!(self.state.repeat_mode, RepeatMode::Off),
-            self.always_on_top,
-            self.state.volume.muted,
-            self.config.crossfade.enabled,
-            self.config.replaygain,
-            self.config.mono_enabled,
-            self.config.loudness_enabled,
-            self.config.track_notifications_enabled,
-            output_devices,
-            current_output_device,
-            recent_paths,
-            user_scale,
-            sleep_timer_minutes,
-            self.stop_after_current,
-            self.config.resume_long_files,
+            menu,
             self.preset_manager
                 .custom_presets()
                 .into_iter()
                 .cloned()
                 .collect(),
             &self.config.playlist_display_format,
-            self.config.visualizer_options,
         );
 
         if let Some(action) = actions.main {

@@ -1,6 +1,6 @@
 //! The sliders of the main window: a thumb of the skin on its rail.
 
-use egui::Pos2;
+use egui::{Pos2, Rect, Vec2};
 
 /// Volume left as it is, in percent: the one that keeps the sound exact.
 const UNTOUCHED: f32 = 100.0;
@@ -84,10 +84,17 @@ impl Slider {
         self.x + (self.value * self.travel()).round() as u32
     }
 
+    /// The rail, in skin pixels.
+    pub fn rect(&self) -> Rect {
+        Rect::from_min_size(
+            Pos2::new(self.x as f32, self.y as f32),
+            Vec2::new(self.width as f32, self.height as f32),
+        )
+    }
+
     /// Whether the rail is at this place of the window, in skin pixels.
     pub fn contains(&self, at: Pos2) -> bool {
-        let (x, y) = (at.x - self.x as f32, at.y - self.y as f32);
-        (0.0..=self.width as f32).contains(&x) && (0.0..=self.height as f32).contains(&y)
+        self.rect().contains(at)
     }
 
     /// Take the thumb, if the mouse is on the slider: as it lies under the

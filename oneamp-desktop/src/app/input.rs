@@ -249,12 +249,12 @@ impl OneAmpApp {
                 self.user_scale = choice;
             }
             MainWindowAction::ToggleDoubleSize => {
-                // Winamp's double-size toggle: 2× when off, back to the
-                // DPI-auto scale when already doubled. We treat "currently
-                // pinned at exactly 2×" as the doubled state; any other
-                // value (auto, or a user-chosen 1×/3×/4×) doubles to 2×.
-                let already_doubled = self.user_scale == Some(2.0);
-                self.user_scale = if already_doubled { None } else { Some(2.0) };
+                let doubled = Some(self.double_size);
+                self.user_scale = if self.user_scale == doubled {
+                    None
+                } else {
+                    doubled
+                };
                 self.mark_dirty();
             }
             MainWindowAction::SetVisualizerMode(mode) => {

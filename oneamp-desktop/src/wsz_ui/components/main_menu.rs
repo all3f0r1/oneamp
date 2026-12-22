@@ -1,30 +1,23 @@
-//! Hierarchical "main menu" popup spawned by the top-left titlebar logo
-//! (skin-space (6,3,9,9), the `TitlebarButton::Menu` slot).
+//! The menus of the main window: the main one, opened with the logo of the
+//! title bar, `O` or the right button, and the one of the visualizer.
 //!
 //! ## Layout
 //!
-//! Top-level panel anchors to the right of the Menu button (just under
-//! the titlebar). Each panel is sized to its widest row's text plus a
-//! fixed gutter, so labels never get truncated and unrelated submenus
-//! don't share their width. Submenus open to the right of the parent
-//! row by default and **flip to the left** when the right side would
-//! overflow the screen — Windows / macOS convention.
+//! Each panel is as wide as its longest label. A submenu opens on the right of
+//! its parent row, or on the left where the screen ends.
 //!
 //! ## Typography
 //!
-//! Text uses the font of the skin (`fonts::skin_font`). Checkmarks and submenu arrows are drawn as
-//! geometric primitives (not glyphs) so they render identically across
-//! bitmap and TTF fonts — drawing them as text caused tofu boxes on
-//! pixel-art bitmap fonts that don't ship `✓` (U+2713) or `▸` (U+25B8).
+//! Text uses the font of the skin (`fonts::skin_font`). Checkmarks and submenu
+//! arrows are drawn as shapes: pixel fonts have neither `✓` nor `▸`.
 //!
 //! ## Dismissal
 //!
-//! Click outside the visible chain closes the menu. The very press that
-//! opened the menu is masked by a one-frame `just_opened` flag — without
-//! it, the press itself (which the Menu button fires on press, not
-//! release) would close the menu the same frame it appeared.
+//! A menu is a window of its own. It closes with Escape, with a press in the
+//! player, or when it loses the keyboard focus to another window.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -83,178 +76,121 @@ impl MenuItem {
     }
 }
 
-/// State held across frames — open/closed plus the path of currently
-/// armed rows down the submenu chain. `armed_path[i]` is the row index
-/// at level `i`; the panel at level `i+1` shows the submenu of that
-/// row. An empty path means only the top-level panel is visible.
+/// Which menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Main,
+    Visualizer,
+}
+
 #[derive(Default)]
 pub struct MainMenu {
-    pub open: bool,
+    /// The open menu, and where its corner is in the main window, in skin
+    /// pixels.
+    open: Option<(MenuKind, Pos2)>,
+    /// The row open at each level: the panel of level `i + 1` is the submenu
+    /// of row `armed_path[i]`.
     armed_path: Vec<usize>,
-    /// True for exactly the first render after `toggle()` opened us.
-    /// The titlebar Menu button fires on press, so the press event that
-    /// opened us is still live this frame — skipping the focus-loss /
-    /// click-outside dismissal on that frame stops the popup viewport
-    /// from closing the instant it appears.
-    just_opened: bool,
-    /// Timestamp of the last close so the Menu button can ignore a press
-    /// that immediately follows a focus-loss-driven dismissal. Without
-    /// this, clicking the open Menu button would close-then-reopen the
-    /// popup in two frames (focus-loss closes; the press the user just
-    /// performed on the main window then re-toggles us open).
-    last_closed_at: Option<std::time::Instant>,
+    /// The menu had the keyboard focus. Some window managers never give it
+    /// to a menu, which then stays open without it.
+    had_focus: bool,
+    closed: Option<Instant>,
 }
 
 impl MainMenu {
-    pub fn new() -> Self {
-        Self::default()
+    /// A press in the player takes the focus from the menu, which may close
+    /// before the press is known of here.
+    const SAME_PRESS: Duration = Duration::from_millis(200);
+
+    pub fn open(&mut self, kind: MenuKind, at: Pos2) {
+        *self = Self {
+            open: Some((kind, at)),
+            ..Self::default()
+        };
     }
 
-    /// Reopen cooldown — see `last_closed_at`. 200 ms is long enough to
-    /// absorb the press-event-after-focus-loss race but short enough that
-    /// the user clicking the Menu button "twice" intentionally re-opens
-    /// the popup as expected.
-    const REOPEN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(200);
+    pub fn is_open(&self) -> Option<MenuKind> {
+        self.open.map(|(kind, _)| kind)
+    }
 
-    pub fn toggle(&mut self) {
-        if self.open {
-            self.close();
-        } else {
-            // Guard against the focus-loss-then-press race: if we closed
-            // very recently, the press that triggered this toggle is the
-            // same press that just stole focus from the popup. Ignore.
-            if self
-                .last_closed_at
-                .is_some_and(|t| t.elapsed() < Self::REOPEN_COOLDOWN)
-            {
-                return;
-            }
-            self.open = true;
-            self.just_opened = true;
+    /// Close the menu, for a press in the player. True if there was one: a
+    /// press on its button is meant to close it, not to open it again.
+    pub fn dismiss(&mut self) -> bool {
+        let just_closed = self.closed.is_some_and(|t| t.elapsed() < Self::SAME_PRESS);
+        let open = self.open.is_some();
+        self.close();
+        open || just_closed
+    }
+
+    fn close(&mut self) {
+        if self.open.is_some() {
+            *self = Self {
+                closed: Some(Instant::now()),
+                ..Self::default()
+            };
         }
     }
 
-    pub fn close(&mut self) {
-        if self.open {
-            self.last_closed_at = Some(std::time::Instant::now());
-        }
-        self.open = false;
-        self.armed_path.clear();
-        self.just_opened = false;
-    }
-
-    /// Render the menu chain as a standalone OS sub-viewport (a popup
-    /// window) and return the picked action, if any.
+    /// Show the open menu, with `items`, and return what was picked.
     ///
-    /// Using a real OS sub-viewport (via `Context::show_viewport_immediate`)
-    /// frees the menu from the main window's clipping rect — at `1×` the
-    /// player is only 275 px wide, but the popup floats above the screen
-    /// and can extend wherever it needs to. The popup is undecorated,
-    /// transparent (only the panels are opaque) and `AlwaysOnTop`; click
-    /// outside steals focus and the focus-loss check inside the closure
-    /// closes us. Escape and OS-level close requests also dismiss.
-    ///
-    /// Layout: panels are first laid out in coords local to the menu
-    /// button (i.e. local to the popup origin), then the popup is
-    /// positioned at the menu button's screen position and sized to the
-    /// chain's bounding box. The closure re-uses the same local
-    /// coordinates to paint and hit-test, so a flip-left at layout time
-    /// (when a submenu would walk off-monitor to the right) shows up
-    /// correctly inside the popup. Supports arbitrarily deep submenus by
-    /// walking `armed_path` each frame.
+    /// It is a window of the system, without borders and above the others:
+    /// the player is too small for it.
     pub fn render(
         &mut self,
         parent_ctx: &egui::Context,
         scale: f32,
         items: &[MenuItem],
     ) -> Option<MainWindowAction> {
-        if !self.open {
-            return None;
-        }
-
+        let (_, at) = self.open?;
         let font_id = crate::fonts::skin_font(10.0 * scale);
         let row_h = (font_id.size + 4.0 * scale).max(14.0 * scale);
 
-        // 1. Screen-space position of the Menu button (logical points).
-        //    The popup's top-left lands here so panel 0 sits directly
-        //    under it.
-        let (popup_screen_pos, monitor_size) = parent_ctx.input(|i| {
+        let (window, screen, escape) = parent_ctx.input(|i| {
             let v = i.viewport();
-            let outer = v.outer_rect.map(|r| r.min).unwrap_or(Pos2::ZERO);
-            let mon = v.monitor_size.unwrap_or(Vec2::splat(4096.0));
             (
-                Pos2::new(outer.x + 6.0 * scale, outer.y + 13.0 * scale),
-                mon,
+                v.outer_rect.map_or(Pos2::ZERO, |r| r.min),
+                v.monitor_size.unwrap_or(Vec2::splat(4096.0)),
+                i.key_pressed(egui::Key::Escape),
             )
         });
-
-        // 2. Compute the panel chain layout in popup-local coords. The
-        //    chain is `armed_path.len() + 1` panels deep; each panel
-        //    knows its rect and the slice of `items` it draws.
+        let corner = window + at.to_vec2() * scale;
         let panels = layout_panels(
-            parent_ctx,
             items,
             &self.armed_path,
-            &font_id,
-            scale,
+            |items| panel_width(parent_ctx, items, &font_id, scale),
             row_h,
-            popup_screen_pos,
-            monitor_size,
+            around(corner, screen),
         );
-        if panels.is_empty() {
-            // Defensive: should never happen, but if the top-level item
-            // list was empty we'd close rather than spawn an empty popup.
-            self.close();
-            return None;
-        }
+        // What the window of the menu has to cover, from the corner.
+        let all = panels
+            .iter()
+            .fold(Rect::NOTHING, |all, p| all.union(p.rect));
 
-        // 3. Bounding box of all panels (in popup-local coords) drives
-        //    the popup's inner size. Panels can sit at negative x when a
-        //    submenu flipped left of the parent, so we offset everything
-        //    so the leftmost panel is at x=0 — and shift the popup
-        //    position by the same amount so the menu button stays aligned
-        //    with the row 0 of panel 0.
-        let min_x = panels.iter().map(|p| p.rect.min.x).fold(0.0_f32, f32::min);
-        let max_x = panels.iter().map(|p| p.rect.max.x).fold(0.0_f32, f32::max);
-        let max_y = panels.iter().map(|p| p.rect.max.y).fold(0.0_f32, f32::max);
-        let popup_origin = Pos2::new(popup_screen_pos.x + min_x, popup_screen_pos.y);
-        let popup_size = Vec2::new(max_x - min_x, max_y);
-        let panel_shift = Vec2::new(-min_x, 0.0);
-
-        // 4. Spawn the immediate viewport. The closure runs synchronously
-        //    in the same pass and returns (picked, new_armed_path, close).
-        let armed_path_in = self.armed_path.clone();
-        let just_opened = std::mem::take(&mut self.just_opened);
-        let ppp = parent_ctx.pixels_per_point();
-        let viewport_id = egui::ViewportId::from_hash_of("oneamp_main_menu");
-
-        let (picked, new_armed_path, should_close) = parent_ctx.show_viewport_immediate(
-            viewport_id,
+        let armed_path = std::mem::take(&mut self.armed_path);
+        let mut had_focus = self.had_focus;
+        let (picked, next_armed, close) = parent_ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("oneamp_main_menu"),
             egui::ViewportBuilder::default()
                 .with_title("OneAmp menu")
-                .with_inner_size(popup_size)
-                .with_position(popup_origin)
+                .with_inner_size(all.size())
+                .with_position(corner + all.min.to_vec2())
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_transparent(true)
                 .with_window_level(egui::WindowLevel::AlwaysOnTop)
                 .with_active(true)
                 .with_taskbar(false),
-            |popup_ctx, _class| {
-                // Keep the popup's render-scale aligned with the parent's
-                // so menu text physical size matches the rest of the
-                // player regardless of the OS-reported monitor ppp.
-                let _ = ppp;
-
+            |ctx, _class| {
                 let mut picked: Option<MainWindowAction> = None;
-                let mut next_armed: Vec<usize> = Vec::with_capacity(armed_path_in.len() + 1);
+                let mut next_armed: Vec<usize> = Vec::with_capacity(armed_path.len() + 1);
 
                 egui::Area::new(egui::Id::new("oneamp_main_menu_area"))
                     .fixed_pos(Pos2::ZERO)
                     .order(egui::Order::Foreground)
-                    .show(popup_ctx, |ui| {
+                    .show(ctx, |ui| {
                         for (level, panel) in panels.iter().enumerate() {
-                            let rect = panel.rect.translate(panel_shift);
+                            let rect = panel.rect.translate(-all.min.to_vec2());
+                            let armed = armed_path.get(level).copied();
                             Self::paint_panel(ui, rect);
 
                             let any_with_checked = panel.items.iter().any(|i| i.checked.is_some());
@@ -271,15 +207,13 @@ impl MainMenu {
                                     egui::Id::new(("menu_row", level, i)),
                                     Sense::click(),
                                 );
-                                let is_armed = armed_path_in.get(level).copied() == Some(i);
-                                let highlighted = response.hovered() || is_armed;
                                 Self::paint_row(
                                     ui,
                                     row_rect,
                                     item,
                                     scale,
                                     &font_id,
-                                    highlighted,
+                                    response.hovered() || armed == Some(i),
                                     any_with_checked,
                                 );
 
@@ -307,60 +241,46 @@ impl MainMenu {
                                 }
                             }
 
-                            // Hover-arm policy at this level:
-                            // - Cursor on a parent row in this panel →
-                            //   arm it (open / switch its submenu).
-                            // - Cursor on a leaf row in this panel →
-                            //   disarm: the previously-open submenu must
-                            //   close, otherwise hovering "Crossfade"
-                            //   after passing through "Output device"
-                            //   leaves the output submenu dangling.
-                            // - Cursor outside every row of this panel →
-                            //   keep last-frame's armed parent. This is
-                            //   the moment the cursor is traversing the
-                            //   gap toward the child panel, or already
-                            //   inside the child panel (where row hits
-                            //   at this level are false). Dropping armed
-                            //   then would flicker the child closed.
+                            // On a row, open its submenu or close the one of
+                            // another row. Off the rows of this panel, the
+                            // mouse may be on its way to the submenu.
                             let next_idx = if hovered_any_row {
                                 hovered_submenu
                             } else {
-                                armed_path_in.get(level).copied().filter(|&i| {
+                                armed.filter(|&i| {
                                     panel.items.get(i).is_some_and(|it| !it.submenu.is_empty())
                                 })
                             };
-                            if let Some(idx) = next_idx {
-                                next_armed.push(idx);
-                            }
+                            next_armed.extend(next_idx);
                         }
                     });
 
-                // Dismissal. Focus loss is the primary mechanism — when
-                // the user clicks anywhere outside the popup the OS pulls
-                // focus and we read `!i.focused` next frame. We also
-                // honour Escape and any OS-level close request (Alt+F4,
-                // compositor dismiss). The `just_opened` guard skips the
-                // focus check on the first frame because the popup
-                // hasn't actually gained focus yet on some compositors.
-                let close = popup_ctx.input(|i| {
-                    let lost_focus = !just_opened && !i.focused;
-                    i.viewport().close_requested() || i.key_pressed(egui::Key::Escape) || lost_focus
+                let close = ctx.input(|i| {
+                    had_focus |= i.focused;
+                    // Next to a short panel, the window is see-through.
+                    let beside = i.pointer.any_pressed()
+                        && i.pointer.latest_pos().is_some_and(|at| {
+                            let at = at + all.min.to_vec2();
+                            !panels.iter().any(|panel| panel.rect.contains(at))
+                        });
+                    i.viewport().close_requested()
+                        || i.key_pressed(egui::Key::Escape)
+                        || (had_focus && !i.focused)
+                        || beside
                 });
                 if close || picked.is_some() {
-                    popup_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                // Repaint while we're open so hover state stays live —
-                // without this the popup only repaints on input which
-                // makes submenu arming feel sluggish when the cursor
-                // hovers without clicking.
-                popup_ctx.request_repaint();
+                // The rows light up under the mouse at once.
+                ctx.request_repaint();
 
                 (picked, next_armed, close)
             },
         );
 
-        self.armed_path = new_armed_path;
-        if picked.is_some() || should_close {
+        self.armed_path = next_armed;
+        self.had_focus = had_focus;
+        if picked.is_some() || close || escape {
             self.close();
         }
         picked
@@ -504,80 +424,69 @@ fn panel_width(ctx: &egui::Context, items: &[MenuItem], font_id: &FontId, scale:
     (max_text + left_gutter + right_gutter).ceil()
 }
 
-/// Lazily-resolved slice of items at one panel of the chain, plus the
-/// rect (in popup-local coords) where that panel paints. Built by
-/// `layout_panels` so both sizing the popup viewport and rendering its
-/// contents read from the same source of truth.
-struct PanelLayout<'a> {
+/// An open menu or submenu, and where it is from the corner of the first.
+#[derive(Clone, Copy)]
+struct Panel<'a> {
     items: &'a [MenuItem],
     rect: Rect,
 }
 
-/// Walk the armed-path chain and produce a panel layout: one
-/// `PanelLayout` per visible level (top-level + each open submenu).
-/// Coordinates are local to the *menu button* (i.e. the popup origin),
-/// so panel 0 starts at (0, 0). Submenus default-anchor to the right
-/// edge of the parent row, flipping to the left when the right side
-/// would push past the monitor's right edge.
-#[allow(clippy::too_many_arguments)]
-fn layout_panels<'a>(
-    ctx: &egui::Context,
-    root_items: &'a [MenuItem],
-    armed_path: &[usize],
-    font_id: &FontId,
-    scale: f32,
-    row_h: f32,
-    popup_screen_pos: Pos2,
-    monitor_size: Vec2,
-) -> Vec<PanelLayout<'a>> {
-    let mut out: Vec<PanelLayout<'a>> = Vec::with_capacity(armed_path.len() + 1);
-    let mut current: &'a [MenuItem] = root_items;
-    let mut anchor = Pos2::ZERO;
-
-    // Monitor bound for the flip-left heuristic, expressed in popup-local
-    // coords (subtracting popup origin from monitor edge). Negative means
-    // we have already overflowed — clamp anyway and let the popup span
-    // off-screen rather than refuse to paint.
-    let monitor_max_local = monitor_size.x - popup_screen_pos.x;
-
-    let mut level: usize = 0;
-    loop {
-        let w = panel_width(ctx, current, font_id, scale);
-        let h = row_h * current.len() as f32;
-        let rect = Rect::from_min_size(anchor, Vec2::new(w, h));
-        out.push(PanelLayout {
-            items: current,
-            rect,
-        });
-
-        let Some(&idx) = armed_path.get(level) else {
-            break;
-        };
-        let Some(parent_item) = current.get(idx) else {
-            break;
-        };
-        if parent_item.submenu.is_empty() {
-            break;
-        }
-        let child = &parent_item.submenu;
-        let child_w = panel_width(ctx, child, font_id, scale);
-        let prefer_right = anchor.x + w + child_w <= monitor_max_local;
-        let child_x = if prefer_right {
-            anchor.x + w
-        } else {
-            anchor.x - child_w
-        };
-        let child_y = anchor.y + idx as f32 * row_h;
-        anchor = Pos2::new(child_x, child_y);
-        current = child;
-        level += 1;
-    }
-    out
+/// The screen, seen from `corner`. Only its size is known: of several next to
+/// each other, the first one is taken for the others.
+fn around(corner: Pos2, screen: Vec2) -> Rect {
+    let on_screen = Vec2::new(
+        corner.x.rem_euclid(screen.x.max(1.0)),
+        corner.y.rem_euclid(screen.y.max(1.0)),
+    );
+    Rect::from_min_size(Pos2::ZERO - on_screen, screen)
 }
 
-/// Snapshot of every flag/value the main menu reads. Pushed in by the
-/// app once per frame.
+/// The menu, then the submenu of each armed row, all within `room`.
+fn layout_panels<'a>(
+    root: &'a [MenuItem],
+    armed_path: &[usize],
+    width: impl Fn(&[MenuItem]) -> f32,
+    row_h: f32,
+    room: Rect,
+) -> Vec<Panel<'a>> {
+    let size = |items: &[MenuItem]| Vec2::new(width(items), row_h * items.len() as f32);
+    let fit = |at: Pos2, size: Vec2| {
+        let at = at.min(room.max - size).max(room.min);
+        Rect::from_min_size(at, size)
+    };
+    let mut panels = vec![Panel {
+        items: root,
+        rect: fit(Pos2::ZERO, size(root)),
+    }];
+    for &row in armed_path {
+        let Panel { items, rect } = panels[panels.len() - 1];
+        let Some(items) = items.get(row).map(|item| &item.submenu[..]) else {
+            break;
+        };
+        if items.is_empty() {
+            break;
+        }
+        let size = size(items);
+        let right = rect.right() + size.x <= room.right();
+        let x = if right {
+            rect.right()
+        } else {
+            rect.left() - size.x
+        };
+        let at = Pos2::new(x, rect.top() + row as f32 * row_h);
+        panels.push(Panel {
+            items,
+            rect: fit(at, size),
+        });
+    }
+    panels
+}
+
+/// What the menus and the buttons of the main window show as switched on or
+/// chosen. Handed over by the app for each frame.
 pub struct MenuContext {
+    pub shuffle: bool,
+    pub repeat: oneamp_core::RepeatMode,
     pub always_on_top: bool,
     pub muted: bool,
     pub crossfade_enabled: bool,
@@ -592,6 +501,7 @@ pub struct MenuContext {
     pub visualizer_mode: VisualizerMode,
     pub visualizer_options: super::visualization::VisualizerOptions,
     pub user_scale: Option<f32>,
+    pub double_size: bool,
     pub output_devices: Vec<String>,
     pub current_output_device: Option<String>,
     pub recent_paths: Vec<PathBuf>,
@@ -605,9 +515,72 @@ pub struct MenuContext {
     pub resume_long_files: bool,
 }
 
-/// Build the full menu tree from `ctx`. All labels are in English to
-/// match the rest of the player UI.
-pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
+/// What is in a menu. All labels are in English, as the rest of the player.
+pub fn menu_items(kind: MenuKind, ctx: &MenuContext) -> Vec<MenuItem> {
+    match kind {
+        MenuKind::Main => main_menu(ctx),
+        MenuKind::Visualizer => visualizer_menu(ctx),
+    }
+}
+
+fn visualizer_menu(ctx: &MenuContext) -> Vec<MenuItem> {
+    use super::visualization::{FalloffSpeed as Fs, OscilloscopeStyle as Os};
+    use MainWindowAction as A;
+    use VisualizerMode as Vm;
+
+    let options = ctx.visualizer_options;
+    let mode = |label, mode| {
+        MenuItem::toggle(
+            label,
+            A::SetVisualizerMode(mode),
+            ctx.visualizer_mode == mode,
+        )
+    };
+    let falloff = |label, speed| {
+        MenuItem::toggle(
+            label,
+            A::SetSpectrumFalloff(speed),
+            options.spectrum_falloff == speed,
+        )
+    };
+    let style = |label, style| {
+        MenuItem::toggle(
+            label,
+            A::SetOscilloscopeStyle(style),
+            options.oscilloscope_style == style,
+        )
+    };
+    vec![
+        mode("Spectrum", Vm::Spectrum),
+        mode("Oscilloscope", Vm::Oscilloscope),
+        mode("Peak meter", Vm::PeakMeter),
+        mode("Off", Vm::Off),
+        MenuItem::toggle(
+            "Spectrum peak hold",
+            A::SetSpectrumPeakHold(!options.spectrum_peak_hold),
+            options.spectrum_peak_hold,
+        )
+        .with_separator(),
+        MenuItem::parent(
+            "Spectrum falloff",
+            vec![
+                falloff("Slow", Fs::Slow),
+                falloff("Medium", Fs::Medium),
+                falloff("Fast", Fs::Fast),
+            ],
+        ),
+        MenuItem::parent(
+            "Oscilloscope style",
+            vec![
+                style("Lines", Os::Lines),
+                style("Dots", Os::Dots),
+                style("Solid", Os::Solid),
+            ],
+        ),
+    ]
+}
+
+fn main_menu(ctx: &MenuContext) -> Vec<MenuItem> {
     use MainWindowAction as A;
 
     let mut recent_items: Vec<MenuItem> = ctx
@@ -679,71 +652,9 @@ pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
         ));
     }
 
-    use super::visualization::{FalloffSpeed as Fs, OscilloscopeStyle as Os};
-    let vopts = ctx.visualizer_options;
-    let falloff_menu = vec![
-        MenuItem::toggle(
-            "Slow",
-            A::SetSpectrumFalloff(Fs::Slow),
-            vopts.spectrum_falloff == Fs::Slow,
-        ),
-        MenuItem::toggle(
-            "Medium",
-            A::SetSpectrumFalloff(Fs::Medium),
-            vopts.spectrum_falloff == Fs::Medium,
-        ),
-        MenuItem::toggle(
-            "Fast",
-            A::SetSpectrumFalloff(Fs::Fast),
-            vopts.spectrum_falloff == Fs::Fast,
-        ),
-    ];
-    let osc_style_menu = vec![
-        MenuItem::toggle(
-            "Lines",
-            A::SetOscilloscopeStyle(Os::Lines),
-            vopts.oscilloscope_style == Os::Lines,
-        ),
-        MenuItem::toggle(
-            "Dots",
-            A::SetOscilloscopeStyle(Os::Dots),
-            vopts.oscilloscope_style == Os::Dots,
-        ),
-        MenuItem::toggle(
-            "Solid",
-            A::SetOscilloscopeStyle(Os::Solid),
-            vopts.oscilloscope_style == Os::Solid,
-        ),
-    ];
-    let visualizer_menu = vec![
-        MenuItem::toggle(
-            "Spectrum",
-            A::SetVisualizerMode(VisualizerMode::Spectrum),
-            ctx.visualizer_mode == VisualizerMode::Spectrum,
-        ),
-        MenuItem::toggle(
-            "Oscilloscope",
-            A::SetVisualizerMode(VisualizerMode::Oscilloscope),
-            ctx.visualizer_mode == VisualizerMode::Oscilloscope,
-        ),
-        MenuItem::toggle(
-            "Off",
-            A::SetVisualizerMode(VisualizerMode::Off),
-            ctx.visualizer_mode == VisualizerMode::Off,
-        )
-        .with_separator(),
-        MenuItem::toggle(
-            "Spectrum peak hold",
-            A::SetSpectrumPeakHold(!vopts.spectrum_peak_hold),
-            vopts.spectrum_peak_hold,
-        ),
-        MenuItem::parent("Spectrum falloff", falloff_menu),
-        MenuItem::parent("Oscilloscope style", osc_style_menu),
-    ];
-
     let display_menu = vec![
         MenuItem::parent("Scale", scale_menu),
-        MenuItem::parent("Visualizer", visualizer_menu),
+        MenuItem::parent("Visualizer", visualizer_menu(ctx)),
         MenuItem::toggle("Mini mode (shade)", A::ToggleShade, ctx.shade_mode).with_separator(),
         MenuItem::toggle("Equalizer", A::ToggleEqualizer, ctx.eq_visible),
         MenuItem::toggle("Playlist", A::TogglePlaylist, ctx.playlist_visible),
@@ -864,7 +775,30 @@ pub fn build_menu_items(ctx: &MenuContext) -> Vec<MenuItem> {
 
 #[cfg(test)]
 mod tests {
-    use super::ellipsize;
+    use super::*;
+
+    #[test]
+    fn menus_stay_on_the_screen() {
+        let leaf = || MenuItem::action("x", MainWindowAction::Quit);
+        let wide = MenuItem::parent("wide", (0..10).map(|_| leaf()).collect());
+        let root = [leaf(), wide];
+        let width = |items: &[MenuItem]| if items.len() == 10 { 200.0 } else { 100.0 };
+        let layout = |corner: Pos2| {
+            let room = around(corner, Vec2::new(1000.0, 800.0));
+            let panels = layout_panels(&root, &[1, 3], width, 20.0, room);
+            let [menu, submenu] = &panels[..] else {
+                panic!("{} panels", panels.len());
+            };
+            assert!(room.contains_rect(menu.rect) && room.contains_rect(submenu.rect));
+            (menu.rect.min, submenu.rect.min)
+        };
+        let at = |x: f32, y: f32| Pos2::new(x, y);
+        assert_eq!(layout(at(10.0, 10.0)), (at(0.0, 0.0), at(100.0, 20.0)));
+        // No room on the right for the submenu, nor below.
+        assert_eq!(layout(at(750.0, 750.0)), (at(0.0, 0.0), at(-200.0, -150.0)));
+        // Nor for the menu, on the second screen.
+        assert_eq!(layout(at(1950.0, 10.0)).0, at(-50.0, 0.0));
+    }
 
     #[test]
     fn ellipsize_counts_chars_not_bytes() {

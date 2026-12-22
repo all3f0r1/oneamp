@@ -146,6 +146,11 @@ plays, `Del` removes, `Q` queues, `Ctrl+A` selects all.
 The mouse wheel sets the volume from anywhere on the player, the balance
 over its slider, and seeks over the seek bar.
 
+The right button opens the main menu, or the one of the visualizer over it. The
+window moves by any place that isn't a button. On the left, `O` opens the main
+menu, `A` keeps the player above the other windows, `D` doubles its size and `V`
+opens the menu of the visualizer.
+
 Equalizer window: `1`–`0` raise and `Q`–`P` lower the ten bands, `` ` ``
 / `Tab` preamp, `N` EQ on / off, `A` AUTO.
 

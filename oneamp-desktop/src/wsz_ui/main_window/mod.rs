@@ -1,19 +1,18 @@
 mod input;
 mod paint;
+mod spots;
 
+use super::components::visualization::VisualizerOptions;
 use super::components::{
-    BitrateDisplay, ChannelState, MainMenu, MenuContext, MonoStereoDisplay, Oscilloscope,
-    SpectrumAnalyzer, TitleScroller, build_menu_items,
-};
-use super::components::{
-    ButtonManager, Clutterbar, DigitalDisplay, PlayState, PlayStateIndicator, Slider,
-    TitlebarButtons, WinampButton,
+    Clock, MainMenu, MenuContext, Oscilloscope, PeakMeter, Slider, SpectrumAnalyzer, TitleScroller,
+    menu_items,
 };
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
 use oneamp_core::wsz::skin::WszSkin;
-use oneamp_core::{AudioEngine, AudioEvent};
+use oneamp_core::{AudioEngine, AudioEvent, RepeatMode};
+use spots::Spot;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -149,10 +148,8 @@ pub enum MainWindowAction {
     /// → Échelle submenu. `None` falls back to the DPI-derived auto
     /// heuristic; `Some(n)` forces a specific `pixels_per_point` value.
     SetUserScale(Option<f32>),
-    /// Toggle Winamp's "double size" mode (clutterbar `D`). Flips the
-    /// player between its native 1× pixel scale and 2×, reusing the
-    /// existing `user_scale` override. A second press returns to the
-    /// DPI-derived auto scale.
+    /// Winamp's double size (`D` of the strip on the left): twice the scale
+    /// that fits the display, or back to it.
     ToggleDoubleSize,
     /// User picked a visualizer mode from the Affichage → Visualiseur
     /// submenu. Same enum as the click-cycle on the visualizer zone.
@@ -190,59 +187,74 @@ pub enum MainWindowAction {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayState {
+    Stopped,
+    Playing,
+    /// Playing, but waiting for data.
+    Buffering,
+    Paused,
+}
+
+/// What is in the file that plays, for the small displays. 0: not known.
+#[derive(Debug, Clone, Copy, Default)]
+struct Format {
+    kbps: u32,
+    hertz: u32,
+    channels: u16,
+}
+
+impl Format {
+    /// In full: the displays have no room for all of it.
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.kbps > 0 {
+            parts.push(format!("{} kbps", self.kbps));
+        }
+        if self.hertz > 0 {
+            parts.push(format!("{} kHz", self.hertz as f32 / 1000.0));
+        }
+        match self.channels {
+            0 => {}
+            1 => parts.push("mono".to_string()),
+            2 => parts.push("stereo".to_string()),
+            n => parts.push(format!("{n} channels")),
+        }
+        parts.join(", ")
+    }
+}
+
 pub struct WszMainWindow {
-    pub(super) renderer: WszRenderer,
-    pub(super) buttons: ButtonManager,
-    pub(super) position_slider: Slider,
-    pub(super) volume_slider: Slider,
-    pub(super) balance_slider: Slider,
-    pub(super) wheel: super::Wheel,
-    pub(super) display: DigitalDisplay,
-    pub(super) play_state: PlayStateIndicator,
-    pub(super) spectrum: SpectrumAnalyzer,
-    pub(super) oscilloscope: Oscilloscope,
-    pub(super) peak_meter: crate::wsz_ui::components::visualization::PeakMeter,
-    pub(super) mono_stereo: MonoStereoDisplay,
-    pub(super) bitrate_display: BitrateDisplay,
-    pub(super) title_scroller: TitleScroller,
+    renderer: WszRenderer,
+    /// Where the button of the mouse went down, until it comes up.
+    pressed: Option<Spot>,
+    position_slider: Slider,
+    volume_slider: Slider,
+    balance_slider: Slider,
+    wheel: super::Wheel,
+    clock: Clock,
+    play_state: PlayState,
+    format: Option<Format>,
+    spectrum: SpectrumAnalyzer,
+    oscilloscope: Oscilloscope,
+    peak_meter: PeakMeter,
+    title_scroller: TitleScroller,
     /// Last volume and mute, and balance, heard of: a change is announced
     /// in the title display.
-    pub(super) volume: Option<(f32, bool)>,
-    pub(super) balance: Option<f32>,
-    pub(super) titlebar: TitlebarButtons,
-    pub(super) clutterbar: Clutterbar,
-    /// Active visualizer in the (24,43) 76×16 zone. Cycled by clicking the
-    /// zone (Winamp behaviour). Off hides the spectrum sprites.
-    pub(super) visualizer_mode: VisualizerMode,
-    /// Hierarchical popup spawned by the top-left logo (titlebar menu
-    /// button). Owns its open/closed state across frames; rendering
-    /// runs after every other paint so the submenu chain sits on top
-    /// of the rest of the player.
-    pub(super) main_menu: MainMenu,
-    /// Snapshot of every toggle/selection the menu reads — pushed in
-    /// once per frame by the coordinator via `set_menu_context`.
-    /// Lives here so `render_main_menu` can borrow it without the
-    /// coordinator passing a long arg list through the show() chain.
-    pub(super) menu_context: Option<MenuContext>,
-
-    pub(super) is_playing: bool,
-    pub(super) is_paused: bool,
-    /// True once a track has been loaded — drives the visibility of the time
-    /// digits, KBPS/KHZ readouts, and play-state LED. Winamp keeps these
-    /// slots blank before any track is loaded; we do the same so a fresh
-    /// launch matches.
-    pub(super) has_track: bool,
-    /// Soft-focus flag pushed in by the coordinator. Combined with the OS
-    /// focus signal to decide whether to draw the titlebar's active or
-    /// inactive strip — the OS only knows about the shared viewport, so
-    /// this is how main goes "inactive" when the user clicks into the EQ
-    /// or playlist sub-area.
-    pub(super) soft_focused: bool,
-    pub(super) mouse_pressed: bool,
+    volume: Option<(f32, bool)>,
+    balance: Option<f32>,
+    /// Changed with a click on it, as in Winamp.
+    visualizer_mode: VisualizerMode,
+    main_menu: MainMenu,
+    menu_context: Option<MenuContext>,
+    /// Soft-focus flag pushed in by the coordinator: the OS only knows about
+    /// the shared viewport, so this is how main goes "inactive" when the user
+    /// clicks into the EQ or playlist sub-area.
+    soft_focused: bool,
     /// When false, the OS provides window chrome — the in-skin drag handler
     /// must stay off, otherwise its `StartDrag` fights the compositor and
     /// traps the pointer in a perpetual move loop.
-    pub(super) custom_chrome: bool,
+    custom_chrome: bool,
 }
 
 impl WszMainWindow {
@@ -259,33 +271,26 @@ impl WszMainWindow {
     pub fn new(skin: Arc<WszSkin>, scale: f32, custom_chrome: bool) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
-            buttons: ButtonManager::new(),
+            pressed: None,
             position_slider: Slider::position(),
             volume_slider: Slider::volume(),
             balance_slider: Slider::balance(),
             wheel: Default::default(),
-            display: DigitalDisplay::new(),
-            play_state: PlayStateIndicator::new(),
+            clock: Clock::default(),
+            play_state: PlayState::Stopped,
+            format: None,
             spectrum: SpectrumAnalyzer::new(),
             oscilloscope: Oscilloscope::new(),
-            peak_meter: crate::wsz_ui::components::visualization::PeakMeter::new(),
-            mono_stereo: MonoStereoDisplay::new(),
-            bitrate_display: BitrateDisplay::new(),
+            peak_meter: PeakMeter::new(),
             title_scroller: TitleScroller::new(),
             volume: None,
             balance: None,
-            titlebar: TitlebarButtons::new(),
-            clutterbar: Clutterbar::new(),
             visualizer_mode: VisualizerMode::Spectrum,
-            main_menu: MainMenu::new(),
+            main_menu: MainMenu::default(),
             menu_context: None,
-            is_playing: false,
-            is_paused: false,
-            has_track: false,
             // Start focused — fresh launch should show the active titlebar
             // until the user clicks into a docked sub-window.
             soft_focused: true,
-            mouse_pressed: false,
             custom_chrome,
         }
     }
@@ -305,98 +310,29 @@ impl WszMainWindow {
         waveform_data: &oneamp_core::WaveformSnapshot,
         meter_data: &oneamp_core::MeterSnapshot,
     ) -> Option<MainWindowAction> {
-        let scale = self.renderer.get_scale();
-        let window_size = Vec2::new(275.0 * scale, 116.0 * scale);
+        if !spectrum_data.is_empty() {
+            self.spectrum.update(spectrum_data);
+        }
+        if !waveform_data.is_empty() {
+            self.oscilloscope.update(waveform_data);
+        }
+        self.peak_meter.update(meter_data);
 
-        let delta_time = ctx.input(|i| i.unstable_dt);
-
-        // Direct painting - no window wrapper. The Area closure returns the
-        // action it produced; we extract it via InnerResponse so the borrow
-        // checker doesn't complain about moving an outer `let mut action`
-        // through an FnOnce.
-        let inner = egui::Area::new(egui::Id::new("wsz_main_window"))
+        let size = Vec2::new(275.0, 116.0) * self.renderer.get_scale();
+        egui::Area::new(egui::Id::new("wsz_main_window"))
             .fixed_pos(Pos2::ZERO)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                ui.set_min_size(window_size);
-                ui.set_max_size(window_size);
-
-                let area_rect = ui.max_rect();
-                let offset = area_rect.min;
-
-                // Refresh button press visuals BEFORE we render them.
-                // `handle_input` runs at the end of this closure and would
-                // otherwise leave the rendered sprite one frame behind the
-                // pointer state — the press feedback wouldn't show until
-                // the *next* repaint, which on a static window means it
-                // doesn't show at all until the user moves the mouse.
-                let scale = self.renderer.get_scale();
-                let (mouse_pos_pre, is_pressed_pre) =
-                    ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
-                self.buttons
-                    .update_all(mouse_pos_pre, is_pressed_pre, offset, scale);
-
-                self.render_background(ui, offset);
-                if self.custom_chrome {
-                    // `self.soft_focused` is the single source of truth for
-                    // main-titlebar state — the coordinator already folds
-                    // the OS focus signal into it (`os_focused &&
-                    // active_subwindow == Main`), so consulting `i.focused`
-                    // here too would just AND the same bit twice and, on
-                    // compositors that report `i.focused == false` for our
-                    // undecorated/transparent viewport, would force the
-                    // titlebar permanently inactive. The EQ and playlist
-                    // windows already follow this pattern with their own
-                    // `self.focused`.
-                    self.titlebar.active = self.soft_focused;
-                    // None means `AudioEngine::new()` failed in
-                    // AudioController::new(). Surface the spec's
-                    // alternate y=57/72 strip so the user notices.
-                    self.titlebar.audio_failed = audio_engine.is_none();
-                    self.titlebar.render(&mut self.renderer, ui, offset);
-                }
-                self.clutterbar.render(&mut self.renderer, ui, offset);
-                self.render_visualization(
-                    ui,
-                    offset,
-                    spectrum_data,
-                    waveform_data,
-                    meter_data,
-                    delta_time,
-                );
-                if self.has_track {
-                    self.render_play_state(ui, offset);
-                    self.render_display(ui, offset);
-                    self.bitrate_display.render(&mut self.renderer, ui, offset);
-                }
-                if self.position_slider.is_held() {
-                    let (to, total) = (self.position_slider.value(), self.display.total_time);
-                    self.title_scroller.show_message(format!(
-                        "Seek to: {}/{} ({:.0}%)",
-                        super::fmt_hms(to * total),
-                        super::fmt_hms(total),
-                        to * 100.0
-                    ));
-                }
-                self.title_scroller.render(&mut self.renderer, ui, offset);
-                self.render_position_slider(ui, offset);
-                self.render_buttons(ui, offset);
-                self.render_volume_slider(ui, offset);
-                self.render_balance_slider(ui, offset);
-                let action = self.handle_input(ui, ctx, offset);
-                let drag_action = self.handle_window_drag(ui, ctx, offset);
-                // Drive the titlebar menu LAST. The popup itself paints
-                // in its own OS sub-viewport (see `MainMenu::render`), so
-                // this call doesn't touch the parent `ui` — it just
-                // spawns / refreshes the popup and reads back the
-                // user's pick. Z-ordering against the parent player is
-                // handled by the OS (the popup is `AlwaysOnTop`).
-                let menu_action = self.drive_main_menu(ctx);
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                let offset = ui.max_rect().min;
+                let action = self.handle_input(ui, offset);
+                self.paint(ui, offset, audio_engine.is_none());
+                let picked = self.show_menu(ctx);
                 self.render_tips(ui, offset);
-                action.or(drag_action).or(menu_action)
-            });
-
-        inner.inner
+                action.or(picked)
+            })
+            .inner
     }
 
     /// What the title display shows.
@@ -404,28 +340,7 @@ impl WszMainWindow {
         self.title_scroller.set_text(title);
     }
 
-    /// Sync toggle button on/off state with the rest of the app. Called from
-    /// the app loop after state updates.
-    pub fn set_shuffle(&mut self, on: bool) {
-        self.buttons.set_toggle(WinampButton::Shuffle, on);
-    }
-
-    pub fn set_repeat_on(&mut self, on: bool) {
-        self.buttons.set_toggle(WinampButton::Repeat, on);
-    }
-
-    pub fn set_equalizer_visible(&mut self, on: bool) {
-        self.buttons.set_toggle(WinampButton::EqToggle, on);
-    }
-
-    pub fn set_playlist_visible(&mut self, on: bool) {
-        self.buttons.set_toggle(WinampButton::PlToggle, on);
-    }
-
-    /// Soft-focus setter pushed in by the coordinator. The titlebar's
-    /// `active` flag combines this with the OS focus signal so the main
-    /// player goes inactive when the user clicks into a docked sub-window
-    /// even though the OS still considers our viewport focused.
+    /// Soft-focus setter pushed in by the coordinator, see `soft_focused`.
     pub fn set_soft_focused(&mut self, focused: bool) {
         self.soft_focused = focused;
     }
@@ -441,91 +356,70 @@ impl WszMainWindow {
         self.visualizer_mode = mode;
     }
 
-    /// Push the user's analyzer / oscilloscope options into the
-    /// visualization components. Called once per frame from the
-    /// coordinator so a menu change takes effect immediately.
-    pub fn set_visualizer_options(
-        &mut self,
-        opts: crate::wsz_ui::components::visualization::VisualizerOptions,
-    ) {
-        self.spectrum
-            .set_options(opts.spectrum_peak_hold, opts.spectrum_falloff);
-        self.oscilloscope.set_style(opts.oscilloscope_style);
-    }
-
-    /// Whether the digital time display is showing remaining time
-    /// (prefix `-`) instead of elapsed time. Flipped by clicking the
-    /// time display (Winamp convention) and mirrored into `AppConfig`
-    /// so the preference survives across sessions.
+    /// Whether the time display counts down to the end of the track. Kept in
+    /// the configuration.
     pub fn show_remaining(&self) -> bool {
-        self.display.show_remaining
+        self.clock.show_remaining
     }
 
-    /// Restore the persisted "show remaining" preference on boot.
     pub fn set_show_remaining(&mut self, remaining: bool) {
-        self.display.show_remaining = remaining;
+        self.clock.show_remaining = remaining;
     }
 
-    /// Push the live snapshot of every menu-driven toggle/selection into
-    /// the window. The titlebar menu rebuilds its `MenuItem` tree from
-    /// this snapshot every time it opens, so toggles always reflect the
-    /// current state without explicit invalidation. Called once per
-    /// frame from the coordinator.
-    pub fn set_menu_context(&mut self, ctx: MenuContext) {
-        self.menu_context = Some(ctx);
-    }
+    /// What is switched on, for this frame. Which kind of repeat it is
+    /// doesn't show on the button: a change is announced in the title
+    /// display.
+    pub fn set_menu_context(&mut self, now: MenuContext) {
+        let VisualizerOptions {
+            spectrum_peak_hold,
+            spectrum_falloff,
+            oscilloscope_style,
+        } = now.visualizer_options;
+        self.spectrum
+            .set_options(spectrum_peak_hold, spectrum_falloff);
+        self.oscilloscope.set_style(oscilloscope_style);
 
-    /// Open / close the titlebar menu. Used by the titlebar input
-    /// handler when the user clicks the (6,3) Menu button.
-    pub fn toggle_main_menu(&mut self) {
-        self.main_menu.toggle();
-    }
-
-    /// Drive the titlebar menu (no-op while closed) and return the
-    /// action the user picked, if any. The menu lives in its own OS
-    /// sub-viewport (popup window) since 1.0.3, so it doesn't paint into
-    /// the parent `Ui` and doesn't need the main window's offset — it
-    /// computes its own screen position from the parent context's
-    /// viewport info.
-    pub(super) fn drive_main_menu(
-        &mut self,
-        parent_ctx: &egui::Context,
-    ) -> Option<MainWindowAction> {
-        if !self.main_menu.open {
-            return None;
+        if let Some(before) = &self.menu_context {
+            if before.repeat != now.repeat {
+                let what = match now.repeat {
+                    RepeatMode::Off => "off",
+                    RepeatMode::All => "the playlist",
+                    RepeatMode::One => "this track",
+                };
+                self.title_scroller.show_message(format!("Repeat: {what}"));
+            }
+            if before.shuffle != now.shuffle {
+                let what = if now.shuffle { "on" } else { "off" };
+                self.title_scroller.show_message(format!("Shuffle: {what}"));
+            }
         }
-        let scale = self.renderer.get_scale();
-        let ctx = self.menu_context.as_ref()?;
-        let items = build_menu_items(ctx);
-        self.main_menu.render(parent_ctx, scale, &items)
+        self.menu_context = Some(now);
+    }
+
+    /// What was picked in the open menu.
+    fn show_menu(&mut self, ctx: &Context) -> Option<MainWindowAction> {
+        let kind = self.main_menu.is_open()?;
+        let items = menu_items(kind, self.menu_context.as_ref()?);
+        self.main_menu
+            .render(ctx, self.renderer.get_scale(), &items)
     }
 
     pub fn update(&mut self, events: &[AudioEvent]) {
         for event in events {
             match event {
-                AudioEvent::Playing => {
-                    self.is_playing = true;
-                    self.is_paused = false;
-                    self.play_state.set_state(PlayState::Playing);
-                }
+                AudioEvent::Playing => self.play_state = PlayState::Playing,
+                AudioEvent::Buffering => self.play_state = PlayState::Buffering,
                 AudioEvent::Paused | AudioEvent::Error { fatal: true, .. } => {
-                    self.is_paused = true;
-                    self.play_state.set_state(PlayState::Paused);
+                    self.play_state = PlayState::Paused;
                 }
                 AudioEvent::Stopped => {
-                    self.is_playing = false;
-                    self.is_paused = false;
-                    // Stop = "no track loaded" in Winamp terms: the digits +
-                    // KBPS/KHZ slots go blank again. Resetting `has_track`
-                    // here keeps the display in sync with the engine.
-                    self.has_track = false;
-                    self.play_state.set_state(PlayState::Stopped);
-                    self.mono_stereo.set_state(ChannelState::None);
+                    self.play_state = PlayState::Stopped;
+                    self.format = None;
                 }
                 AudioEvent::Position { position, duration } => {
                     let current = position.as_secs_f32();
                     let total = duration.map_or(0.0, |d| d.as_secs_f32());
-                    self.display.set_time(current, total);
+                    (self.clock.current, self.clock.total) = (current, total);
                     self.position_slider
                         .follow(if total > 0.0 { current / total } else { 0.0 });
                 }
@@ -553,40 +447,14 @@ impl WszMainWindow {
                     }
                 }
                 AudioEvent::TrackLoaded { track, .. } => {
-                    self.has_track = true;
-                    // TrackInfo.bitrate is in bits/sec; the display takes kbps.
-                    let bitrate_kbps = track.bitrate.map(|b| b / 1000).unwrap_or(0);
-                    let sample_rate_hz = track.sample_rate.unwrap_or(0);
-                    self.bitrate_display.set_info(bitrate_kbps, sample_rate_hz);
-
-                    if let Some(channels) = track.channels {
-                        self.mono_stereo.set_state(if channels >= 2 {
-                            ChannelState::Stereo
-                        } else {
-                            ChannelState::Mono
-                        });
-                    }
+                    self.format = Some(Format {
+                        kbps: track.bitrate.map_or(0, |bits| bits / 1000),
+                        hertz: track.sample_rate.unwrap_or(0),
+                        channels: track.channels.unwrap_or(0),
+                    });
                 }
                 _ => {}
             }
         }
     }
-}
-
-/// True if the screen-space `mouse_pos` falls inside the skin-space rect
-/// `(skin_x, skin_y, skin_w, skin_h)` translated by `offset` and scaled.
-pub(super) fn hit_rect(
-    mouse_pos: Pos2,
-    offset: Pos2,
-    scale: f32,
-    skin_x: u32,
-    skin_y: u32,
-    skin_w: u32,
-    skin_h: u32,
-) -> bool {
-    let min_x = offset.x + skin_x as f32 * scale;
-    let min_y = offset.y + skin_y as f32 * scale;
-    let max_x = min_x + skin_w as f32 * scale;
-    let max_y = min_y + skin_h as f32 * scale;
-    mouse_pos.x >= min_x && mouse_pos.x <= max_x && mouse_pos.y >= min_y && mouse_pos.y <= max_y
 }

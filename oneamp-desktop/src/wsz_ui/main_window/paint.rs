@@ -1,183 +1,203 @@
-use super::{VisualizerMode, WszMainWindow};
-use crate::wsz_ui::components::Slider;
+//! How the main window is drawn: parts of the sheets of the skin, each at
+//! its place.
+
+use super::spots::Spot;
+use super::{PlayState, VisualizerMode, WszMainWindow};
+use crate::wsz_ui::components::{Slider, bitmap_font};
 use crate::wsz_ui::renderer::Part;
-use egui::Pos2;
-use oneamp_core::wsz::skin::SkinComponent;
+use egui::{Pos2, Ui};
+use oneamp_core::wsz::skin::SkinComponent as Sheet;
 
 impl WszMainWindow {
-    pub(super) fn render_background(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        self.renderer
-            .render_component(ui, &SkinComponent::Main, offset);
-    }
-
-    pub(super) fn render_visualization(
-        &mut self,
-        ui: &mut egui::Ui,
-        offset: Pos2,
-        spectrum: &[f32],
-        waveform: &oneamp_core::WaveformSnapshot,
-        meter: &oneamp_core::MeterSnapshot,
-        _delta_time: f32,
-    ) {
-        let scale = self.renderer.get_scale();
-
-        if !spectrum.is_empty() {
-            self.spectrum.update(spectrum);
-        }
-        if !waveform.is_empty() {
-            self.oscilloscope.update(waveform);
-        }
-        self.peak_meter.update(meter);
-
-        // Per WSZ_FORMAT.md main.bmp note: when stopped, the visualization
-        // area is not drawn — the underlying main.bmp background shows
-        // through. mono_stereo is its own thing and stays visible.
-        let vis_colors = self.renderer.get_skin().vis_colors;
-        let active = self.is_playing || self.is_paused;
-        if active {
-            match self.visualizer_mode {
-                VisualizerMode::Spectrum => {
-                    self.spectrum.render(ui, offset, scale, &vis_colors);
-                }
-                VisualizerMode::Oscilloscope => {
-                    self.oscilloscope.render(ui, offset, scale, &vis_colors);
-                }
-                VisualizerMode::PeakMeter => {
-                    self.peak_meter.render(ui, offset, scale, &vis_colors);
-                }
-                VisualizerMode::Off => {}
-            }
-        }
-        self.mono_stereo.render(&mut self.renderer, ui, offset);
-    }
-
-    pub(super) fn render_play_state(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        self.play_state.render(&mut self.renderer, ui, offset);
-    }
-
-    /// Render the four MM:SS digits from `nums.bmp`. The atlas holds 11
-    /// 9×13 sprites laid out horizontally: `0`-`9` then a minus sign at
-    /// index 10. The colon is part of `main.bmp`.
-    pub(super) fn render_display(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        let (display_x, display_y) = self.display.position();
-        let (digit_w, digit_h) = self.display.digit_size();
-        let time = self.display.time_digits();
-
-        let atlas = match self
-            .renderer
-            .get_skin()
-            .get_bitmap(&SkinComponent::Numbers)
-            .cloned()
-        {
-            Some(a) => a,
-            None => return,
-        };
-
-        // Spec WSZ §main.bmp: minute tens at x=48, minute ones at x=60,
-        // second tens at x=78, second ones at x=90 → offsets [0,12,30,42]
-        // relative to display_x=48. The 9-wide colon gap sits between
-        // slots 1 and 2 (between x=60+9=69 and x=78).
-        const SLOT_OFFSETS: [u32; 4] = [0, 12, 30, 42];
-        const MINUS_SPRITE_INDEX: u32 = 10;
-
-        for (i, &d) in time.digits.iter().enumerate() {
-            let sprite_index = if i == 0 && time.minus {
-                MINUS_SPRITE_INDEX
-            } else {
-                u32::from(d)
+    /// `no_audio`: there is nothing to play with.
+    pub(super) fn paint(&mut self, ui: &mut Ui, offset: Pos2, no_audio: bool) {
+        self.draw(ui, offset, Sheet::Main, &[((0, 0, 275, 116), (0, 0))]);
+        if self.custom_chrome {
+            // Bright while the window has the focus, and another pair of
+            // strips when there is no audio.
+            let strip = match (no_audio, self.soft_focused) {
+                (false, true) => 0,
+                (false, false) => 15,
+                (true, true) => 57,
+                (true, false) => 72,
             };
-            let sprite_x = sprite_index * digit_w;
-            if let Some(region) = atlas.extract_region(sprite_x, 0, digit_w, digit_h) {
-                let abs_x = display_x + SLOT_OFFSETS[i];
-                let pos = self.renderer.skin_to_screen(abs_x, display_y, offset);
-                self.renderer
-                    .render_region(ui, &region, pos, &format!("digit_{}", i));
-            }
+            self.draw(
+                ui,
+                offset,
+                Sheet::TitleBar,
+                &[((27, strip, 275, 14), (0, 0))],
+            );
         }
+        self.draw(ui, offset, Sheet::TitleBar, &[((304, 0, 8, 43), (10, 22))]);
+        self.paint_visualizer(ui, offset);
+        self.paint_play_state(ui, offset);
+        self.paint_format(ui, offset);
+        if self.play_state != PlayState::Stopped {
+            self.paint_time(ui, offset);
+        }
+        self.title_scroller.render(&mut self.renderer, ui, offset);
+        self.paint_sliders(ui, offset);
+        self.paint_spots(ui, offset);
     }
 
-    /// `posbar.bmp`: the rail (248×10), then the thumb (29×10) at rest and
-    /// held.
-    pub(super) fn render_position_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        if !self.can_seek() {
+    fn draw(&mut self, ui: &Ui, offset: Pos2, sheet: Sheet, parts: &[(Part, (u32, u32))]) {
+        self.renderer.draw(ui, offset, &sheet, parts);
+    }
+
+    /// Nothing while stopped: the background shows through.
+    fn paint_visualizer(&mut self, ui: &mut Ui, offset: Pos2) {
+        if self.play_state == PlayState::Stopped {
             return;
         }
-        let slider = &self.position_slider;
-        let thumb = if slider.is_held() { 278 } else { 248 };
-        let parts = [
-            ((0, 0, 248, 10), (slider.x, slider.y)),
-            ((thumb, 0, 29, 10), (slider.thumb_x(), slider.y)),
-        ];
-        self.renderer
-            .draw(ui, offset, &SkinComponent::PosBar, &parts);
-    }
-
-    pub(super) fn render_buttons(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        // Each button declares its source atlas (cbuttons.bmp or shufrep.bmp).
-        // We extract per-button so the two atlases co-exist without aliasing.
-        //
-        // The cache key MUST include the sprite atlas coordinates: pressed
-        // and unpressed sprites of the same button share the same render
-        // position, and a single `button_{:?}` key would cause the texture
-        // cache to lock onto whichever variant got rendered first — the
-        // press feedback would then never appear.
-        let button_regions: Vec<_> = self
-            .buttons
-            .buttons()
-            .iter()
-            .filter_map(|button| {
-                let (btn_w, btn_h) = button.button_type.size();
-                let (sprite_x, sprite_y) = button.get_current_sprite_coords();
-                let atlas = self
-                    .renderer
-                    .get_skin()
-                    .get_bitmap(&button.button_type.source_atlas())?;
-                atlas
-                    .extract_region(sprite_x, sprite_y, btn_w, btn_h)
-                    .map(|region| {
-                        (
-                            region,
-                            button.button_type.position(),
-                            format!("button_{:?}_{}_{}", button.button_type, sprite_x, sprite_y),
-                        )
-                    })
-            })
-            .collect();
-
-        for (button_region, (btn_x, btn_y), name) in button_regions {
-            let pos = self.renderer.skin_to_screen(btn_x, btn_y, offset);
-            self.renderer.render_region(ui, &button_region, pos, &name);
+        let scale = self.renderer.get_scale();
+        let colors = self.renderer.get_skin().vis_colors;
+        match self.visualizer_mode {
+            VisualizerMode::Spectrum => self.spectrum.render(ui, offset, scale, &colors),
+            VisualizerMode::Oscilloscope => self.oscilloscope.render(ui, offset, scale, &colors),
+            VisualizerMode::PeakMeter => self.peak_meter.render(ui, offset, scale, &colors),
+            VisualizerMode::Off => {}
         }
     }
 
-    /// `volume.bmp`: 28 rails (68×13, one every 15 lines), from silence to
-    /// the loudest, then the thumb (14×11) held and at rest.
-    pub(super) fn render_volume_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
+    /// `playpaus.bmp`: play, pause and stop (9×9 each), and from the 36th
+    /// pixel on a pair of lamps (3×9), green when the sound goes on and red
+    /// while it waits for data.
+    fn paint_play_state(&mut self, ui: &mut Ui, offset: Pos2) {
+        let (sign, lamps) = match self.play_state {
+            PlayState::Playing => (0, Some(36)),
+            PlayState::Buffering => (0, Some(39)),
+            PlayState::Paused => (9, None),
+            PlayState::Stopped => (18, None),
+        };
+        let mut parts = vec![((sign, 0, 9, 9), (26, 28))];
+        parts.extend(lamps.map(|x| ((x, 0, 3, 9), (24, 28))));
+        self.draw(ui, offset, Sheet::PlayPaus, &parts);
+    }
+
+    /// The figures of `nums_ex.bmp`, or of `numbers.bmp` in older skins, on
+    /// both sides of the colon of the background.
+    fn paint_time(&mut self, ui: &mut Ui, offset: Pos2) {
+        let time = self.clock.reading();
+        let extended = self
+            .renderer
+            .get_skin()
+            .get_bitmap(&Sheet::NumsEx)
+            .is_some();
+        let figure = |n: u32, x: u32| ((n % 10 * 9, 0, 9, 13), (x, 26));
+        let mut parts = vec![
+            figure(time.minutes / 10, 48),
+            figure(time.minutes, 60),
+            figure(time.seconds / 10, 78),
+            figure(time.seconds, 90),
+        ];
+        if time.minutes >= 100 {
+            parts.push(figure(time.minutes / 100, 36));
+        } else if time.minus {
+            // The older sheet has none: it takes the middle of the `2`.
+            parts.push(if extended {
+                ((99, 0, 9, 13), (38, 26))
+            } else {
+                ((20, 6, 5, 1), (40, 32))
+            });
+        }
+        let sheet = if extended {
+            Sheet::NumsEx
+        } else {
+            Sheet::Numbers
+        };
+        self.draw(ui, offset, sheet, &parts);
+    }
+
+    /// Bitrate, sample rate, and `monoster.bmp`: stereo (29×12) and mono
+    /// (27×12), lit above and dark below.
+    fn paint_format(&mut self, ui: &mut Ui, offset: Pos2) {
+        let format = self.format.unwrap_or_default();
+        for (value, width, x) in [(format.kbps, 3, 111), (format.hertz / 1000, 2, 156)] {
+            if value > 0 {
+                let at = self.renderer.skin_to_screen(x, 43, offset);
+                bitmap_font::draw(&mut self.renderer, ui, &fit(value, width), at);
+            }
+        }
+        let row = |lit: bool| if lit { 0 } else { 12 };
+        let (stereo, mono) = (format.channels > 1, format.channels == 1);
+        self.draw(
+            ui,
+            offset,
+            Sheet::MonoSter,
+            &[
+                ((0, row(stereo), 29, 12), (239, 41)),
+                ((29, row(mono), 27, 12), (212, 41)),
+            ],
+        );
+    }
+
+    fn paint_sliders(&mut self, ui: &mut Ui, offset: Pos2) {
+        // `posbar.bmp`: the rail (248×10), then the thumb (29×10) at rest and
+        // held.
+        if self.can_seek() {
+            let slider = &self.position_slider;
+            let thumb = if slider.is_held() { 278 } else { 248 };
+            let parts = [
+                ((0, 0, 248, 10), (slider.x, slider.y)),
+                ((thumb, 0, 29, 10), (slider.thumb_x(), slider.y)),
+            ];
+            self.draw(ui, offset, Sheet::PosBar, &parts);
+        }
+        // `volume.bmp`: 28 rails (68×13, one every 15 lines), from silence to
+        // the loudest, then the thumb (14×11) held and at rest.
+        let thumb = |slider: &Slider| {
+            let x = if slider.is_held() { 0 } else { 15 };
+            ((x, 422, 14, 11), (slider.thumb_x(), slider.y + 1))
+        };
         let slider = &self.volume_slider;
         let rail = (slider.value() * 27.0).round() as u32;
         let parts = [
             ((0, rail * 15, 68, 13), (slider.x, slider.y)),
-            (thumb_part(slider), (slider.thumb_x(), slider.y + 1)),
+            thumb(slider),
         ];
-        self.renderer
-            .draw(ui, offset, &SkinComponent::Volume, &parts);
-    }
-
-    /// `balance.bmp`: as `volume.bmp`, from the centre to either side; its
-    /// rails are the 38 pixels from the tenth on.
-    pub(super) fn render_balance_slider(&mut self, ui: &mut egui::Ui, offset: Pos2) {
+        self.draw(ui, offset, Sheet::Volume, &parts);
+        // `balance.bmp`: as `volume.bmp`, from the centre to either side; its
+        // rails are the 38 pixels from the tenth on.
         let slider = &self.balance_slider;
         let rail = ((slider.value() * 2.0 - 1.0).abs() * 27.0).round() as u32;
         let parts = [
             ((9, rail * 15, 38, 13), (slider.x, slider.y)),
-            (thumb_part(slider), (slider.thumb_x(), slider.y + 1)),
+            thumb(slider),
         ];
-        self.renderer
-            .draw(ui, offset, &SkinComponent::Balance, &parts);
+        self.draw(ui, offset, Sheet::Balance, &parts);
+    }
+
+    fn paint_spots(&mut self, ui: &mut Ui, offset: Pos2) {
+        let held = self.held_spot(ui, offset);
+        for spot in Spot::ALL {
+            if spot.is_in_title_bar() && !self.custom_chrome {
+                continue;
+            }
+            if let Some((sheet, part)) = spot.sprite(held == Some(spot), self.is_on(spot)) {
+                self.draw(ui, offset, sheet, &[(part, spot.corner())]);
+            }
+        }
     }
 }
 
-/// The thumb in `volume.bmp` and `balance.bmp`.
-fn thumb_part(slider: &Slider) -> Part {
-    (if slider.is_held() { 0 } else { 15 }, 422, 14, 11)
+/// `value` on the right of a display of `width` figures. When there are too
+/// few of them, it is given in hundreds: `14H` for 1411.
+fn fit(value: u32, width: usize) -> String {
+    let mut text = value.to_string();
+    if text.len() > width {
+        text = format!("{}H", value / 100);
+    }
+    format!("{text:>width$}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn small_displays_never_lie() {
+        assert_eq!(super::fit(320, 3), "320");
+        assert_eq!(super::fit(64, 3), " 64");
+        assert_eq!(super::fit(1411, 3), "14H");
+        assert_eq!(super::fit(192, 2), "1H");
+        assert_eq!(super::fit(8, 2), " 8");
+    }
 }

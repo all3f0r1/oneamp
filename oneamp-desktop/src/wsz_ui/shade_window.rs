@@ -1,4 +1,4 @@
-use super::components::display::DigitalDisplay;
+use super::components::Clock;
 use super::main_window::MainWindowAction;
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 pub struct ShadeWindow {
     renderer: WszRenderer,
-    display: DigitalDisplay,
+    clock: Clock,
     is_playing: bool,
     is_paused: bool,
     mouse_pressed: bool,
@@ -31,7 +31,7 @@ impl ShadeWindow {
     pub fn new(skin: Arc<WszSkin>, scale: f32) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
-            display: DigitalDisplay::new(),
+            clock: Clock::default(),
             is_playing: false,
             is_paused: false,
             mouse_pressed: false,
@@ -105,7 +105,13 @@ impl ShadeWindow {
         let display_y = 3u32;
         let digit_w = 9u32;
         let digit_h = 13u32;
-        let time = self.display.time_digits();
+        let time = self.clock.reading();
+        let digits = [
+            time.minutes / 10 % 10,
+            time.minutes % 10,
+            time.seconds / 10,
+            time.seconds % 10,
+        ];
 
         let atlas = self
             .renderer
@@ -116,7 +122,7 @@ impl ShadeWindow {
             ui.painter().text(
                 offset + Vec2::new(display_x as f32 * scale, display_y as f32 * scale),
                 egui::Align2::LEFT_TOP,
-                self.display.format_time(),
+                format!("{:02}:{:02}", time.minutes, time.seconds),
                 egui::FontId::proportional(8.0 * scale),
                 egui::Color32::from_rgb(0, 255, 0),
             );
@@ -125,11 +131,11 @@ impl ShadeWindow {
 
         const SLOT_OFFSETS: [u32; 4] = [0, 9, 21, 30];
         const MINUS_SPRITE_INDEX: u32 = 10;
-        for (i, &d) in time.digits.iter().enumerate() {
+        for (i, &d) in digits.iter().enumerate() {
             let sprite_index = if i == 0 && time.minus {
                 MINUS_SPRITE_INDEX
             } else {
-                u32::from(d)
+                d
             };
             if let Some(region) = atlas.extract_region(sprite_index * digit_w, 0, digit_w, digit_h)
             {
@@ -240,7 +246,7 @@ impl ShadeWindow {
                         &position.as_secs_f32(),
                         &duration.map_or(0.0, |d| d.as_secs_f32()),
                     );
-                    self.display.set_time(*current, *total);
+                    (self.clock.current, self.clock.total) = (*current, *total);
                 }
                 _ => {}
             }

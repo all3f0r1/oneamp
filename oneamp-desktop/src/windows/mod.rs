@@ -164,26 +164,11 @@ impl WszWindowCoordinator {
         playlist_current: Option<usize>,
         playlist_selected: &std::collections::BTreeSet<usize>,
         playlist_queued: &[Option<usize>],
-        shuffle_on: bool,
-        repeat_on: bool,
-        always_on_top: bool,
-        muted: bool,
-        crossfade_enabled: bool,
-        replaygain: oneamp_core::ReplayGainMode,
-        mono_enabled: bool,
-        loudness_enabled: bool,
-        track_notifications_enabled: bool,
-        output_devices: Vec<String>,
-        current_output_device: Option<String>,
-        recent_paths: Vec<std::path::PathBuf>,
-        user_scale: Option<f32>,
-        sleep_timer_minutes: Option<u32>,
-        stop_after_current: bool,
-        resume_long_files: bool,
+        menu: crate::wsz_ui::components::MenuContext,
         user_eq_presets: Vec<oneamp_core::equalizer_presets::EqualizerPreset>,
         playlist_display_format: &str,
-        visualizer_options: crate::wsz_ui::components::visualization::VisualizerOptions,
     ) -> WindowActions {
+        let always_on_top = menu.always_on_top;
         // Forward audio events to windows that need playback state
         if !events.is_empty() {
             self.main_window.update(events);
@@ -232,40 +217,7 @@ impl WszWindowCoordinator {
             eq.set_user_presets(user_eq_presets);
         }
 
-        // Mirror app-level toggles into the main window's toggle button states
-        // every frame — cheap, and keeps shuffle/repeat/EQ/PL highlight in sync
-        // regardless of where they were toggled from (button click, keyboard).
-        self.main_window.set_shuffle(shuffle_on);
-        self.main_window.set_repeat_on(repeat_on);
-        self.main_window.set_equalizer_visible(self.show_equalizer);
-        self.main_window.set_playlist_visible(self.show_playlist);
-        self.main_window.set_visualizer_options(visualizer_options);
-        // Snapshot every menu-driven flag in one shot so the titlebar
-        // menu's `build_menu_items` reads consistent state for the frame
-        // it paints.
-        self.main_window
-            .set_menu_context(crate::wsz_ui::components::MenuContext {
-                always_on_top,
-                muted,
-                crossfade_enabled,
-                replaygain,
-                mono_enabled,
-                loudness_enabled,
-                track_notifications_enabled,
-                shade_mode: self.shade_mode,
-                eq_visible: self.show_equalizer,
-                playlist_visible: self.show_playlist,
-                detached_windows: self.detached,
-                visualizer_mode: self.main_window.visualizer_mode(),
-                visualizer_options,
-                user_scale,
-                output_devices,
-                current_output_device,
-                recent_paths,
-                sleep_timer_minutes,
-                stop_after_current,
-                resume_long_files,
-            });
+        self.main_window.set_menu_context(menu);
 
         // Always show main window
         let mut main_action =
