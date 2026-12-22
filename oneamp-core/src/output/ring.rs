@@ -28,7 +28,9 @@ const DRAIN_PAD_SECS: f32 = 0.2;
 
 /// Atomics shared with the real-time side.
 pub(crate) struct Shared {
-    clear: AtomicBool,
+    /// Ring position (samples pushed since it was built) of the last
+    /// clear: the reader drops what came before it, and only that.
+    cut: AtomicU64,
     paused: AtomicBool,
     volume: AtomicU32,
     exact: AtomicBool,
@@ -43,7 +45,7 @@ pub(crate) struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            clear: AtomicBool::new(false),
+            cut: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             volume: AtomicU32::new(1.0_f32.to_bits()),
             exact: AtomicBool::new(false),
@@ -58,6 +60,8 @@ impl Shared {
 /// Engine side.
 pub(crate) struct RingWriter {
     prod: HeapProd<f32>,
+    /// Samples pushed into the ring since it was built.
+    pushed: u64,
     pub shared: Arc<Shared>,
     in_ch: usize,
     dev_ch: usize,
@@ -80,6 +84,8 @@ pub(crate) struct RingWriter {
 /// Real-time side. `render` never blocks or allocates.
 pub(crate) struct RingReader {
     cons: HeapCons<f32>,
+    /// Samples taken out of the ring since it was built.
+    taken: u64,
     shared: Arc<Shared>,
     channels: usize,
     gain: f32,
@@ -110,6 +116,7 @@ pub(crate) fn ring(
     Ok((
         RingWriter {
             prod,
+            pushed: 0,
             shared: shared.clone(),
             in_ch: usize::from(in_ch.max(1)),
             dev_ch: dev_ch_n,
@@ -125,6 +132,7 @@ pub(crate) fn ring(
         },
         RingReader {
             cons,
+            taken: 0,
             shared,
             channels: dev_ch_n,
             gain: 1.0,
@@ -175,8 +183,16 @@ impl RingWriter {
             return true;
         }
         let n = self.prod.push_slice(&self.pending);
+        self.pushed += n as u64;
         self.pending.drain(..n);
         self.pending.is_empty()
+    }
+
+    /// Samples in the ring that will be played: what a clear dropped may
+    /// still be there until the reader's next turn.
+    fn queued(&self) -> usize {
+        let since_cut = self.pushed - self.shared.cut.load(Ordering::Relaxed);
+        self.prod.occupied_len().min(since_cut as usize)
     }
 
     pub fn write(&mut self, samples: &[f32]) -> usize {
@@ -194,11 +210,11 @@ impl RingWriter {
     }
 
     pub fn wants_data(&mut self) -> bool {
-        self.push_pending() && self.prod.occupied_len() < self.threshold
+        self.push_pending() && self.queued() < self.threshold
     }
 
     pub fn buffered_frames(&self) -> u64 {
-        let dev_frames = (self.prod.occupied_len() + self.pending.len()) / self.dev_ch;
+        let dev_frames = (self.queued() + self.pending.len()) / self.dev_ch;
         let ratio = f64::from(self.in_rate) / f64::from(self.dev_rate);
         let mut frames = (dev_frames as f64 * ratio) as u64;
         if let Some(r) = &self.resampler {
@@ -233,7 +249,7 @@ impl RingWriter {
     pub fn clear(&mut self) {
         self.pending.clear();
         self.shared.armed.store(false, Ordering::Relaxed);
-        self.shared.clear.store(true, Ordering::Release);
+        self.shared.cut.store(self.pushed, Ordering::Release);
         if let Some(r) = self.resampler.as_mut() {
             r.reset();
         }
@@ -286,13 +302,20 @@ impl RingReader {
             .store(latency.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Drop what a clear left behind. Whatever was written since is kept,
+    /// however soon after the clear it came.
+    fn drop_cleared(&mut self) {
+        let cut = self.shared.cut.load(Ordering::Acquire);
+        if self.taken < cut {
+            self.taken += self.cons.skip((cut - self.taken) as usize) as u64;
+        }
+    }
+
     /// Pop only the whole frames already queued, volume applied, no
     /// silence padding and no underrun accounting (offline rendering,
     /// tests). Returns the frames written to the front of `out`.
     pub fn read_available(&mut self, out: &mut [f32]) -> usize {
-        if self.shared.clear.swap(false, Ordering::AcqRel) {
-            self.cons.clear();
-        }
+        self.drop_cleared();
         if self.shared.paused.load(Ordering::Relaxed) {
             return 0;
         }
@@ -300,6 +323,7 @@ impl RingReader {
         let n = frames * self.channels;
         let got = self.cons.pop_slice(&mut out[..n]);
         debug_assert_eq!(got, n);
+        self.taken += got as u64;
         let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
         self.gain = target;
         if target != 1.0 {
@@ -314,9 +338,7 @@ impl RingReader {
     /// Silence when paused or starved. Returns the frames that carried
     /// real audio.
     pub fn render(&mut self, out: &mut [f32]) -> usize {
-        if self.shared.clear.swap(false, Ordering::AcqRel) {
-            self.cons.clear();
-        }
+        self.drop_cleared();
         if self.shared.paused.load(Ordering::Relaxed) {
             out.fill(0.0);
             self.last_exact = false;
@@ -337,7 +359,10 @@ impl RingReader {
             let mut got = true;
             for s in frame.iter_mut() {
                 match self.cons.try_pop() {
-                    Some(v) => *s = if self.gain != 1.0 { v * self.gain } else { v },
+                    Some(v) => {
+                        self.taken += 1;
+                        *s = if self.gain != 1.0 { v * self.gain } else { v };
+                    }
                     None => {
                         *s = 0.0;
                         got = false;
@@ -388,6 +413,44 @@ mod tests {
         r.render(&mut out);
         assert_eq!(out, [0.1, 0.1, 0.2, 0.2]);
         assert_eq!(w.channel_mapping().as_deref(), Some("mono→2 copies"));
+    }
+
+    const RATE: u32 = 48_000;
+
+    /// A 100 Hz tone at -6 dBFS: its own steepest step is 0.0066, so any
+    /// larger jump between two frames is a click.
+    fn tone(from: usize, frames: usize) -> Vec<f32> {
+        (from..from + frames)
+            .flat_map(|n| {
+                let s = 0.5 * (std::f32::consts::TAU * 100.0 * n as f32 / RATE as f32).cos();
+                [s, s]
+            })
+            .collect()
+    }
+
+    fn play(r: &mut RingReader, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames * 2];
+        for block in out.chunks_mut(256 * 2) {
+            r.render(block);
+        }
+        out
+    }
+
+    #[test]
+    fn nothing_written_after_a_clear_is_lost() {
+        let (mut w, mut r) = ring(RATE, 2, RATE, 2).unwrap();
+        w.write(&tone(0, 9_600));
+        play(&mut r, 2_400);
+        w.clear();
+        // Written before the device asks for its next block.
+        let new: Vec<f32> = (1..=4_800).flat_map(|n| [n as f32 / 1e4; 2]).collect();
+        w.write(&new);
+        let out = play(&mut r, 9_600);
+        let at = out
+            .windows(4)
+            .position(|x| x == &new[..4])
+            .expect("first new frame");
+        assert_eq!(&out[at..at + new.len()], &new[..]);
     }
 
     /// A full-scale square wave: legal for the chain (every sample is
