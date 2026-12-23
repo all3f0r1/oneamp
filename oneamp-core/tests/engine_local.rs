@@ -11,6 +11,7 @@ use oneamp_core::{
     SourceFactory, Visuals,
 };
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,63 @@ fn plays_a_file_bit_exact_and_finishes() {
     assert!(out[src.len()..].iter().all(|&s| s == 0.0));
     let snap = rig.engine.snapshot();
     assert_eq!(snap.state, PlayerState::Ended);
+}
+
+/// A file of `tests/fixtures/sweep`.
+fn sweep(name: &str) -> Vec<u8> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sweep");
+    std::fs::read(fixtures.join(name)).unwrap()
+}
+
+#[test]
+fn mono_plays_on_both_sides_and_joins_stereo_gaplessly() {
+    let (mono, src) = wav_file("mono.wav", 1, 48000, 1, 24000);
+    let (stereo, after) = wav_file("stereo.wav", 2, 48000, 2, 24000);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&mono),
+        paused: false,
+    });
+    rig.send(AudioCommand::SetNext(Some(MediaDescriptor::file(&stereo))));
+    rig.finished(T);
+    let mut expect: Vec<f32> = src.iter().flat_map(|s| [*s; 2]).collect();
+    expect.extend(after);
+    assert_eq!(rig.take()[..expect.len()], expect[..]);
+}
+
+/// As the links of an Ogg stream may: a radio station's, for one.
+#[test]
+fn a_media_that_changes_its_format_goes_on_in_that_of_the_output() {
+    // 0.6 s each: stereo at 44.1 kHz and mono at 8 kHz.
+    let links = [sweep("vorbis.ogg"), sweep("flac.ogg")];
+    // The tone on the left rises from 200 Hz to 5 kHz in the first, to 2.6 kHz
+    // in the second: how often it goes up through zero. At 8 kHz there is
+    // nothing above 4.
+    for (name, order, rate, expected) in [
+        ("down.ogg", [0, 1], 44_100, [1_560, 840]),
+        ("up.ogg", [1, 0], 8_000, [840, 1_060]),
+    ] {
+        let path = temp_file(name, &order.map(|i| links[i].as_slice()).concat());
+        let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+        rig.send(AudioCommand::Load {
+            media: MediaDescriptor::file(&path),
+            paused: false,
+        });
+        rig.finished(T);
+        let out = rig.take();
+        let half = 2 * rate as usize * 6 / 10;
+        let last = out.iter().rposition(|s| *s != 0.0).unwrap();
+        assert!(last.abs_diff(2 * half) < 40, "{name}: {last} samples");
+        for i in 0..2 {
+            let part = &out[i * half..(i + 1) * half];
+            let left: Vec<f32> = part.iter().step_by(2).copied().collect();
+            let turns = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0);
+            let turns = turns.count();
+            assert!(turns.abs_diff(expected[i]) < 20, "{name}: {turns} times");
+            let mono = part.as_chunks::<2>().0.iter().all(|[l, r]| l == r);
+            assert_eq!(mono, order[i] == 1, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -232,7 +290,7 @@ fn a_new_output_at_the_end_of_a_media_goes_on_with_it() {
 
 #[test]
 fn seeking_to_the_last_seconds_and_past_the_end_works() {
-    let (path, src) = wav_file("tail.wav", 4, 48000, 1, 48000 * 3);
+    let (path, src) = wav_file("tail.wav", 4, 48000, 2, 48000 * 3);
     let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
     rig.send(AudioCommand::Load {
         media: MediaDescriptor::file(&path),
@@ -245,7 +303,7 @@ fn seeking_to_the_last_seconds_and_past_the_end_works() {
     rig.send(AudioCommand::Resume);
     rig.finished(T);
     let out = rig.take();
-    let tail = &src[48000 * 5 / 2..];
+    let tail = &src[48000 * 5..];
     assert_eq!(out[..tail.len()], tail[..]);
 
     // Past the end: reaches the end, finishes normally.

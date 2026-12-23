@@ -182,14 +182,23 @@ impl Converter {
         (self.to_rate, self.to_channels as u16)
     }
 
-    pub fn is_identity(&self) -> bool {
+    /// Every sample comes out as it went in, if on more channels.
+    pub fn is_exact(&self) -> bool {
         self.fold.is_none()
             && self.resampler.is_none()
-            && usize::from(self.from.channels()) == self.to_channels
+            && usize::from(self.from.channels()) <= self.to_channels
     }
 
     pub fn resampling(&self) -> bool {
         self.resampler.is_some()
+    }
+
+    /// Time of what it has taken in and not given back yet.
+    pub fn held_secs(&self) -> f64 {
+        self.resampler.as_ref().map_or(0.0, |r| {
+            let taken = r.frames_in as f64 / f64::from(self.from_rate);
+            taken - r.frames_out as f64 / f64::from(self.to_rate)
+        })
     }
 
     fn finish_channels(&mut self, data: Vec<f32>, ch: usize) -> Vec<f32> {
@@ -273,8 +282,11 @@ mod tests {
         for chunk in input.chunks(1000) {
             out.extend(c.convert(chunk.to_vec()));
         }
+        let missing = 1.0 - out.len() as f64 / 48_000.0;
+        assert!((c.held_secs() - missing).abs() < 1e-9);
         out.extend(c.flush());
         assert_eq!(out.len(), 48_000);
+        assert_eq!(c.held_secs(), 0.0);
         let reference = tone(48_000.0, 48_000);
         let err = out[1000..47_000]
             .iter()
@@ -288,9 +300,12 @@ mod tests {
         let six = ChannelLayout::default_for(6).unwrap();
         let mut c = Converter::new(48_000, six, 48_000, 2).unwrap();
         assert_eq!(c.convert(vec![0.1; 6 * 10]).len(), 20);
+        assert!(!c.is_exact());
         let mut m = Converter::new(48_000, ChannelLayout::MONO, 48_000, 2).unwrap();
+        assert!(m.is_exact());
         assert_eq!(m.convert(vec![0.3, 0.4]), vec![0.3, 0.3, 0.4, 0.4]);
-        let id = Converter::new(48_000, ChannelLayout::STEREO, 48_000, 2).unwrap();
-        assert!(id.is_identity());
+        let mut id = Converter::new(48_000, ChannelLayout::STEREO, 48_000, 2).unwrap();
+        assert!(id.is_exact());
+        assert_eq!(id.convert(vec![0.3, 0.4]), vec![0.3, 0.4]);
     }
 }

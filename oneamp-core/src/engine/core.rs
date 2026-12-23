@@ -118,6 +118,7 @@ struct Media {
     worker: DecoderWorker,
     info: Option<Box<SourceInfo>>,
     gain: TrackGain,
+    /// To the pipeline format, set once that is known.
     conv: Option<Converter>,
     /// Blocks received but not converted yet (bounded by the worker
     /// queue size).
@@ -253,39 +254,33 @@ impl Media {
     /// Move one queued block into `carry`, converted. False when nothing
     /// is queued. At the worker's end the converter's tail is added.
     fn refill(&mut self) -> bool {
-        let Some(block) = self.queued.pop_front() else {
-            if self.worker_ended
-                && let Some(conv) = self.conv.as_mut()
-            {
-                let tail = conv.flush();
-                if !tail.is_empty() {
-                    if self.carry.is_empty() {
-                        self.carry_secs = self.decoded_secs;
-                    }
-                    self.carry.extend(tail);
-                    return true;
-                }
-            }
+        let block = self.queued.pop_front();
+        let at = match &block {
+            Some(block) => self.offset() + block.start_frame as f64 / f64::from(block.rate),
+            None if self.worker_ended => self.decoded_secs,
+            None => return false,
+        };
+        let Some(conv) = self.conv.as_mut() else {
             return false;
         };
         if self.carry.is_empty() {
-            self.carry_secs = self.offset() + block.start_frame as f64 / f64::from(block.rate);
+            self.carry_secs = at - conv.held_secs();
         }
-        let samples = match self.conv.as_mut() {
-            Some(c) => {
-                if !c.matches(block.rate, &block.layout) {
-                    // Mid-stream format change: rebuild the conversion to
-                    // the same pipeline format.
-                    let (r, ch) = c.target();
-                    if let Ok(n) = Converter::new(block.rate, block.layout, r, ch) {
-                        *c = n;
-                    }
-                }
-                c.convert(block.samples)
-            }
-            None => block.samples,
+        let Some(block) = block else {
+            let tail = conv.flush();
+            self.carry.extend_from_slice(&tail);
+            return !tail.is_empty();
         };
-        self.carry.extend(samples);
+        if !conv.matches(block.rate, &block.layout) {
+            // The format changes on the way, as from one link of a chained
+            // stream to the next: what is left of the old one comes first.
+            let (rate, channels) = conv.target();
+            if let Ok(new) = Converter::new(block.rate, block.layout, rate, channels) {
+                self.carry.extend(conv.flush());
+                *conv = new;
+            }
+        }
+        self.carry.extend(conv.convert(block.samples));
         true
     }
 
@@ -1153,6 +1148,11 @@ impl Core {
     /// Format the pipeline needs for `m`: (rate, chain input layout).
     fn pipeline_format(&self, info: &SourceInfo) -> (u32, ChannelLayout) {
         match self.cfg.output_policy {
+            // Mono on both sides: the balance works, and stereo that follows
+            // comes without a gap.
+            OutputPolicy::NativePerMedia if info.layout.channels() == 1 => {
+                (info.rate, ChannelLayout::STEREO)
+            }
             OutputPolicy::NativePerMedia => (info.rate, info.layout),
             OutputPolicy::Fixed {
                 sample_rate,
@@ -1249,7 +1249,7 @@ impl Core {
         let info = m.info.as_ref().expect("ready");
         let (rate, layout) = self.pipeline_format(info);
         let conv = Converter::new(info.rate, info.layout, rate, layout.channels())?;
-        m.conv = (!conv.is_identity()).then_some(conv);
+        m.conv = Some(conv);
         m.gain = TrackGain::new(rate as f32);
         m.gain
             .set_media(info.track.gain, m.desc.listening_context, &self.params());
@@ -1721,7 +1721,7 @@ impl Core {
 
     fn write_chunk(&mut self, mut chunk: Vec<f32>, secs: f64, instance: PlaybackInstance) {
         let untouched_src = self.current.as_ref().is_some_and(|c| {
-            c.conv.is_none()
+            c.conv.as_ref().is_some_and(Converter::is_exact)
                 && c.gain.is_identity()
                 && c.info.as_ref().is_some_and(|i| i.source_bits.is_some())
         });
