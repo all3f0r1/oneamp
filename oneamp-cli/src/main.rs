@@ -27,11 +27,6 @@ struct Args {
     start: Option<f64>,
 }
 
-const SUPPORTED: &[&str] = &[
-    "mp3", "flac", "ogg", "oga", "wav", "aac", "m4a", "m4b", "mp4", "alac", "aif", "aiff", "caf",
-    "mka",
-];
-
 /// Display the track metadata the engine reads (same code path as the
 /// desktop app).
 fn display_metadata(file_path: &Path) -> Result<()> {
@@ -156,13 +151,6 @@ fn main() -> Result<()> {
         }
         if !file.exists() {
             anyhow::bail!("File not found: {}", file.display());
-        }
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !SUPPORTED.contains(&ext.to_lowercase().as_str()) {
-            anyhow::bail!(
-                "Unsupported file format: {}. Supported formats: MP3, FLAC, OGG, WAV, AAC, M4A, MP4, ALAC, AIFF, CAF, MKA",
-                ext
-            );
         }
     }
 

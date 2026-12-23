@@ -7,9 +7,9 @@
 //! sprawl. Keeping all of it in one place makes "where is the path
 //! that adds tracks from X?" answerable by reading a single file.
 
-use super::{AUDIO_EXTENSIONS, OneAmpApp};
+use super::OneAmpApp;
 use crate::windows::PlaylistAction;
-use oneamp_core::{AudioCommand, PlaylistEntry, SortOrder};
+use oneamp_core::{AUDIO_EXTENSIONS, AudioCommand, PlaylistEntry, SortOrder};
 use std::path::{Path, PathBuf};
 
 /// Cap on recursion depth when walking a dropped or picked folder. Five

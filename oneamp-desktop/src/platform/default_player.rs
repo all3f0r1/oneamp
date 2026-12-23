@@ -1,6 +1,6 @@
 //! Cross-platform "set OneAmp as the default audio player" helper.
 //!
-//! - **Linux**: shell to `xdg-mime default` for each MIME type the
+//! - **Linux**: shell to `xdg-mime default` with the MIME types the
 //!   bundled `.desktop` file claims. Quiet failure when xdg-utils
 //!   isn't installed; the welcome screen surfaces a generic error.
 //! - **Windows**: write the user-scoped ProgID + per-extension entries
@@ -16,14 +16,6 @@
 //! screen and the Options menu can show a per-platform message.
 
 use std::fmt;
-
-/// Audio extensions OneAmp registers for. Keep in lockstep with the
-/// `MimeType=` line in `packaging/io.github.all3f0r1.OneAmp.desktop` and
-/// the `MimeType` element in the Windows installer.
-const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "ogg", "oga", "wav", "aac", "m4a", "m4b", "mp4", "alac", "aif", "aiff", "caf",
-    "mka",
-];
 
 #[derive(Debug)]
 pub enum DefaultPlayerError {
@@ -61,64 +53,42 @@ pub fn set_as_default() -> Result<(), DefaultPlayerError> {
 // ───────────────────────────── Linux ─────────────────────────────────────
 #[cfg(target_os = "linux")]
 mod platform_impl {
-    use super::{AUDIO_EXTS, DefaultPlayerError};
+    use super::DefaultPlayerError;
 
     const DESKTOP_FILE: &str = "io.github.all3f0r1.OneAmp.desktop";
+    const DESKTOP_ENTRY: &str =
+        include_str!("../../../packaging/io.github.all3f0r1.OneAmp.desktop");
 
-    pub fn set_as_default() -> Result<(), DefaultPlayerError> {
-        let mime_types = mime_types_for_exts();
-        let mut errs: Vec<String> = Vec::new();
-        for mime in &mime_types {
-            match std::process::Command::new("xdg-mime")
-                .args(["default", DESKTOP_FILE, mime])
-                .output()
-            {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => errs.push(format!(
-                    "xdg-mime default {mime}: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )),
-                Err(e) => errs.push(format!("xdg-mime default {mime}: {e}")),
-            }
-        }
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(DefaultPlayerError::Failed(errs.join("; ")))
-        }
+    /// The types that the desktop file says OneAmp opens.
+    pub(super) fn mime_types() -> impl Iterator<Item = &'static str> {
+        DESKTOP_ENTRY
+            .lines()
+            .filter_map(|line| line.strip_prefix("MimeType="))
+            .flat_map(|types| types.split_terminator(';'))
     }
 
-    fn mime_types_for_exts() -> Vec<&'static str> {
-        let mut out: Vec<&'static str> = Vec::new();
-        for ext in AUDIO_EXTS {
-            match *ext {
-                "mp3" => {
-                    out.push("audio/mpeg");
-                    out.push("audio/mp3");
-                }
-                "flac" => {
-                    out.push("audio/flac");
-                    out.push("audio/x-flac");
-                }
-                "ogg" => {
-                    out.push("audio/ogg");
-                    out.push("audio/x-vorbis+ogg");
-                }
-                "wav" => {
-                    out.push("audio/wav");
-                    out.push("audio/x-wav");
-                }
-                _ => {}
-            }
+    pub fn set_as_default() -> Result<(), DefaultPlayerError> {
+        let out = std::process::Command::new("xdg-mime")
+            .args(["default", DESKTOP_FILE])
+            .args(mime_types())
+            .output()
+            .map_err(|e| DefaultPlayerError::Failed(format!("xdg-mime: {e}")))?;
+        if out.status.success() {
+            return Ok(());
         }
-        out
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(DefaultPlayerError::Failed(format!(
+            "xdg-mime: {}",
+            said.trim()
+        )))
     }
 }
 
 // ──────────────────────────── Windows ────────────────────────────────────
 #[cfg(target_os = "windows")]
 mod platform_impl {
-    use super::{AUDIO_EXTS, DefaultPlayerError};
+    use super::DefaultPlayerError;
+    use oneamp_core::AUDIO_EXTENSIONS;
     use std::ffi::OsString;
 
     const PROG_ID: &str = "OneAmp.AudioFile";
@@ -154,7 +124,7 @@ mod platform_impl {
         )?;
 
         // 2. Per-extension: set the user choice + OpenWithProgIds.
-        for ext in AUDIO_EXTS {
+        for ext in AUDIO_EXTENSIONS {
             let dot_ext = format!(".{ext}");
             reg_set(
                 &format!("HKCU\\Software\\Classes\\{dot_ext}\\OpenWithProgIds"),
@@ -162,6 +132,10 @@ mod platform_impl {
                 "REG_NONE",
                 "",
             )?;
+            // Most of these are videos: offered, not taken over.
+            if ["mp4", "webm"].contains(ext) {
+                continue;
+            }
             // The UserChoice key carries Windows 10+ "Hash" anti-tamper.
             // We can't compute that without Windows-specific FFI, so we
             // touch the simpler `HKCU\Software\Classes\.ext\(default)`
@@ -219,7 +193,7 @@ mod platform_impl {
     const BUNDLE_ID: &str = "io.github.all3f0r1.OneAmp";
 
     // UTIs for the formats we handle. Pulled from Apple's Uniform Type
-    // Identifiers reference. Each maps to one of our AUDIO_EXTS.
+    // Identifiers reference.
     const UTIS: &[&str] = &[
         "public.mp3",
         "org.xiph.flac",
@@ -312,5 +286,20 @@ mod platform_impl {
     use super::DefaultPlayerError;
     pub fn set_as_default() -> Result<(), DefaultPlayerError> {
         Err(DefaultPlayerError::Unsupported)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::platform_impl::mime_types;
+    use oneamp_core::media::extension_for_mime;
+
+    #[test]
+    fn the_desktop_file_only_claims_what_can_be_played() {
+        assert!(mime_types().any(|mime| mime == "audio/flac"));
+        for mime in mime_types() {
+            let list = mime.ends_with("mpegurl") || mime.ends_with("scpls");
+            assert!(list || extension_for_mime(mime).is_some(), "{mime}");
+        }
     }
 }
