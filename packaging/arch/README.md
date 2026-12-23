@@ -22,7 +22,7 @@ makepkg -si
 
 ## Updating
 
-Bump `pkgver` in `PKGBUILD` to match the upstream tag (e.g. `0.22.0`),
+Bump `pkgver` in `PKGBUILD` to match the upstream tag (e.g. `2.0.0`),
 optionally replace `sha256sums=('SKIP')` with the real hash from the
 GitHub release page, then `makepkg -si` again.
 

@@ -26,7 +26,8 @@ cp oneamp-core/tests/fixtures/a.ogg oneamp-wasm/www/tone.ogg
   `replayGain`, `mediaGain`, `reset`, …) through typed setters
   (`setEqBand`, `setPreamp`, …) and are applied between blocks on the
   audio thread. Use these for anything changed after construction or
-  driven continuously.
+  driven continuously. The bands are octaves from 31.5 Hz to 16 kHz;
+  `eq_bands: 'winamp'` in `setParams` puts them on Winamp's frequencies.
 * `setParams` sends a whole `DspParams` document. `AudioWorkletGlobalScope`
   has no `TextEncoder` (Chromium, Firefox), so `oneamp.js` encodes the
   JSON to UTF-8 on the main thread and transfers the `Uint8Array`.

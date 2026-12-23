@@ -22,6 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Check that the tag, the version and the changelog agree
+        run: python3 packaging/release-notes.py "$GITHUB_REF_NAME" > /dev/null
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -520,7 +523,8 @@ jobs:
         env:
           V: ${{ steps.version.outputs.VERSION }}
         run: |
-          cat > RELEASE_NOTES.md <<EOF
+          python3 packaging/release-notes.py "$V" > news.md
+          cat > downloads.md <<EOF
           # OneAmp ${V}
 
           ## Downloads
@@ -539,6 +543,11 @@ jobs:
 
           ### macOS
           - **Universal DMG (Intel + Apple Silicon):** oneamp-${V}-mac-universal.dmg
+
+          ## What's new
+
+          EOF
+          cat > installation.md <<EOF
 
           ## Installation
 
@@ -572,28 +581,17 @@ jobs:
           \`\`\`
 
           **Windows (MSI installer):**
-          Double-click the \`.msi\`, accept the UAC prompt, and follow
-          the wizard. Installs to \`C:\Program Files\OneAmp\`, adds a
-          Start Menu entry and (optionally) a desktop shortcut. Upgrades
-          over a previous OneAmp install in place. The build is unsigned,
-          so SmartScreen will warn on first launch — click
-          \`More info → Run anyway\`.
+          Double-click the \`.msi\`, accept the UAC prompt, and follow the wizard. Installs to \`C:\Program Files\OneAmp\`, adds a Start Menu entry and (optionally) a desktop shortcut. Upgrades over a previous OneAmp install in place. The build is unsigned, so SmartScreen will warn on first launch — click \`More info → Run anyway\`.
 
           **Windows (portable ZIP):**
-          Unzip anywhere and run \`oneamp.exe\`. Same SmartScreen caveat
-          as above; right-click \`oneamp.exe → Properties → Unblock\` if
-          Windows quarantines the file.
+          Unzip anywhere and run \`oneamp.exe\`. Same SmartScreen caveat as above; right-click \`oneamp.exe → Properties → Unblock\` if Windows quarantines the file.
 
           **macOS:**
-          Open the DMG, drag \`OneAmp.app\` to /Applications. The
-          build is unsigned and unnotarised; on first launch right-
-          click \`OneAmp.app → Open\`, then \`Open\` in the Gatekeeper
-          dialog. Subsequent launches use the standard double-click.
+          Open the DMG, drag \`OneAmp.app\` to /Applications. The build is unsigned and unnotarised; on first launch right-click \`OneAmp.app → Open\`, then \`Open\` in the Gatekeeper dialog. Subsequent launches use the standard double-click.
 
-          ## What's New
-
-          See [CHANGELOG.md](CHANGELOG.md) for detailed changes.
+          Earlier versions are in the [changelog](CHANGELOG.md).
           EOF
+          cat downloads.md news.md installation.md > RELEASE_NOTES.md
 
       - name: Attach notes to release
         uses: softprops/action-gh-release@v2

@@ -33,6 +33,10 @@ impl FdFactory {
 }
 
 impl SourceFactory for FdFactory {
+    fn is_local(&self) -> bool {
+        true
+    }
+
     #[cfg(unix)]
     fn open(
         &self,

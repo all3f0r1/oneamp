@@ -12,9 +12,9 @@
 //!   it respond with `icy-metaint: N`, meaning every N bytes of audio
 //!   are followed by a `0..16-byte length × 16` metadata block.
 //! - The block starts with a single byte L. If L == 0 → no metadata
-//!   this round. Otherwise the next `L * 16` bytes contain
-//!   ASCII / UTF-8 fields like `StreamTitle='Artist - Title';
-//!   StreamUrl='…';`.
+//!   this round. Otherwise the next `L * 16` bytes contain fields like
+//!   `StreamTitle='Artist - Title';StreamUrl='…';`, in UTF-8 or in the
+//!   station's own encoding.
 //! - We strip the metadata bytes from the audio stream so symphonia
 //!   never sees them, and publish the latest `StreamTitle` through an
 //!   `ArcSwap<String>` snapshot so the UI can poll it cheaply.
@@ -62,6 +62,11 @@ pub type ReconnectSnapshot = Arc<ArcSwap<ReconnectState>>;
 /// Nothing is injected into the compressed stream.
 const RECONNECT_BACKOFFS_SECS: &[u64] = &[1, 2, 5, 10];
 
+/// Sound received before a stream starts, and the longest to wait for it.
+/// The network's hiccups have to fit in: a live stream never catches up.
+/// Most servers send that much at once.
+const BUFFERED: Duration = Duration::from_secs(2);
+
 /// Granularity of the cancellable backoff sleep.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -85,9 +90,6 @@ pub struct HttpStream {
     bytes_until_meta: usize,
     /// Wait-free publication slot for the latest `StreamTitle`.
     icy_title: IcySnapshot,
-    /// MIME type from the response's `content-type` header — used to
-    /// seed symphonia's probe hint (`audio/mpeg` → `mp3`).
-    content_type: Option<String>,
     /// Wait-free reconnect-state snapshot.
     reconnect_state: ReconnectSnapshot,
     /// Set by the owner when the stream is abandoned, so a reconnect
@@ -98,6 +100,26 @@ pub struct HttpStream {
 /// Request headers of a live connection.
 pub(crate) fn live_headers() -> Vec<(&'static str, String)> {
     vec![("Icy-MetaData", "1".into()), ("Accept", "*/*".into())]
+}
+
+/// Distance between the metadata blocks of a stream that has any.
+fn metadata_interval(resp: &Response) -> Option<usize> {
+    let interval = resp.header("icy-metaint")?.trim().parse().ok()?;
+    (interval > 0).then_some(interval)
+}
+
+/// Kilobits per second, as the station announces them.
+pub(crate) fn announced_bitrate(resp: &Response) -> Option<u32> {
+    // `128`, but `128,128` as well.
+    let announced = resp.header("icy-br")?.split(',').next()?;
+    announced.trim().parse().ok().filter(|kbps| *kbps > 0)
+}
+
+/// Let the first [`BUFFERED`] of sound arrive.
+pub(crate) fn buffer(resp: &mut Response) {
+    let kbps = announced_bitrate(resp).unwrap_or(128).min(2000) as usize;
+    let bytes = kbps * 1000 / 8 * BUFFERED.as_secs() as usize;
+    resp.body.buffer(bytes, BUFFERED);
 }
 
 impl HttpStream {
@@ -111,12 +133,8 @@ impl HttpStream {
         access: Access,
         cancel: CancelToken,
     ) -> Self {
-        let meta_interval = resp
-            .header("icy-metaint")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0);
+        let meta_interval = metadata_interval(&resp);
         Self {
-            content_type: resp.header("content-type").map(str::to_string),
             body: Box::new(resp.body),
             agent,
             cfg,
@@ -158,14 +176,11 @@ impl HttpStream {
                 &self.cfg,
                 &self.cancel,
             ) {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    buffer(&mut resp);
                     // The ICY title is left untouched — the same logical
                     // stream continues.
-                    let meta = resp
-                        .header("icy-metaint")
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .filter(|&n| n > 0);
-                    self.content_type = resp.header("content-type").map(str::to_string);
+                    let meta = metadata_interval(&resp);
                     self.body = Box::new(resp.body);
                     self.meta_interval = meta;
                     self.bytes_until_meta = meta.unwrap_or(0);
@@ -203,25 +218,10 @@ impl HttpStream {
         self.icy_title.clone()
     }
 
-    /// Server-reported MIME type, useful for `symphonia::core::probe::Hint`.
-    pub fn content_type(&self) -> Option<&str> {
-        self.content_type.as_deref()
-    }
-
-    /// Map `audio/mpeg` / `audio/aac` / `audio/ogg` / … to the
-    /// extension symphonia uses for the same content. Returns `None`
-    /// for unknown MIME types — the probe then falls back to
-    /// content-sniffing.
-    pub fn extension_from_content_type(ct: &str) -> Option<&'static str> {
-        crate::media::extension_for_mime(ct)
-    }
-
     /// Read the next metadata block from `body` and overwrite the
     /// published title. `length_byte` is the first byte of the block
-    /// — multiplied by 16 to get the payload size. The payload is
-    /// ASCII / UTF-8 text like `StreamTitle='...';StreamUrl='...';`.
-    /// Malformed blocks (non-UTF-8, missing fields) just leave the
-    /// previous title in place.
+    /// — multiplied by 16 to get the payload size. A block without a
+    /// title leaves the previous one in place.
     fn consume_metadata_block(&mut self, length_byte: u8) -> std::io::Result<()> {
         if length_byte == 0 {
             return Ok(());
@@ -229,12 +229,7 @@ impl HttpStream {
         let payload_len = (length_byte as usize) * 16;
         let mut buf = vec![0u8; payload_len];
         self.body.read_exact(&mut buf)?;
-
-        // ICY blocks are conventionally Latin-1 / ASCII. Lossy UTF-8
-        // is the safest fallback — we don't fail playback over a
-        // stray non-UTF-8 byte in the title.
-        let s = String::from_utf8_lossy(&buf);
-        if let Some(title) = parse_stream_title(&s) {
+        if let Some(title) = parse_stream_title(&crate::text::decode(&buf)) {
             self.icy_title.store(Arc::new(title));
         }
         Ok(())
@@ -242,8 +237,8 @@ impl HttpStream {
 }
 
 /// Extract `StreamTitle='…'` from an ICY metadata payload. Stops at
-/// the first unescaped `';` terminator. Returns `None` when the field
-/// is absent.
+/// the first unescaped `';` terminator. `None` when the field is absent;
+/// empty when the station has nothing to say, during the news for one.
 fn parse_stream_title(payload: &str) -> Option<String> {
     let after = payload.split_once("StreamTitle='")?.1;
     let title = match after.split_once("';") {
@@ -259,12 +254,7 @@ fn parse_stream_title(payload: &str) -> Option<String> {
     // The trailing zero-pad bytes lofty servers add show up as NUL
     // chars in the payload — trim them so the published title doesn't
     // carry invisible junk.
-    let cleaned = title.trim_end_matches('\0').trim().to_string();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    Some(title.trim_end_matches('\0').trim().to_string())
 }
 
 impl Read for HttpStream {
@@ -389,9 +379,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_stream_title_returns_none_for_empty_title() {
+    fn an_empty_title_is_one() {
         let payload = "StreamTitle='';StreamUrl='';";
-        assert_eq!(parse_stream_title(payload), None);
+        assert_eq!(parse_stream_title(payload), Some(String::new()));
     }
 
     #[test]
@@ -424,27 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn extension_from_content_type_handles_known_types() {
-        assert_eq!(
-            HttpStream::extension_from_content_type("audio/mpeg"),
-            Some("mp3")
-        );
-        assert_eq!(
-            HttpStream::extension_from_content_type("audio/aac;charset=utf-8"),
-            Some("aac")
-        );
-        assert_eq!(
-            HttpStream::extension_from_content_type("AUDIO/OGG"),
-            Some("ogg")
-        );
-    }
-
-    #[test]
-    fn extension_from_content_type_returns_none_for_unknown() {
-        assert_eq!(HttpStream::extension_from_content_type("text/html"), None);
-    }
-
-    #[test]
     fn validate_stream_url_accepts_http_and_https() {
         assert!(validate_stream_url("http://example.com/stream.mp3").is_ok());
         assert!(validate_stream_url("HTTPS://example.com/x").is_ok());
@@ -470,7 +439,6 @@ mod tests {
             meta_interval: None,
             bytes_until_meta: 0,
             icy_title: Arc::new(ArcSwap::from_pointee(String::new())),
-            content_type: None,
             reconnect_state: Arc::new(ArcSwap::from_pointee(ReconnectState::Connected)),
             cancel: CancelToken::new(),
         }

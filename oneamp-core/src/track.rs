@@ -54,6 +54,13 @@ impl TrackInfo {
         byte_len: Option<u64>,
     ) -> Self {
         let tags = read_tags(player.format_reader_mut());
+        #[cfg(feature = "tags")]
+        let tags = match &desc.location {
+            crate::MediaLocation::File(path) if tags.title.is_none() && tags.artist.is_none() => {
+                tags.completed(path)
+            }
+            _ => tags,
+        };
         let m = &desc.metadata;
         let duration = desc
             .duration
@@ -75,7 +82,11 @@ impl TrackInfo {
         Self {
             id: desc.id.clone(),
             title: m.title.clone().or(tags.title),
-            artist: m.artist.clone().or(tags.artist),
+            artist: m
+                .artist
+                .clone()
+                .or(tags.artist)
+                .or_else(|| tags.album_artist.clone()),
             album: m.album.clone().or(tags.album),
             album_artist: m.album_artist.clone().or(tags.album_artist),
             duration,
@@ -108,6 +119,13 @@ pub(crate) fn parse_replaygain_db(raw: &str) -> Option<f32> {
         trimmed
     };
     numeric.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse the gain of an Opus file (RFC 7845, 5.2.1): in 1/256 dB, and to
+/// −23 LUFS where ReplayGain aims at −18.
+fn parse_r128_gain(raw: &str) -> Option<f32> {
+    let gain: i16 = raw.trim().parse().ok()?;
+    Some(f32::from(gain) / 256.0 + 5.0)
 }
 
 fn parse_peak(raw: &str) -> Option<f32> {
@@ -148,14 +166,36 @@ fn read_tags(format: &mut dyn FormatReader) -> Tags {
 }
 
 impl Tags {
+    /// What symphonia doesn't give: it drops the tags of WAV files.
+    #[cfg(feature = "tags")]
+    fn completed(self, path: &Path) -> Self {
+        let found = crate::tag_editor::EditableTags::read(path).unwrap_or_default();
+        Self {
+            title: found.title,
+            artist: found.artist,
+            album: self.album.or(found.album),
+            album_artist: self.album_artist.or(found.album_artist),
+            genre: self.genre.or(found.genre),
+            year: self.year.or(found.year),
+            tracknumber: self.tracknumber.or(found.tracknumber),
+            ..self
+        }
+    }
+
     fn consume(&mut self, rev: &symphonia::core::meta::MetadataRevision) {
-        use symphonia::core::meta::StandardTag;
+        use symphonia::core::meta::{RawValue, StandardTag};
         fn set(slot: &mut Option<String>, v: &str) {
             if slot.is_none() {
                 *slot = Some(v.to_string());
             }
         }
-        for tag in &rev.media.tags {
+        // Files made by mkvmerge have theirs on the track.
+        let on_tracks = rev.per_track.iter().map(|track| &track.metadata);
+        for tag in [&rev.media]
+            .into_iter()
+            .chain(on_tracks)
+            .flat_map(|m| &m.tags)
+        {
             match &tag.std {
                 Some(StandardTag::TrackTitle(v)) => set(&mut self.title, v),
                 Some(StandardTag::Artist(v)) => set(&mut self.artist, v),
@@ -192,7 +232,41 @@ impl Tags {
                 Some(StandardTag::ReplayGainAlbumPeak(v)) if self.rg_album_peak.is_none() => {
                     self.rg_album_peak = parse_peak(v);
                 }
-                _ => {}
+                _ => {
+                    let RawValue::String(value) = &tag.raw.value else {
+                        continue;
+                    };
+                    // In Matroska, what the tag is about comes first. Many
+                    // writers don't say, or say it's the album.
+                    let key = tag.raw.key.rsplit('@').next().unwrap_or_default();
+                    let none = |slot: &Option<f32>| slot.is_none();
+                    match key.to_ascii_uppercase().as_str() {
+                        "R128_TRACK_GAIN" if none(&self.rg_track) => {
+                            self.rg_track = parse_r128_gain(value);
+                        }
+                        "R128_ALBUM_GAIN" if none(&self.rg_album) => {
+                            self.rg_album = parse_r128_gain(value);
+                        }
+                        "REPLAYGAIN_TRACK_GAIN" if none(&self.rg_track) => {
+                            self.rg_track = parse_replaygain_db(value);
+                        }
+                        "REPLAYGAIN_ALBUM_GAIN" if none(&self.rg_album) => {
+                            self.rg_album = parse_replaygain_db(value);
+                        }
+                        "REPLAYGAIN_TRACK_PEAK" if none(&self.rg_track_peak) => {
+                            self.rg_track_peak = parse_peak(value);
+                        }
+                        "REPLAYGAIN_ALBUM_PEAK" if none(&self.rg_album_peak) => {
+                            self.rg_album_peak = parse_peak(value);
+                        }
+                        "ALBUM" => set(&mut self.album, value),
+                        "PART_NUMBER" if self.tracknumber.is_none() => {
+                            self.tracknumber = value.trim().parse().ok();
+                        }
+                        "DATE" if self.year.is_none() => self.year = crate::parse_year(value),
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -215,6 +289,16 @@ mod tests {
         assert_eq!(parse_replaygain_db("dB"), None);
         assert_eq!(parse_replaygain_db("inf"), None);
         assert_eq!(parse_replaygain_db("NaN dB"), None);
+    }
+
+    #[test]
+    fn the_gain_of_opus_files_is_brought_to_the_level_of_replaygain() {
+        assert_eq!(parse_r128_gain("0"), Some(5.0));
+        assert_eq!(parse_r128_gain("-2560"), Some(-5.0));
+        assert_eq!(parse_r128_gain(" 384 "), Some(6.5));
+        for wrong in ["", "-3.5 dB", "40000"] {
+            assert_eq!(parse_r128_gain(wrong), None);
+        }
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! output, and a scriptable local HTTP server.
 #![allow(dead_code)]
 
-use oneamp_core::output::pull::{PullConfig, PullHandle, pull_output};
+use oneamp_core::output::OutputBackend;
+use oneamp_core::output::pull::{PullBackend, PullConfig, PullHandle, pull_output};
 use oneamp_core::{AudioCommand, AudioEngine, AudioEvent, EngineConfig, PlayerState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,6 +28,11 @@ pub fn wav(tag: u16, rate: u32, channels: u16, frames: usize) -> (Vec<u8>, Vec<f
             pcm.push(if v >= 0 { v + 1 } else { v });
         }
     }
+    let f32s = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+    (wav_bytes(&pcm, rate, channels), f32s)
+}
+
+fn wav_bytes(pcm: &[i16], rate: u32, channels: u16) -> Vec<u8> {
     let data_len = (pcm.len() * 2) as u32;
     let mut b = Vec::new();
     b.extend(b"RIFF");
@@ -41,11 +47,10 @@ pub fn wav(tag: u16, rate: u32, channels: u16, frames: usize) -> (Vec<u8>, Vec<f
     b.extend(16u16.to_le_bytes());
     b.extend(b"data");
     b.extend(data_len.to_le_bytes());
-    for s in &pcm {
+    for s in pcm {
         b.extend(s.to_le_bytes());
     }
-    let f32s = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-    (b, f32s)
+    b
 }
 
 /// Write a WAV to a temp file; returns its path and samples.
@@ -56,12 +61,43 @@ pub fn wav_file(
     channels: u16,
     frames: usize,
 ) -> (std::path::PathBuf, Vec<f32>) {
+    let (bytes, samples) = wav(tag, rate, channels, frames);
+    (temp_file(name, &bytes), samples)
+}
+
+pub fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("oneamp-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
-    let (bytes, samples) = wav(tag, rate, channels, frames);
     std::fs::write(&path, bytes).unwrap();
-    (path, samples)
+    path
+}
+
+/// A stereo 100 Hz tone at -6 dBFS. Its own steepest step at 44.1 kHz is
+/// 0.0072: see [`steepest_step`].
+pub fn tone_file(name: &str, rate: u32, secs: f32) -> std::path::PathBuf {
+    late_tone_file(name, rate, 0.0, secs)
+}
+
+/// The same tone after `silence` seconds.
+pub fn late_tone_file(name: &str, rate: u32, silence: f32, secs: f32) -> std::path::PathBuf {
+    let start = (rate as f32 * silence) as usize;
+    let pcm: Vec<i16> = (0..(rate as f32 * secs) as usize)
+        .flat_map(|n| {
+            let s = (std::f32::consts::TAU * 100.0 * n as f32 / rate as f32).sin();
+            [if n < start { 0 } else { (s * 16384.0) as i16 }; 2]
+        })
+        .collect();
+    temp_file(name, &wav_bytes(&pcm, rate, 2))
+}
+
+/// The largest jump between two consecutive stereo frames: far above the
+/// tone's own slope, it is a click.
+pub fn steepest_step(out: &[f32]) -> f32 {
+    let frames = out.as_chunks::<2>().0;
+    frames
+        .windows(2)
+        .fold(0.0, |m, f| m.max((f[1][0] - f[0][0]).abs()))
 }
 
 /// An engine on a pull output, plus a collector thread acting as the
@@ -86,19 +122,24 @@ pub enum Pace {
 
 impl Rig {
     pub fn new(config: EngineConfig, pace: Pace) -> Self {
-        Self::with_pull(config, PullConfig::default(), pace)
+        Self::with_backend(config, |pull| Box::new(pull), pace)
     }
 
-    pub fn with_pull(config: EngineConfig, pull: PullConfig, pace: Pace) -> Self {
-        let (backend, handle) = pull_output(pull);
-        let engine = AudioEngine::with_backend(Box::new(backend), config).unwrap();
+    /// On an output that `wrap` puts something around.
+    pub fn with_backend(
+        config: EngineConfig,
+        wrap: impl FnOnce(PullBackend) -> Box<dyn OutputBackend>,
+        pace: Pace,
+    ) -> Self {
+        let (backend, handle) = pull_output(PullConfig::default());
+        let engine = AudioEngine::with_backend(wrap(backend), config).unwrap();
         let collected = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (h, c, s) = (handle.clone(), collected.clone(), stop.clone());
         let collector = std::thread::spawn(move || {
             let mut buf = vec![0.0f32; 16384];
-            let start = Instant::now();
-            let mut consumed_secs = 0.0f64;
+            let mut last = Instant::now();
+            let mut due = 0.0f64;
             while !s.load(Ordering::Relaxed) {
                 match pace {
                     Pace::Free => {
@@ -112,18 +153,21 @@ impl Rig {
                     }
                     Pace::RealTime(factor) => {
                         std::thread::sleep(Duration::from_millis(5));
+                        // A device does not hurry to make up for a machine
+                        // that froze.
+                        due += last.elapsed().as_secs_f64().min(0.02) * factor;
+                        last = Instant::now();
                         let Some((rate, ch)) = h.format() else {
+                            due = 0.0;
                             continue;
                         };
-                        let due = start.elapsed().as_secs_f64() * factor;
-                        let frames = ((due - consumed_secs) * rate as f64) as usize;
+                        let frames = (due * f64::from(rate)) as usize;
                         let frames = frames.min(buf.len() / ch as usize);
                         if frames == 0 {
                             continue;
                         }
-                        let n = h.render(&mut buf[..frames * ch as usize]);
-                        consumed_secs += frames as f64 / rate as f64;
-                        let _ = n;
+                        h.render(&mut buf[..frames * ch as usize]);
+                        due -= frames as f64 / f64::from(rate);
                         c.lock()
                             .unwrap()
                             .extend_from_slice(&buf[..frames * ch as usize]);
@@ -209,18 +253,6 @@ impl Drop for Rig {
     }
 }
 
-/// Drop the limiter's leading silence and the drain padding: the audio
-/// proper, for exact comparisons. `latency` in frames.
-pub fn trim(out: &[f32], channels: usize, latency_frames: usize, len: usize) -> Vec<f32> {
-    let start = latency_frames * channels;
-    out[start.min(out.len())..(start + len).min(out.len())].to_vec()
-}
-
-/// The limiter lookahead at `rate` (2 ms rounded, minus one).
-pub fn latency(rate: u32) -> usize {
-    ((rate as f32 * 0.002).round() as usize).max(2) - 1
-}
-
 /// The output without silent samples: what was actually played,
 /// whatever underruns or padding surrounded it. Test signals never
 /// contain an exact zero.
@@ -269,7 +301,7 @@ pub struct Behavior {
     /// Redirect every request to this absolute URL.
     pub redirect_to: Option<String>,
     /// Serve as a live ICY stream with this metaint and title.
-    pub icy: Option<(usize, String)>,
+    pub icy: Option<(usize, Vec<u8>)>,
     /// After this many requests, the resource changes (new ETag, new
     /// bytes).
     pub change_after: Option<usize>,
@@ -413,9 +445,10 @@ fn serve(
     if let Some((metaint, title)) = &b.icy {
         let _ = write!(
             sock,
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nicy-metaint: {metaint}\r\nicy-name: test\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nicy-metaint: {metaint}\r\nicy-br: 192,192\r\nicy-genre: Jazz\r\n"
         );
-        let mut meta = format!("StreamTitle='{title}';").into_bytes();
+        let _ = sock.write_all(b"icy-name: Caf\xe9 FM\r\nConnection: close\r\n\r\n");
+        let mut meta = [b"StreamTitle='", title.as_slice(), b"';"].concat();
         let blocks = meta.len().div_ceil(16);
         meta.resize(blocks * 16, 0);
         for chunk in body.chunks(*metaint) {

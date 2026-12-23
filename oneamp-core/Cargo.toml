@@ -2,6 +2,7 @@
 name = "oneamp-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "OneAmp core audio engine library"
@@ -20,18 +21,18 @@ rustdoc-args = ["--enable-index-page", "-Z", "unstable-options"]
 #               Builds for wasm32-unknown-unknown.
 #   player      decoding (symphonia), decode workers, the playback engine,
 #               transitions, visualisation analysis. Output is supplied by
-#               the host (`output::pull`) unless `cpal-output` is on.
-#   cpal-output the desktop output backend.
+#               the host (`output::pull`) unless `system-output` is on.
+#   system-output the desktop output backend.
 #   http        on-demand (Range) and live (ICY) HTTP sources.
 #   skins       Winamp `.wsz` skin loading.
 #   tags        tag editing (lofty).
 #   desktop     the desktop player's own services: Winamp playlist
 #               files (M3U/PLS with tag scanning), recent files.
 [features]
-default = ["desktop", "cpal-output"]
+default = ["desktop", "system-output"]
 desktop = ["player", "http", "skins", "tags"]
-player = ["dep:symphonia", "dep:rubato", "dep:ebur128", "dep:crossbeam-channel", "dep:arc-swap", "dep:rustfft", "dep:ringbuf"]
-cpal-output = ["player", "dep:cpal"]
+player = ["dep:symphonia", "dep:aac-decoder-symphonia", "dep:symphonia-opus", "dep:rubato", "dep:ebur128", "dep:crossbeam-channel", "dep:arc-swap", "dep:rustfft", "dep:ringbuf"]
+system-output = ["player", "dep:cpal", "dep:pulseaudio", "dep:audio_thread_priority"]
 http = ["player", "dep:ureq"]
 skins = ["dep:zip", "dep:image"]
 tags = ["dep:lofty"]
@@ -42,6 +43,8 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 
 symphonia = { workspace = true, optional = true }
+aac-decoder-symphonia = { workspace = true, optional = true }
+symphonia-opus = { workspace = true, optional = true }
 cpal = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
 ebur128 = { workspace = true, optional = true }
@@ -61,14 +64,12 @@ arc-swap = { workspace = true, optional = true }
 # dependency of the desktop app (MPRIS), so this adds nothing new.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { workspace = true, optional = true, features = ["realtime-dbus"] }
-
-[[example]]
-name = "wsz_loader_example"
-required-features = ["skins"]
+pulseaudio = { workspace = true, optional = true }
+audio_thread_priority = { workspace = true, optional = true }
 
 [[example]]
 name = "remote_playback"
-required-features = ["player", "http", "cpal-output"]
+required-features = ["player", "http", "system-output"]
 
 [[test]]
 name = "stream_responsiveness"
@@ -83,17 +84,13 @@ name = "engine_local"
 required-features = ["player"]
 
 [[test]]
+name = "realtime"
+required-features = ["player"]
+
+[[test]]
 name = "threads"
 required-features = ["player", "http"]
 
 [[test]]
-name = "codec_gapless"
+name = "formats"
 required-features = ["player"]
-
-[[test]]
-name = "wsz_integration_test"
-required-features = ["skins"]
-
-[[test]]
-name = "cursor_smoke"
-required-features = ["skins"]

@@ -7,9 +7,9 @@
 //! sprawl. Keeping all of it in one place makes "where is the path
 //! that adds tracks from X?" answerable by reading a single file.
 
-use super::{AUDIO_EXTENSIONS, OneAmpApp};
+use super::OneAmpApp;
 use crate::windows::PlaylistAction;
-use oneamp_core::{AudioCommand, PlaylistEntry};
+use oneamp_core::{AUDIO_EXTENSIONS, AudioCommand, PlaylistEntry, SortOrder};
 use std::path::{Path, PathBuf};
 
 /// Cap on recursion depth when walking a dropped or picked folder. Five
@@ -76,16 +76,7 @@ impl OneAmpApp {
             }
             PlaylistAction::SortByTitle => {
                 self.remember_for_undo();
-                // `sort_by_title()` now just delegates to
-                // `Playlist::sort_by(SortOrder::Title)`, which is the
-                // canonical sort: current track, queue, history,
-                // selection, and shift-click anchor all survive the
-                // reorder (by path). `OneAmpApp` can't be constructed in
-                // a unit test without an egui/eframe context, so that
-                // invariant is covered at the `Playlist` level instead —
-                // see `sort_by_preserves_current_queue_history_selection_and_anchor`
-                // in `oneamp-core/src/playlist.rs`.
-                self.playlist.sort_by_title();
+                self.playlist.sort_by(SortOrder::Title);
             }
             PlaylistAction::MoveTrack { from, to } => {
                 self.remember_for_undo();
@@ -95,11 +86,8 @@ impl OneAmpApp {
                 self.playlist.toggle_queued(idx);
             }
             PlaylistAction::PlayTrack(idx) => {
-                self.playlist.set_current(idx);
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
-                    self.play_audio_path(path);
-                }
+                self.recheck_missing();
+                self.play_entry(idx);
             }
             PlaylistAction::AddFiles => {
                 if let Some(paths) = rfd::FileDialog::new()
@@ -111,14 +99,13 @@ impl OneAmpApp {
             }
             PlaylistAction::AddDir => self.add_folder(),
             PlaylistAction::OpenFile => self.open_files_replace(),
-            PlaylistAction::TransportPlay => self.transport_play(),
-            PlaylistAction::TransportPause => self.transport_pause(),
+            PlaylistAction::Transport(t) => self.transport(t),
             PlaylistAction::Crop => {
                 let keep = self.playlist.selected_indices().clone();
                 self.remove_where(|i, _| !keep.contains(&i));
             }
             PlaylistAction::RemoveDead => {
-                let removed = self.remove_where(|_, e| crate::session::is_unavailable(&e.path));
+                let removed = self.remove_where(|_, e| crate::session::is_missing(&e.path));
                 self.push_toast(
                     format!("Removed {removed} dead file(s)"),
                     std::time::Duration::from_millis(1500),
@@ -166,8 +153,7 @@ impl OneAmpApp {
                 }
             }
             PlaylistAction::Clear => {
-                self.remember_for_undo();
-                self.playlist.clear();
+                self.empty_playlist();
                 self.audio.send_command(AudioCommand::Stop);
             }
             PlaylistAction::SaveM3u => {
@@ -177,15 +163,8 @@ impl OneAmpApp {
                     .add_filter("PLS playlist", &["pls"])
                     .save_file()
                 {
-                    let is_pls = path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pls"));
-                    let result = if is_pls {
-                        self.playlist.save_pls(&path)
-                    } else {
-                        self.playlist.save_m3u(&path)
-                    };
-                    if let Err(e) = result {
+                    let entries = self.playlist.entries();
+                    if let Err(e) = oneamp_core::playlist_file::save(&path, entries) {
                         crate::dialog_util::show_error(&format!("Failed to save playlist: {}", e));
                     }
                 }
@@ -197,8 +176,7 @@ impl OneAmpApp {
                 {
                     // Load = replace, like Winamp; Ctrl+Z brings the old
                     // list back.
-                    self.remember_for_undo();
-                    self.playlist.clear();
+                    self.empty_playlist();
                     self.start_import(vec![path], false);
                 }
             }
@@ -232,8 +210,7 @@ impl OneAmpApp {
             .add_filter("Audio and playlists", &exts)
             .pick_files()
         {
-            self.remember_for_undo();
-            self.playlist.clear();
+            self.empty_playlist();
             self.start_import(paths, true);
         }
     }
@@ -246,6 +223,13 @@ impl OneAmpApp {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             self.start_import(vec![folder], false);
         }
+    }
+
+    /// Remove everything (undoable), and what was still being added.
+    fn empty_playlist(&mut self) {
+        self.remember_for_undo();
+        self.imports.clear();
+        self.playlist.clear();
     }
 
     /// Snapshot the playlist before a destructive edit (remove, clear,
@@ -262,7 +246,18 @@ impl OneAmpApp {
     /// Playback isn't touched.
     pub(super) fn undo_playlist(&mut self) {
         match self.undo.pop() {
-            Some(prev) => {
+            Some(mut prev) => {
+                // The list comes back, not the Shuffle button as it was
+                // nor the track that was playing then.
+                prev.set_shuffle(self.playlist.is_shuffle_enabled());
+                let playing = self.playing_path();
+                if let Some(i) = prev
+                    .entries()
+                    .iter()
+                    .position(|e| Some(&e.path) == playing.as_ref())
+                {
+                    prev.set_current(i);
+                }
                 self.playlist = prev;
                 self.push_toast("Undone", std::time::Duration::from_millis(1200));
             }

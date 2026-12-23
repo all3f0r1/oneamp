@@ -168,6 +168,10 @@ enum WireCommand {
     },
     Resume,
     Pause,
+    /// Fade to silence, then pause; without a length, call it off.
+    FadeOut {
+        ms: Option<u64>,
+    },
     Stop,
     Seek {
         #[serde(rename = "positionMs")]
@@ -200,6 +204,7 @@ pub fn parse_command(json: &str, access: AccessFactory) -> Result<AudioCommand, 
         },
         WireCommand::Resume => AudioCommand::Resume,
         WireCommand::Pause => AudioCommand::Pause,
+        WireCommand::FadeOut { ms } => AudioCommand::FadeOut(ms.map(from_ms)),
         WireCommand::Stop => AudioCommand::Stop,
         WireCommand::Seek { position_ms } => AudioCommand::Seek(from_ms(position_ms)),
         WireCommand::SetNext { media } => {
@@ -262,8 +267,6 @@ pub fn event_json(e: &AudioEvent) -> Value {
         Stopped => json!({"type": "stopped"}),
         Buffering => json!({"type": "buffering"}),
         Finished => json!({"type": "finished"}),
-        RequestNext => json!({"type": "requestNext"}),
-        RequestPrevious => json!({"type": "requestPrevious"}),
         Position { position, duration } => json!({
             "type": "position", "positionMs": ms(*position), "durationMs": duration.map(ms),
         }),
@@ -274,14 +277,16 @@ pub fn event_json(e: &AudioEvent) -> Value {
         NextFailed { media_id, error } => json!({
             "type": "nextFailed", "mediaId": media_id.as_str(), "error": error_json(error),
         }),
-        EqualizerUpdated(on, gains) => {
-            json!({"type": "equalizer", "enabled": on, "gainsDb": gains})
-        }
-        EqualizerPreampUpdated(db) => json!({"type": "preamp", "db": db}),
+        EqualizerUpdated { enabled, curve } => json!({
+            "type": "equalizer", "enabled": enabled, "bands": curve.bands,
+            "gainsDb": curve.gains_db, "preampDb": curve.preamp_db,
+        }),
         EqAutoApplied(id) => json!({"type": "eqAuto", "mediaId": id.as_ref().map(|i| i.as_str())}),
         VolumeUpdated(v, muted) => json!({"type": "volume", "value": v, "muted": muted}),
         BalanceUpdated(b) => json!({"type": "balance", "value": b}),
-        ReplayGainUpdated(on) => json!({"type": "replayGain", "enabled": on}),
+        ReplayGainUpdated(m) => {
+            json!({"type": "replayGain", "mode": format!("{m:?}").to_lowercase()})
+        }
         LoudnessUpdated(on) => json!({"type": "loudness", "enabled": on}),
         OutputDeviceUpdated(d) => json!({"type": "outputDevice", "name": d}),
         OutputChanged(info) => json!({"type": "outputChanged", "output": info}),
@@ -290,9 +295,15 @@ pub fn event_json(e: &AudioEvent) -> Value {
         StreamReconnected => json!({"type": "streamReconnected"}),
         StreamReconnectFailed => json!({"type": "streamReconnectFailed"}),
         RepeatModeUpdated(m) => json!({"type": "repeat", "mode": format!("{m:?}").to_lowercase()}),
-        ShuffleUpdated(on) => json!({"type": "shuffle", "enabled": on}),
-        Error { instance, error } => json!({
-            "type": "error", "instance": instance.map(|i| i.0), "error": error_json(error),
+        Error {
+            instance,
+            media_id,
+            error,
+            fatal,
+        } => json!({
+            "type": "error", "instance": instance.map(|i| i.0),
+            "mediaId": media_id.as_ref().map(|m| m.as_str()),
+            "error": error_json(error), "fatal": fatal,
         }),
         EventsDropped(n) => json!({"type": "eventsDropped", "count": n}),
     }
@@ -411,6 +422,14 @@ mod tests {
             parse_command(r#"{"type":"setNext","media":null}"#, &none).unwrap(),
             AudioCommand::SetNext(None)
         ));
+        assert!(matches!(
+            parse_command(r#"{"type":"fadeOut","ms":10000}"#, &none).unwrap(),
+            AudioCommand::FadeOut(Some(d)) if d == Duration::from_secs(10)
+        ));
+        assert!(matches!(
+            parse_command(r#"{"type":"fadeOut","ms":null}"#, &none).unwrap(),
+            AudioCommand::FadeOut(None)
+        ));
         let err = parse_command(r#"{"type":"load","media":{"id":"x"}}"#, &none).unwrap_err();
         assert_eq!(err.category, ErrorCategory::InvalidRequest);
         let err = parse_command(
@@ -446,10 +465,14 @@ mod tests {
         assert_eq!(v["positionMs"], 1234);
         let v = event_json(&AudioEvent::Error {
             instance: None,
+            media_id: Some(MediaId::new("m1")),
             error: PlayerError::new(ErrorCategory::Network, "x"),
+            fatal: true,
         });
         assert_eq!(v["error"]["category"], "Network");
         assert_eq!(v["error"]["recoverable"], true);
+        assert_eq!(v["mediaId"], "m1");
+        assert_eq!(v["fatal"], true);
         let s = snapshot_json(&PlaybackSnapshot::default());
         assert_eq!(s["state"], "idle");
         assert_eq!(s["protocol"], 1);

@@ -1,6 +1,6 @@
 use super::{
     BOTTOM_H, DragKind, LEFT_W, PARENTS, PL_WIDTH, PlaylistAction, PlaylistWindow, RIGHT_W,
-    ROW_H_SKIN, SUB_ATLAS_Y, SUB_H, TITLE_H, pledit_font_id,
+    ROW_H_SKIN, SUB_ATLAS_Y, SUB_H, TITLE_H,
 };
 use crate::wsz_ui::components::bitmap_font;
 use egui::{Pos2, Rect, Sense, Vec2};
@@ -15,7 +15,7 @@ impl PlaylistWindow {
         let atlas = match self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         {
             Some(a) => a,
@@ -325,12 +325,13 @@ impl PlaylistWindow {
             } else {
                 normal_color
             };
-            let row_color = if entry.unavailable {
+            let row_color = if entry.problem.is_some() {
                 row_color.gamma_multiply(0.45)
             } else {
                 row_color
             };
-            let row_font = pledit_font_id(self.renderer.get_skin(), 9.0 * scale);
+            let row_font = crate::fonts::skin_font(9.0 * scale);
+            crate::fonts::need(ui.ctx(), &row_font, &title_text);
             let row_left = row_rect.min + Vec2::new(4.0 * scale, 1.0 * scale);
             let row_right = Pos2::new(row_rect.max.x - 4.0 * scale, row_rect.min.y + 1.0 * scale);
 
@@ -375,6 +376,11 @@ impl PlaylistWindow {
                 Sense::click_and_drag()
             };
             let response = ui.interact(row_rect, egui::Id::new(("pl_row", actual_idx)), sense);
+            if let Some(problem) = &entry.problem
+                && !over_menu
+            {
+                crate::wsz_ui::tip(ui, row_rect, &problem.to_string());
+            }
             if response.drag_started() {
                 self.row_drag = Some(actual_idx);
             }
@@ -477,7 +483,7 @@ impl PlaylistWindow {
         let atlas = match self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         {
             Some(a) => a,
@@ -543,7 +549,11 @@ impl PlaylistWindow {
             }
         }
         let plus = if unknown { "+" } else { "" };
-        let running = format!("{}/{}{plus}", fmt_hms(sel), fmt_hms(total));
+        let running = format!(
+            "{}/{}{plus}",
+            crate::wsz_ui::fmt_hms(sel),
+            crate::wsz_ui::fmt_hms(total)
+        );
         let bar = self.body_bot();
         self.paint_text(ui, offset, &running, 133, bar + 10);
 
@@ -558,15 +568,7 @@ impl PlaylistWindow {
 
     fn paint_text(&mut self, ui: &mut egui::Ui, offset: Pos2, text: &str, x: u32, y: u32) {
         let pos = self.renderer.skin_to_screen(x, y, offset);
-        if bitmap_font::render_text(&mut self.renderer, ui, text, pos).is_none() {
-            ui.painter().text(
-                pos,
-                egui::Align2::LEFT_TOP,
-                text,
-                pledit_font_id(self.renderer.get_skin(), 7.0 * self.renderer.get_scale()),
-                self.pledit_color(|c| c.normal),
-            );
-        }
+        bitmap_font::draw(&mut self.renderer, ui, text, pos);
     }
 
     /// Hover hints for every clickable area (see `wsz_ui::tip`). While a
@@ -594,7 +596,7 @@ impl PlaylistWindow {
                 bar_y + MINI_TRANSPORT_Y,
                 mt.w,
                 MINI_TRANSPORT_H,
-                mt.cmd.tip(),
+                mt.tip,
             );
         }
         tip(
@@ -616,7 +618,7 @@ impl PlaylistWindow {
         let Some(atlas) = self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         else {
             return;
@@ -647,25 +649,8 @@ impl PlaylistWindow {
     }
 }
 
-/// `M:SS`, or `H:MM:SS` past an hour.
-fn fmt_hms(secs: f32) -> String {
-    let s = secs.max(0.0) as u32;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn fmt_hms_formats() {
-        assert_eq!(super::fmt_hms(0.0), "0:00");
-        assert_eq!(super::fmt_hms(125.9), "2:05");
-        assert_eq!(super::fmt_hms(3725.0), "1:02:05");
-    }
-
     #[test]
     fn every_submenu_row_has_a_tip() {
         for p in super::super::PARENTS.iter() {

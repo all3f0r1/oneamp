@@ -26,7 +26,9 @@ network; everything is allocated at construction, so `process`,
 
 Both run the same chain: per-media gain (ReplayGain) → fold-down when
 wider than stereo → 10-band EQ → loudness → mono → preamp + volume →
-balance → 2 ms lookahead limiter.
+balance → 2 ms lookahead limiter. The player applies the gain and the fold
+to what it decodes, and has the rest run by the thread of the device, behind
+the output's buffer: a setting is heard with the device's next block.
 
 ## Cargo features
 
@@ -35,12 +37,12 @@ balance → 2 ms lookahead limiter.
 | *(none)* | `dsp`, `settings`, `queue`, EQ presets | the processor; builds for `wasm32-unknown-unknown` |
 | `player` | symphonia, decode workers, engine, pull output, visualisation analysis | `AudioEngine` with a host output |
 | `http` | ureq (rustls), Range and live sources, access contract | remote media |
-| `cpal-output` | cpal | the desktop output backend |
+| `system-output` | cpal, pulseaudio (Linux) | the output on the machine's own devices |
 | `skins` | zip, image | Winamp `.wsz` skins |
 | `tags` | lofty | tag editing |
 | `desktop` | `player` + `http` + `skins` + `tags`, playlist files, recent files | the desktop app |
 
-Default: `desktop` + `cpal-output`. The CLI uses `player,http,cpal-output`;
+Default: `desktop` + `system-output`. The CLI uses `player,http,system-output`;
 the Android bridge `player,http`; the wasm crate none.
 
 ## Boundaries
@@ -66,7 +68,9 @@ What the host owns, and the library never re-models:
 
 Segmented delivery (HLS, DASH) is not a byte stream and is refused by the
 HTTP transport (`ErrorCategory::Unsupported`); a host that needs it
-supplies an adapter as `MediaLocation::Custom(SourceFactory)`.
+supplies an adapter as `MediaLocation::Custom(SourceFactory)`. A factory
+whose bytes cost nothing to read (a file, a descriptor) says so in
+`is_local`: some lengths and places can only be found by reading it all.
 
 ## Describing media
 
@@ -110,8 +114,16 @@ without range support means finite and forward-only. `OnDemand` and
   (`max_retries`, backoff). A server that ignores `Range` still plays,
   forward only, and reports `seek: false`.
 * **Live** (`http_stream::HttpStream`): ICY metadata stripped and
-  published (`IcyMetadata` events); a dropped connection reconnects at
-  the live edge (1, 2, 5, 10 s); never seekable.
+  published (`IcyMetadata` events, empty when the station has no title
+  to give any more), in UTF-8 or Windows-1252; the station's name, genre
+  and bitrate complete the `TrackInfo`; playback starts with 2 s
+  received, or after 2 s; a dropped connection reconnects at the live
+  edge (1, 2, 5, 10 s); never seekable.
+* **Playlist files** (M3U, PLS) that a link leads to: the first stream
+  that works among those listed is played, without the headers of the
+  host's `Access`. Refused with `Unsupported` for `Delivery::OnDemand`
+  and under `RedirectPolicy::Refuse`, so that a file can't send the
+  player to another server.
 * **Cancellation**: `Stop`, a new `Load` or a replaced `SetNext` cancel
   the worker; connects and reads notice within ~50 ms and the command
   returns at once. Ceiling, stated: an abandoned connect thread lives
@@ -177,6 +189,9 @@ rules:
 States: `Idle`, `Preparing`, `Ready`, `Playing`, `Paused`, `Buffering`
 (data temporarily unavailable), `Ended` (normal end), `Error`
 (`last_error.recoverable` tells a network failure from a terminal one).
+The `Error` event is `fatal` when it stopped the media, once what was
+decoded before it has been heard; otherwise playback goes on (a seek that
+failed, an output being reopened).
 
 The snapshot also gives: `position` (audible), `decoded_position`,
 `duration`, `available` ranges, `capabilities` (seek / pause /
@@ -191,11 +206,20 @@ corrupt packets, transport reconnects).
 
 Positions are `Duration`s; internally frames (`u64`) at the source rate.
 The audible position is the decoded position minus everything between
-the decoder and the speaker — the chain lookahead, the output ring, a
-resampler, and the device latency as the backend reports it (cpal:
-callback timestamps; pull hosts: `PullHandle::set_latency`). Its accuracy
-is bounded by that report; tests check it within 80 ms of what a memory
-device consumed.
+the decoder and the speaker — a resampler, the output ring, the chain's
+lookahead, and the device latency as the backend reports it (cpal:
+callback timestamps; sound server: its own measure; pull hosts:
+`PullHandle::set_latency`), and it moves on between two blocks. Its
+accuracy is bounded by that report; tests check it within 80 ms of what a
+memory device consumed. The end of the last media is announced 100 ms
+after it was heard, by the same report: a host that never tells its
+latency loses what its own buffer still holds then.
+
+A `Position` event comes about every 100 ms while playing, and at once,
+playing or not, when a media starts or a seek moves it: first where the
+seek goes, then where it arrived. A seek is about the media being heard.
+Within a second or so of a gapless transition that is still the previous
+one: it becomes current again, and its successor is prepared anew.
 
 Seeks use the demuxer's accurate mode and drop the samples between the
 packet it lands on and the target; the reported position is the frame
@@ -213,9 +237,8 @@ seconds" clamp any more.
   applies to the media after it.
 * **Gapless**: same pipeline format → the output is untouched and the
   next media's first sample follows the last one (tested sample-exact,
-  local and remote). Formats with exact gapless data: WAV/AIFF/FLAC/ALAC
-  by construction, MP3 (LAME/Xing), Ogg Vorbis — tested. AAC in MP4 is
-  *not*: symphonia ignores the `elst` edit list (a test pins this).
+  local and remote). What an encoder added is cut in every format that
+  says how much it is: see "Formats" in [`matrix.md`](matrix.md).
 * **Output policy**: `NativePerMedia` (desktop default) opens the output
   at each media's rate; a format change reopens it without host action
   (short gap). `Fixed { rate, channels }` converts every media (sinc
@@ -223,12 +246,15 @@ seconds" clamp any more.
   work across rates and the output never reopens.
 * **Crossfade**: equal-power, starting exactly `seconds` before the end;
   each media keeps its own ReplayGain until the end of the fade. The EQ
-  follows the incoming media from its first contributing sample
-  (ramped): its auto preset, or the global curve.
+  goes over to the curve of the incoming media (its auto preset, or the
+  global curve) half-way, where both are as loud.
 * **Repeat One** is the engine's: the media is prepared again as its own
   successor, joined gaplessly. Repeat All/Off and shuffle are the queue
   owner's.
 * `SetStopAfterCurrent(true)` finishes after the current media.
+* `FadeOut(Some(length))` fades to silence and then pauses, for a sleep
+  timer. The volume setting does not move, and the next `Resume` plays at
+  that volume.
 
 ## Settings
 
@@ -237,14 +263,24 @@ JSON (`to_json` / `from_json`: unknown fields ignored, missing fields
 defaulted, newer versions refused, values sanitized). `ApplySettings`
 applies it atomically. The host chooses where it lives and how it syncs.
 
+An `EqCurve` is ten gains, the frequencies they are for (`bands`: `iso`,
+31.5 Hz to 16 kHz in octaves and the default, or `winamp`, the ones of its
+skins) and a preamp. The response passes through the gains: they are what
+an equalizer screen should show, not parameters of filters. `EqCurve::new`
+picks the preamp that keeps the curve from playing anything louder than
+the media; `with_band` moves one slider and lets that preamp follow; `on`
+puts the curve on other bands. With the equalizer off, its preamp is off
+too.
+
 `EqAutoSettings` maps media ids to curves. A preset plays while its media
 plays and never becomes the global curve; a hand edit while it plays
 makes the edited curve global.
 
 ReplayGain modes: `Off`, `Track`, `Album`, `Auto` (album gain in an album
 context, track gain for mixed listening; with an unknown context, album
-when present else track). `replaygain_prevent_clipping` caps the gain by
-the media's peak.
+when present else track). `Off` by default. `replaygain_prevent_clipping`
+(on by default) caps the gain by the media's peak, so that raising a quiet
+media never brings the limiter in.
 
 ## Channels and outputs
 
@@ -255,15 +291,18 @@ ITU-R BS.775 weights, normalised so the fold cannot clip, unless
 the limiter apply, and the snapshot shows the stereo stages inactive).
 Nothing is silently dropped any more.
 
-Outputs implement `output::OutputBackend` / `OutputStream`: `cpal`
-(desktop), `pull` (host-driven: Android, offline render, tests). Writes
+An `output::OutputBackend` opens an `Output`: `system` (desktop: the
+PipeWire/PulseAudio server on Linux, cpal elsewhere and without a server) or
+`pull` (host-driven: Android, offline render, tests, and any device the
+others don't know). A sound server gets the stream at the rate its device
+really runs at, so that only the output's own resampler converts it. Writes
 never drop audio; what the ring cannot take stays pending
 (`overflow_waits`). Device loss and route changes reopen the output and
 resume from the audible frame (`output_reopens`).
 `OutputInfo` states the conversions really performed (resampling,
 channel mapping, dither) and `shared_mode: true`: no path is claimed
-bit-perfect up to the DAC; `untouched_to_output` only says that nothing
-between decoder and output modified the samples.
+bit-perfect up to the DAC; `untouched_to_output` says that the device was
+given the media's own samples.
 
 ## Threads
 
@@ -271,8 +310,9 @@ The engine thread never does I/O. One worker per media in preparation or
 playback (plus an HTTP pump thread per open connection and a short-lived
 connect thread per request). All are released when their media is
 dropped; `shutdown()` returns after the engine thread has released
-everything. The cpal callback never locks and never allocates (beyond a
-one-time scratch growth).
+everything. What runs on the thread of the device (the host's own with
+`pull`), the chain included, never waits for another thread and never
+allocates (tested).
 
 ## Examples
 

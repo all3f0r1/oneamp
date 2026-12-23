@@ -27,11 +27,6 @@ struct Args {
     start: Option<f64>,
 }
 
-const SUPPORTED: &[&str] = &[
-    "mp3", "flac", "ogg", "oga", "wav", "aac", "m4a", "m4b", "mp4", "alac", "aif", "aiff", "caf",
-    "mka",
-];
-
 /// Display the track metadata the engine reads (same code path as the
 /// desktop app).
 fn display_metadata(file_path: &Path) -> Result<()> {
@@ -74,12 +69,19 @@ fn descriptor(path: &Path) -> MediaDescriptor {
 fn play(items: Vec<MediaDescriptor>) -> Result<()> {
     let engine = AudioEngine::new().context("Failed to start audio engine")?;
     let mut queue = PlayQueue::new(items);
-    let first = queue.advance().cloned().context("nothing to play")?;
-    engine.send(AudioCommand::Load {
-        media: first,
-        paused: false,
-    })?;
-    engine.send(AudioCommand::SetNext(queue.peek_next().cloned()))?;
+    // Start the next item; `false` when there is none left.
+    let play_next = |queue: &mut PlayQueue<MediaDescriptor>| -> Result<bool> {
+        let Some(media) = queue.advance().cloned() else {
+            return Ok(false);
+        };
+        engine.send(AudioCommand::Load {
+            media,
+            paused: false,
+        })?;
+        Ok(true)
+    };
+    play_next(&mut queue)?;
+    let mut failed = 0;
 
     let pb = ProgressBar::new(0);
     pb.set_style(
@@ -113,17 +115,31 @@ fn play(items: Vec<MediaDescriptor>) -> Result<()> {
                 pb.set_position(position.as_secs());
             }
             AudioEvent::IcyMetadata(title) => pb.set_message(title),
-            AudioEvent::Finished | AudioEvent::Stopped | AudioEvent::RequestNext => {
-                pb.finish_with_message("✓ Playback complete");
-                return Ok(());
+            // Nothing was joined to the item, or it couldn't be played:
+            // on to the one after it.
+            AudioEvent::Finished => {
+                if !play_next(&mut queue)? {
+                    break;
+                }
             }
-            AudioEvent::Error { error, .. } => {
-                pb.abandon();
-                anyhow::bail!(error);
+            AudioEvent::Error { error, fatal, .. } => {
+                pb.println(format!("⚠ {error}"));
+                if fatal {
+                    failed += 1;
+                    if !play_next(&mut queue)? {
+                        break;
+                    }
+                }
             }
             _ => {}
         }
     }
+    if failed > 0 {
+        pb.abandon();
+        anyhow::bail!("{failed} item(s) could not be played");
+    }
+    pb.finish_with_message("✓ Playback complete");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -135,13 +151,6 @@ fn main() -> Result<()> {
         }
         if !file.exists() {
             anyhow::bail!("File not found: {}", file.display());
-        }
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !SUPPORTED.contains(&ext.to_lowercase().as_str()) {
-            anyhow::bail!(
-                "Unsupported file format: {}. Supported formats: MP3, FLAC, OGG, WAV, AAC, M4A, MP4, ALAC, AIFF, CAF, MKA",
-                ext
-            );
         }
     }
 

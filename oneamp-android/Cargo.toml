@@ -2,6 +2,7 @@
 name = "oneamp-android"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Kotlin/JNI bridge to OneAmp's player and PCM processing chain"

@@ -119,7 +119,7 @@ impl PlayQueue<crate::media::MediaDescriptor> {
     /// that the queue's next item became current (a gapless or
     /// crossfaded transition), advance. Returns the item the engine
     /// should be given as its next one (send it with
-    /// `AudioCommand::SetNext`), or `None` when nothing changed.
+    /// `AudioCommand::SetNext`), or `None` when the event doesn't say.
     pub fn follow(
         &mut self,
         event: &crate::engine::AudioEvent,
@@ -128,9 +128,8 @@ impl PlayQueue<crate::media::MediaDescriptor> {
             return None;
         };
         if self.current().is_some_and(|c| c.id == track.id) {
-            return None;
-        }
-        if self.peek_next().is_some_and(|n| n.id == track.id) {
+            // Just loaded, or a queue of one starting over.
+        } else if self.peek_next().is_some_and(|n| n.id == track.id) {
             self.advance();
         } else {
             let i = self.items.iter().position(|d| d.id == track.id)?;

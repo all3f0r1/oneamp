@@ -5,7 +5,7 @@
 
 mod audio_loop;
 mod config_sync;
-mod eq_auto;
+mod equalizer;
 mod import;
 mod input;
 pub(crate) mod keymap;
@@ -16,12 +16,11 @@ mod rg_scan;
 mod skin;
 mod state;
 
-pub use skin::WSZ_PLEDIT_FONT_FAMILY;
-use skin::{apply_skin_fonts, load_skin_from_config};
+use skin::load_skin_from_config;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
-use oneamp_core::{AudioCommand, RepeatMode};
+use oneamp_core::AudioCommand;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -30,20 +29,16 @@ use crate::audio::AudioController;
 use crate::config::{AppConfig, VisualizerModeConfig};
 use crate::dialog_util::DialogView;
 use crate::i18n::{Lang, Strings};
-use crate::platform::media_controls::{MediaControlsService, MediaIntent};
+use crate::platform::media_controls::MediaControlsService;
 use crate::platform::menu_bar::{MacMenuBar, MenuCommand, MenuId};
 use crate::platform::notifications::NotificationService;
 use crate::platform::tray::TrayService;
 use crate::platform::updater::UpdateChecker;
 use crate::welcome::{self, SkinsDialog, Welcome, WelcomeAction};
 use crate::windows::WszWindowCoordinator;
+use crate::wsz_ui::components::MenuContext;
 use crate::wsz_ui::main_window::VisualizerMode;
 use oneamp_core::{Playlist, RecentFiles};
-
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "ogg", "oga", "wav", "aac", "m4a", "m4b", "mp4", "alac", "aif", "aiff", "caf",
-    "mka",
-];
 
 /// Debounce window for `config.save()` — when the user keeps wiggling the
 /// volume slider, we wait until they've been idle this long before
@@ -52,11 +47,18 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 /// long enough that a frantic EQ adjustment doesn't fsync 50 times.
 const CONFIG_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Sleep timer fade-out duration. When the deadline hits we ramp the
-/// stored volume down to zero over this many seconds, then send Pause.
-/// 10 s is the Spotify / Apple Music convention and feels gentle without
-/// dragging out the goodbye.
-const SLEEP_TIMER_FADE_SECS: f32 = 10.0;
+/// How long the music takes to fade out before the sleep timer's end.
+const SLEEP_FADE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A sleep timer that is running. Not saved: one set today should not
+/// fire tomorrow.
+struct SleepTimer {
+    /// The menu's choice.
+    minutes: u32,
+    at: std::time::Instant,
+    /// The engine has been told to fade out.
+    fading: bool,
+}
 
 /// In-app transient toast. Lives at the bottom of the viewport for a
 /// short duration before fading. We keep at most one alive at a time —
@@ -115,27 +117,6 @@ fn visualizer_to_config(v: VisualizerMode) -> VisualizerModeConfig {
 /// outcome any integer-snap strategy would produce.
 pub fn pick_render_scale(native_ppp: f32) -> f32 {
     native_ppp.ceil().max(1.0)
-}
-
-/// File path of the user-preset JSON. Sits alongside `config.json` and
-/// `resume.json` in the OS config dir so the per-user state lives in
-/// one predictable place.
-fn user_presets_path() -> Option<std::path::PathBuf> {
-    crate::config::AppConfig::config_path()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("eq_presets.json")))
-}
-
-/// Load the user's `PresetManager` from disk, falling back to an empty
-/// one when the file doesn't exist yet or is malformed. Best-effort —
-/// a corrupt JSON shouldn't block the app from launching; the user
-/// just loses any presets they'd saved previously, which they can
-/// re-create from the EQ dropdown.
-fn load_preset_manager_or_default() -> oneamp_core::PresetManager {
-    match user_presets_path() {
-        Some(path) => oneamp_core::PresetManager::load_or_new(path),
-        None => oneamp_core::PresetManager::new(),
-    }
 }
 
 /// Build the filtered view of the playlist for the current frame.
@@ -226,8 +207,7 @@ fn remap_filtered_playlist_action(
         | A::AddFiles
         | A::AddDir
         | A::OpenFile
-        | A::TransportPlay
-        | A::TransportPause
+        | A::Transport(_)
         | A::AddUrl
         | A::RemoveSelected
         | A::Crop
@@ -243,7 +223,7 @@ fn remap_filtered_playlist_action(
     }
 }
 
-/// How long the cached cpal output-device list stays fresh before we
+/// How long the cached output-device list stays fresh before we
 /// re-enumerate. `output_devices()` on the ALSA host prints diagnostic
 /// chatter to stderr (JACK probes, OSS probes, dmix slave open
 /// failures, …) every call — capping enumeration at one per 30 seconds
@@ -256,6 +236,8 @@ const OUTPUT_DEVICE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration:
 /// `update`.
 const PLAYING_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
+/// The shortest frame when the display does not set the pace.
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Main OneAmp application (WSZ-only)
 pub struct OneAmpApp {
@@ -274,20 +256,15 @@ pub struct OneAmpApp {
     /// Configuration
     config: AppConfig,
 
-    /// Path last given to the engine as its next media
-    /// (`AudioCommand::SetNext`), so it is only resent when the playlist's
-    /// successor changes. Cleared when a `TrackLoaded` event arrives for
-    /// it (the engine switched to it) or on a user Play.
-    pending_next_path: Option<std::path::PathBuf>,
+    /// What the engine was last told comes next (`AudioCommand::SetNext`),
+    /// so it is only told again when that changes. Cleared when it starts,
+    /// and by any other track that is started.
+    pending_next: Option<oneamp_core::MediaId>,
 
-    /// TTF/OTF bytes the current skin asked us to register as the
-    /// playlist font. Bumped on every skin load (boot + Alt+S); the
-    /// `update` tick checks `fonts_dirty` and replays
-    /// `egui::Context::set_fonts`. We can't do this from `new()` —
-    /// `set_fonts` reaches into the Context and we don't have one until
-    /// the first frame.
-    skin_font_data: Option<std::sync::Arc<Vec<u8>>>,
-    fonts_dirty: bool,
+    /// When the last frame began; `None` when the display sets the pace.
+    unsynced_frame: Option<std::time::Instant>,
+
+    fonts: crate::fonts::Fonts,
 
     /// "Always on Top" — driven by the clutterbar Options menu, persisted
     /// in `AppConfig::always_on_top`, mirrored into `WszMainWindow` each
@@ -312,7 +289,7 @@ pub struct OneAmpApp {
 
     /// Persistent "recently played" list surfaced in the clutterbar
     /// Options menu. Updated on every `Play` command via
-    /// `play_audio_path`; saved back to `AppConfig::recent_files` in
+    /// `load`; saved back to `AppConfig::recent_files` in
     /// `on_exit`.
     recent: RecentFiles,
 
@@ -327,7 +304,7 @@ pub struct OneAmpApp {
     jump_dialog: Option<crate::jump_dialog::JumpDialog>,
     preferences_open: bool,
     /// Background add of files / folders / playlist files, if running.
-    import: Option<import::Import>,
+    imports: std::collections::VecDeque<import::Import>,
     /// ReplayGain figures OneAmp measured for untagged files.
     rg_cache: rg_scan::GainCache,
     /// Background ReplayGain analysis, if running.
@@ -338,7 +315,7 @@ pub struct OneAmpApp {
     /// Playlist states before destructive edits, most recent last.
     undo: Vec<Playlist>,
 
-    /// Cached cpal output device list, refreshed at most once per
+    /// Cached output device list, refreshed at most once per
     /// `OUTPUT_DEVICE_REFRESH_INTERVAL`. Enumerating devices is cheap
     /// but not free (one syscall per device for the name); we'd rather
     /// not pay that on every frame just so the Options menu has a
@@ -420,23 +397,10 @@ pub struct OneAmpApp {
     /// (the "Auto (DPI)" menu entry) re-applies whatever
     /// `pick_render_scale(native_ppp)` returns for the current display.
     user_scale: Option<f32>,
+    /// The scale of Winamp's double size: twice the one of the display.
+    double_size: f32,
 
-    /// Active sleep-timer deadline, if any. `Some(t)` means we'll fade the
-    /// volume out over `SLEEP_TIMER_FADE_SECS` ending at `t`, then send
-    /// `Pause`. Cleared by user actions (Stop, Pause, choose Off in menu)
-    /// and by the deadline firing. Ephemeral — not persisted across
-    /// sessions, by design: a sleep timer set today shouldn't fire
-    /// tomorrow.
-    sleep_timer_deadline: Option<std::time::Instant>,
-    /// Volume captured at the moment the sleep timer was armed, so we can
-    /// restore it after Pause and so the fade ramp interpolates from the
-    /// right starting point regardless of where the user moves the slider
-    /// mid-fade.
-    sleep_timer_pre_volume: f32,
-    /// The duration choice (15/30/60/90 min) that was picked from the
-    /// menu. Drives the radio-style checkmark; cleared when the timer
-    /// fires or the user picks "Off".
-    sleep_timer_choice: Option<u32>,
+    sleep_timer: Option<SleepTimer>,
 
     /// First-launch welcome screen state. `open` flips true on the very
     /// first launch (when `AppConfig::load` returned `is_first_run = true`)
@@ -482,6 +446,8 @@ pub struct OneAmpApp {
     /// painted as an unobtrusive chip at the bottom-center of the
     /// viewport until `expires_at`. Cleared on paint when expired.
     toast: Option<Toast>,
+    /// Title the window has in the taskbar.
+    window_title: String,
 
     /// `Some(t)` when the user explicitly triggered "Check for updates"
     /// from the menu at instant `t`. The poll loop watches for either
@@ -506,12 +472,8 @@ pub struct OneAmpApp {
     /// initial focus has been delivered.
     playlist_filter_focus_pending: bool,
 
-    /// User-defined EQ presets, persisted at
-    /// `<config_dir>/oneamp/eq_presets.json`. Loaded at boot and
-    /// pushed into the EQ window each frame so the PRESETS dropdown
-    /// renders them after the built-ins. Saving a new one through the
-    /// modal name dialog appends here and re-flushes the JSON.
-    preset_manager: oneamp_core::PresetManager,
+    /// The curves of the equalizer that the user saved.
+    presets: oneamp_core::PresetManager,
 
     /// Modal "Save EQ preset…" name-prompt dialog. `Some` while the
     /// user is typing; drained when they hit Save or Cancel.
@@ -537,15 +499,11 @@ pub struct OneAmpApp {
     session_checked_at: std::time::Instant,
 }
 
-/// The desktop's media ids are its playlist paths (or saved URLs).
-pub(crate) fn track_path(track: &oneamp_core::TrackInfo) -> std::path::PathBuf {
-    std::path::PathBuf::from(track.id.as_str())
-}
-
 impl OneAmpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         use_custom_chrome: bool,
+        vsync: bool,
         initial_files: Vec<PathBuf>,
         ipc_rx: Option<Receiver<Vec<PathBuf>>>,
     ) -> Self {
@@ -572,9 +530,7 @@ impl OneAmpApp {
         // Initialize audio controller
         let audio = AudioController::new();
 
-        // Initialize state from config — including persisted balance and
-        // shuffle, which the previous build allocated config fields for
-        // but never actually applied at boot.
+        // Initialize state from config.
         let state = AppState {
             playback: crate::app::state::PlaybackState::Stopped,
             current_track: None,
@@ -586,12 +542,9 @@ impl OneAmpApp {
             },
             equalizer: crate::app::state::EqualizerState {
                 enabled: config.equalizer.enabled,
-                gains: config.equalizer.gains.clone(),
-                preamp_db: config.equalizer.preamp_db,
-                current_preset: config.equalizer.current_preset.clone(),
+                curve: config.equalizer.on_sliders(),
             },
             repeat_mode: config.playback.repeat_mode.into(),
-            shuffle_enabled: config.playback.shuffle_enabled,
         };
 
         // Restore the previous listening session: playlist, current
@@ -601,13 +554,18 @@ impl OneAmpApp {
             .unwrap_or_default();
         let mut playlist = Playlist::default();
         let mut entries = saved_session.entries.clone();
-        let mut unavailable = 0;
+        let mut missing = 0;
         for e in entries.iter_mut() {
-            e.unavailable = crate::session::is_unavailable(&e.path);
-            unavailable += usize::from(e.unavailable);
+            if crate::session::is_missing(&e.path) {
+                e.problem = Some(oneamp_core::Problem::Missing);
+                missing += 1;
+            }
         }
         playlist.add_entries(entries);
-        playlist.set_current_index(saved_session.current);
+        if let Some(i) = saved_session.current {
+            playlist.set_current(i);
+        }
+        playlist.set_shuffle(config.playback.shuffle_enabled);
         for &q in &saved_session.queue {
             playlist.queue_track(q);
         }
@@ -620,27 +578,24 @@ impl OneAmpApp {
             config.skin_path.as_deref(),
             config.bundled_skin_name.as_deref(),
         );
-        let skin_font_data = skin.font_data.clone();
-        let mut windows = WszWindowCoordinator::with_initial(
-            &skin,
-            render_scale / native_ppp,
-            use_custom_chrome,
-            &config.equalizer.gains,
-            config.equalizer.preamp_db,
-            config.equalizer.enabled,
+        let fonts = crate::fonts::Fonts::new(
+            cc.egui_ctx.clone(),
+            skin.font_data.as_ref().map(|font| &font[..]),
         );
+        let mut windows =
+            WszWindowCoordinator::new(skin, render_scale / native_ppp, use_custom_chrome);
         // Restore last session's docked layout. The coordinator's resize
         // pass on the first frame folds these into `target_viewport_size`,
         // so the OS viewport comes up sized for both the player and any
         // re-opened sub-windows in one go.
         windows.set_equalizer_visible(config.show_equalizer);
         windows.set_playlist_visible(config.show_playlist);
-        windows.set_shade_mode(config.shade_mode);
         windows.set_detached(config.windows.detached && detached_windows_supported());
         windows.set_subwindow_offsets([
             config.windows.equalizer_offset,
             config.windows.playlist_offset,
         ]);
+        windows.set_mini(config.shade_mode, &cc.egui_ctx);
         if let Some(h) = config.windows.playlist_height {
             windows.set_playlist_height(h);
         }
@@ -650,11 +605,6 @@ impl OneAmpApp {
         windows
             .main_window_mut()
             .set_show_remaining(config.show_remaining);
-        // Restore last session's picked preset name so the EQ
-        // dropdown remembers the selection. The gains themselves
-        // were already applied through the engine's
-        // SetEqualizerBands; this is just the name marker.
-        windows.set_equalizer_current_preset(config.equalizer.current_preset.clone());
 
         // Apply persisted audio state to the audio thread so playback starts
         // with the user's saved equalizer curve, volume, balance, … — one
@@ -662,7 +612,6 @@ impl OneAmpApp {
         audio.send_command(AudioCommand::ApplySettings(Box::new(
             config.audio_settings(),
         )));
-        audio.send_command(AudioCommand::SetShuffle(config.playback.shuffle_enabled));
 
         let always_on_top = config.always_on_top;
         // Migration: OneAmp ≤ 1.0.5 exposed 0.25-step scale values in
@@ -705,12 +654,12 @@ impl OneAmpApp {
             playlist,
             windows,
             config,
-            pending_next_path: None,
+            pending_next: None,
+            unsynced_frame: (!vsync).then(std::time::Instant::now),
             mac_menu,
             tray,
             menu_bindings,
-            skin_font_data,
-            fonts_dirty: true,
+            fonts,
             always_on_top,
             always_on_top_applied: false,
             ipc_rx,
@@ -727,7 +676,7 @@ impl OneAmpApp {
             pl_cursor: None,
             jump_dialog: None,
             preferences_open: false,
-            import: None,
+            imports: Default::default(),
             rg_cache: rg_scan::GainCache::load(),
             rg_scan: None,
             prefs_tab: Default::default(),
@@ -743,9 +692,8 @@ impl OneAmpApp {
             config_dirty_since: None,
             config_save_failed: false,
             user_scale,
-            sleep_timer_deadline: None,
-            sleep_timer_pre_volume: 0.0,
-            sleep_timer_choice: None,
+            double_size: 2.0 * pick_render_scale(native_ppp),
+            sleep_timer: None,
             welcome: welcome_state,
             skins_dialog: SkinsDialog::new(user_skins_dir_snapshot.as_deref()),
             strings,
@@ -754,11 +702,12 @@ impl OneAmpApp {
             format_dialog: None,
             stop_after_current: false,
             toast: None,
+            window_title: String::new(),
             manual_update_check_pending: None,
             playlist_filter: String::new(),
             playlist_filter_open: false,
             playlist_filter_focus_pending: false,
-            preset_manager: load_preset_manager_or_default(),
+            presets: equalizer::load_presets(),
             preset_name_dialog: None,
             resume: crate::resume_store::default_path()
                 .map(|p| crate::resume_store::ResumeStore::load(&p))
@@ -768,9 +717,9 @@ impl OneAmpApp {
             saved_session,
             session_checked_at: std::time::Instant::now(),
         };
-        if unavailable > 0 {
+        if missing > 0 {
             app.push_toast(
-                format!("{unavailable} playlist file(s) not found"),
+                format!("{missing} playlist file(s) not found"),
                 std::time::Duration::from_millis(3000),
             );
         }
@@ -784,9 +733,7 @@ impl OneAmpApp {
         // rather than the engine's idle 0.
         let position_secs = match (&self.session_resume, self.playlist.current_entry()) {
             (Some((path, pos)), Some(e)) if &e.path == path => *pos,
-            _ if self.state.current_track.as_ref().map(track_path).as_ref()
-                == self.playlist.current_entry().map(|e| &e.path) =>
-            {
+            _ if self.playing_path().as_ref() == self.playlist.current_entry().map(|e| &e.path) => {
                 self.state.position.0
             }
             _ => 0.0,
@@ -825,50 +772,37 @@ impl OneAmpApp {
         }
     }
 
-    /// Snapshot the live EQ curve under `name` as a new user preset
-    /// and persist the store. Rejects empty names and built-in name
-    /// collisions; on either case we surface an in-app toast and
-    /// leave the dialog re-openable so the user can pick a different
-    /// name without losing their typing. On success the EQ window
-    /// renders the new entry on the next frame via the per-frame
-    /// `user_eq_presets` push in `collect_actions`.
-    fn commit_user_preset(&mut self, name: String) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        if oneamp_core::BuiltinPresets::get_by_name(&name).is_some() {
-            self.push_toast(
-                format!("\"{}\" is a built-in preset — pick another name.", name),
-                std::time::Duration::from_millis(2400),
-            );
-            return;
-        }
-        let preset = oneamp_core::EqualizerPreset {
-            name: name.clone(),
-            gains: self.state.equalizer.gains.clone(),
-            description: None,
-            preamp_db: self.state.equalizer.preamp_db,
+    /// Name the current track in the title display and in the taskbar.
+    fn show_title(&mut self, ctx: &egui::Context) {
+        let format = &self.config.playlist_display_format;
+        let current = self.playlist.current_index().and_then(|i| {
+            let entry = self.playlist.entries().get(i)?;
+            Some((
+                format!("{}. {}", i + 1, entry.format_display(format)),
+                entry,
+            ))
+        });
+        let (display, window) = match current {
+            Some((title, entry)) => {
+                let state = match self.state.playback {
+                    PlaybackState::Playing => "",
+                    PlaybackState::Paused => " [Paused]",
+                    PlaybackState::Stopped => " [Stopped]",
+                };
+                let window = format!("{title} - OneAmp{state}");
+                let length = entry.duration.map(crate::wsz_ui::fmt_hms);
+                let display = length.map_or(title.clone(), |l| format!("{title} ({l})"));
+                (display, window)
+            }
+            None => (
+                concat!("OneAmp ", env!("CARGO_PKG_VERSION")).to_string(),
+                "OneAmp".to_string(),
+            ),
         };
-        if let Err(e) = self.preset_manager.add_preset(preset) {
-            self.push_toast(
-                format!("Couldn't save preset: {}", e),
-                std::time::Duration::from_millis(2400),
-            );
-            return;
-        }
-        self.save_preset_store();
-        self.push_toast(
-            format!("Saved preset \"{}\"", name),
-            std::time::Duration::from_millis(1800),
-        );
-    }
-
-    fn save_preset_store(&self) {
-        if let Some(path) = user_presets_path()
-            && let Err(e) = self.preset_manager.save(&path)
-        {
-            eprintln!("Failed to save preset store: {}", e);
+        self.windows.set_title(display);
+        if self.window_title != window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window.clone()));
+            self.window_title = window;
         }
     }
 
@@ -918,10 +852,7 @@ impl OneAmpApp {
                     .iter()
                     .position(|e| e.display_name().to_lowercase().contains(&needle));
                 if let Some(idx) = hit {
-                    self.playlist.set_current(idx);
-                    if let Some(path) = self.playlist.current_entry().map(|e| e.path.clone()) {
-                        self.play_audio_path(path);
-                    }
+                    self.play_entry(idx);
                 }
             }
             self.playlist_filter.clear();
@@ -997,14 +928,12 @@ impl OneAmpApp {
     /// at the bottom doesn't overlap and so the badge stays visible
     /// continuously while armed.
     pub(super) fn paint_sleep_badge(&self, ctx: &egui::Context) {
-        let Some(deadline) = self.sleep_timer_deadline else {
+        let Some(timer) = self.sleep_timer.as_ref() else {
             return;
         };
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let remaining = deadline - now;
+        let remaining = timer
+            .at
+            .saturating_duration_since(std::time::Instant::now());
         let total_secs = remaining.as_secs();
         let (label, urgent) = if total_secs >= 60 {
             // Round up so a "30-minute" timer with 29 m 58 s left still
@@ -1086,21 +1015,22 @@ impl OneAmpApp {
 
         let screen = ctx.screen_rect();
         // Sized to the message so a short "Track added" doesn't sit on a
-        // huge plate, and a longer one still fits. Cap the width so we
-        // don't drag the chip past the player viewport edges.
-        let font = egui::FontId::proportional(10.0);
+        // huge plate. A long one wraps within the player's width.
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("toast_overlay"),
         ));
-        let galley = painter.layout_no_wrap(
-            toast.message.clone(),
-            font.clone(),
-            egui::Color32::from_rgba_unmultiplied(230, 230, 230, alpha),
-        );
         let pad_x = 10.0;
         let pad_y = 4.0;
-        let chip_w = (galley.size().x + pad_x * 2.0).min(screen.width() - 16.0);
+        let mut job = egui::text::LayoutJob::simple(
+            toast.message.clone(),
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_rgba_unmultiplied(230, 230, 230, alpha),
+            screen.width() - 16.0 - pad_x * 2.0,
+        );
+        job.wrap.max_rows = 3;
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let chip_w = galley.size().x + pad_x * 2.0;
         let chip_h = galley.size().y + pad_y * 2.0;
         let chip = egui::Rect::from_min_size(
             egui::pos2(
@@ -1129,42 +1059,24 @@ impl OneAmpApp {
         );
     }
 
-    /// Currently-armed sleep-timer choice (15/30/60/90 min) so the
-    /// menu can render the radio-style checkmark. None when the timer
-    /// isn't armed.
-    fn active_sleep_timer_minutes(&self) -> Option<u32> {
-        self.sleep_timer_choice
-    }
-
-    /// Sleep-timer tick. Off when `sleep_timer_deadline` is `None`. While
-    /// armed, the last `SLEEP_TIMER_FADE_SECS` are spent linearly ramping
-    /// volume from `sleep_timer_pre_volume` down to zero so the user
-    /// doesn't get a hard cut to silence. At the deadline we send Pause
-    /// and restore the original volume (so the next Play comes back at
-    /// the level the user actually wanted).
+    /// Fade out, then pause, at the end of the sleep timer.
     fn tick_sleep_timer(&mut self) {
-        let Some(deadline) = self.sleep_timer_deadline else {
+        let Some(timer) = self.sleep_timer.as_mut() else {
             return;
         };
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            self.audio.send_command(oneamp_core::AudioCommand::Pause);
-            // Restore the captured volume so the next Play resumes at it.
-            self.audio
-                .send_command(oneamp_core::AudioCommand::SetVolume(
-                    self.sleep_timer_pre_volume,
-                ));
-            self.state.volume.level = self.sleep_timer_pre_volume;
-            self.sleep_timer_deadline = None;
-            return;
-        }
-        let remaining = (deadline - now).as_secs_f32();
-        if remaining < SLEEP_TIMER_FADE_SECS {
-            let progress = remaining / SLEEP_TIMER_FADE_SECS;
-            let target = self.sleep_timer_pre_volume * progress.clamp(0.0, 1.0);
-            self.audio
-                .send_command(oneamp_core::AudioCommand::SetVolume(target));
-            self.state.volume.level = target;
+        let left = timer
+            .at
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            self.sleep_timer = None;
+            // The fade ends in a pause by itself, but a track started since
+            // called it off.
+            if self.state.playback == PlaybackState::Playing {
+                self.audio.send_command(AudioCommand::Pause);
+            }
+        } else if left <= SLEEP_FADE && !timer.fading {
+            timer.fading = true;
+            self.audio.send_command(AudioCommand::FadeOut(Some(left)));
         }
     }
 
@@ -1196,32 +1108,15 @@ impl OneAmpApp {
         }
     }
 
-    /// Arm or cancel the sleep timer. `None` clears any pending timer
-    /// and restores the captured volume so a half-faded ramp doesn't
-    /// leave the user at 30 % the next time they hit Play.
-    fn set_sleep_timer(&mut self, choice: Option<u32>) {
-        match choice {
-            None => {
-                // Restore the captured volume if a fade was already in
-                // progress — otherwise the user picked "Off" before any
-                // fade started and the live volume is fine.
-                if self.sleep_timer_deadline.is_some() {
-                    self.state.volume.level = self.sleep_timer_pre_volume;
-                    self.audio
-                        .send_command(oneamp_core::AudioCommand::SetVolume(
-                            self.sleep_timer_pre_volume,
-                        ));
-                }
-                self.sleep_timer_deadline = None;
-                self.sleep_timer_choice = None;
-            }
-            Some(minutes) => {
-                let duration = std::time::Duration::from_secs(u64::from(minutes) * 60);
-                self.sleep_timer_deadline = Some(std::time::Instant::now() + duration);
-                self.sleep_timer_pre_volume = self.state.volume.level;
-                self.sleep_timer_choice = Some(minutes);
-            }
+    fn set_sleep_timer(&mut self, minutes: Option<u32>) {
+        if self.sleep_timer.take().is_some_and(|t| t.fading) {
+            self.audio.send_command(AudioCommand::FadeOut(None));
         }
+        self.sleep_timer = minutes.map(|minutes| SleepTimer {
+            minutes,
+            at: std::time::Instant::now() + std::time::Duration::from_secs(u64::from(minutes) * 60),
+            fading: false,
+        });
     }
 
     /// Refresh the cached output-device list if `OUTPUT_DEVICE_REFRESH_INTERVAL`
@@ -1274,27 +1169,29 @@ impl eframe::App for OneAmpApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Without vsync, a moving mouse or an animation would ask for frames
+        // as fast as they can be drawn.
+        if let Some(last) = self.unsynced_frame.as_mut() {
+            std::thread::sleep(MIN_FRAME.saturating_sub(last.elapsed()));
+            *last = std::time::Instant::now();
+        }
+
         // The WSZ windows carry the integer render scale themselves
         // (physical px per skin px = user scale or ceil(native DPI));
         // egui's zoom stays 1 so dialogs render at native size. Re-run
         // every frame: native DPI changes when the window moves to
         // another monitor.
         if let Some(native_ppp) = ctx.native_pixels_per_point() {
-            let render_scale = self
-                .user_scale
-                .unwrap_or_else(|| pick_render_scale(native_ppp));
+            let auto = pick_render_scale(native_ppp);
+            self.double_size = 2.0 * auto;
+            let render_scale = self.user_scale.unwrap_or(auto);
             self.windows.set_scale(render_scale / native_ppp);
         }
         if (ctx.zoom_factor() - 1.0).abs() > 0.001 {
             ctx.set_zoom_factor(1.0);
         }
 
-        // Replay set_fonts when the active skin changed (boot is just the
-        // first dirty edge). set_fonts is heavy — don't run it every frame.
-        if self.fonts_dirty {
-            apply_skin_fonts(ctx, self.skin_font_data.as_ref());
-            self.fonts_dirty = false;
-        }
+        self.fonts.refresh();
 
         // Push the persisted WindowLevel once at startup. Sending it from
         // `new()` would have no effect — the viewport doesn't exist yet.
@@ -1350,15 +1247,12 @@ impl eframe::App for OneAmpApp {
         // clicks, `playerctl …`) and translate them into AudioCommands
         // / viewport commands. Done after `process_audio_events` so any
         // state change we react to is published outward first.
-        let media_intents = match self.mpris.as_mut() {
+        let controls = match self.mpris.as_mut() {
             Some(mpris) => mpris.poll_events(&self.audio, ctx),
             None => Vec::new(),
         };
-        for intent in media_intents {
-            match intent {
-                MediaIntent::Play => self.media_play(),
-                MediaIntent::Toggle => self.toggle_playback(),
-            }
+        for control in controls {
+            self.transport(control);
         }
 
         // Background update check: usually `None` for the first
@@ -1371,18 +1265,35 @@ impl eframe::App for OneAmpApp {
         self.windows.inject_forwarded_input(ctx);
         self.handle_keyboard(ctx);
         self.handle_drops(ctx);
-        self.poll_import(ctx);
+        self.poll_imports(ctx);
         self.poll_replaygain_scan();
 
-        let spectrum = self.audio.get_spectrum_data();
-        let waveform = self.audio.get_waveform_data();
-        let meter = self.audio.get_meter_data();
-        let recent_paths: Vec<PathBuf> =
-            self.recent.files().iter().map(|r| r.path.clone()).collect();
-        let output_devices = self.refresh_output_devices().to_vec();
-        let current_output_device = self.config.output_device_name.clone();
-        let user_scale = self.user_scale;
-        let sleep_timer_minutes = self.active_sleep_timer_minutes();
+        self.show_title(ctx);
+        let menu = MenuContext {
+            shuffle: self.playlist.is_shuffle_enabled(),
+            repeat: self.state.repeat_mode,
+            always_on_top: self.always_on_top,
+            muted: self.state.volume.muted,
+            crossfade_enabled: self.config.crossfade.enabled,
+            replaygain: self.config.replaygain,
+            mono_enabled: self.config.mono_enabled,
+            loudness_enabled: self.config.loudness_enabled,
+            track_notifications_enabled: self.config.track_notifications_enabled,
+            mini: self.windows.is_mini(),
+            eq_visible: self.windows.is_equalizer_visible(),
+            playlist_visible: self.windows.is_playlist_visible(),
+            detached_windows: self.windows.is_detached(),
+            visualizer_mode: self.windows.main_window_mut().visualizer_mode(),
+            visualizer_options: self.config.visualizer_options,
+            user_scale: self.user_scale,
+            double_size: self.user_scale == Some(self.double_size),
+            output_devices: self.refresh_output_devices().to_vec(),
+            current_output_device: self.config.output_device_name.clone(),
+            recent_paths: self.recent.files().iter().map(|r| r.path.clone()).collect(),
+            sleep_timer_minutes: self.sleep_timer.as_ref().map(|t| t.minutes),
+            stop_after_current: self.stop_after_current,
+            resume_long_files: self.config.resume_long_files,
+        };
 
         // Apply the inline filter (Ctrl+F) by computing a filtered view
         // of the playlist before handing it to the coordinator. The
@@ -1418,44 +1329,20 @@ impl eframe::App for OneAmpApp {
             None => queued_all,
         };
 
-        self.windows.set_eq_auto(self.config.equalizer.auto);
         let actions = self.windows.collect_actions(
             ctx,
             self.audio.engine(),
-            &spectrum[..],
-            waveform.as_ref(),
-            meter.as_ref(),
             &events,
             entries_view,
             current_view,
             selected_view,
             &queued_view,
-            self.state.shuffle_enabled,
-            !matches!(self.state.repeat_mode, RepeatMode::Off),
-            self.always_on_top,
-            self.config.crossfade.enabled,
-            self.config.replaygain_enabled,
-            self.config.replaygain_mode,
-            self.config.mono_enabled,
-            self.config.loudness_enabled,
-            self.config.track_notifications_enabled,
-            output_devices,
-            current_output_device,
-            recent_paths,
-            user_scale,
-            sleep_timer_minutes,
-            self.stop_after_current,
-            self.config.resume_long_files,
-            self.preset_manager
-                .custom_presets()
-                .into_iter()
-                .cloned()
-                .collect(),
+            menu,
+            &equalizer::view(&self.state, &self.config.equalizer, &self.presets),
             &self.config.playlist_display_format,
-            self.config.visualizer_options,
         );
 
-        if let Some(action) = actions.main {
+        for action in actions.main {
             self.handle_main_window_action(action, ctx);
         }
         // Remap any filtered-space index inside the emitted
@@ -1605,28 +1492,7 @@ impl eframe::App for OneAmpApp {
                     // on `file://` / `ftp://`. The actual GET still
                     // runs on the audio thread.
                     match oneamp_core::http_stream::validate_stream_url(&url) {
-                        Ok(()) => {
-                            self.audio.send_command(AudioCommand::Load {
-                                media: oneamp_core::MediaDescriptor::http(
-                                    oneamp_core::MediaId::new(url.clone()),
-                                    url.clone(),
-                                ),
-                                paused: false,
-                            });
-                            // Append the URL to the playlist so the
-                            // user can re-open it without re-typing.
-                            // `add_track` would try to read tags from
-                            // disk; we instead push a synthetic entry
-                            // whose path is the URL itself.
-                            let entry = oneamp_core::PlaylistEntry::with_metadata(
-                                std::path::PathBuf::from(&url),
-                                Some(url.clone()),
-                                None,
-                                None,
-                                None,
-                            );
-                            self.playlist.add_entry(entry);
-                        }
+                        Ok(()) => self.play_path(url.into()),
                         Err(e) => {
                             crate::dialog_util::show_error(&format!("{}", e));
                         }
@@ -1647,12 +1513,7 @@ impl eframe::App for OneAmpApp {
             }
         }
 
-        // Preset name dialog: drains on Save / Cancel. On Save we
-        // snapshot the live EQ band curve + preamp into a new
-        // `EqualizerPreset`, push it through `PresetManager`, and
-        // flush the JSON. The EQ window picks it up on the next
-        // frame via the per-frame `user_eq_presets` arg into
-        // `collect_actions`.
+        // A name for the curve of the equalizer.
         if let Some(mut dlg) = self.preset_name_dialog.take() {
             match dlg.show(ctx, self.windows.active_skin()) {
                 crate::preset_name_dialog::Outcome::None => {
@@ -1660,7 +1521,7 @@ impl eframe::App for OneAmpApp {
                 }
                 crate::preset_name_dialog::Outcome::Cancelled => {}
                 crate::preset_name_dialog::Outcome::Accepted(name) => {
-                    self.commit_user_preset(name);
+                    self.save_preset(name);
                 }
             }
         }
@@ -1682,9 +1543,6 @@ impl eframe::App for OneAmpApp {
             self.flush_config();
         }
 
-        // Sleep-timer ramp + fire. Runs every frame so the volume fade is
-        // smooth; once the deadline is reached we Pause and clear the
-        // armed state so a subsequent Play doesn't re-trigger the timer.
         self.tick_sleep_timer();
         self.save_session(false);
 
@@ -1696,7 +1554,9 @@ impl eframe::App for OneAmpApp {
         // ponytail: polling, not event wake-ups — an idle media key or
         // "open with" lands up to IDLE_FRAME late. Hand the egui context
         // to those threads if that ever matters.
-        let busy = matches!(self.state.playback, PlaybackState::Playing) || self.import.is_some();
+        let shown = ctx.input(|i| i.viewport().minimized != Some(true));
+        let busy =
+            !self.imports.is_empty() || (shown && self.state.playback == PlaybackState::Playing);
         ctx.request_repaint_after(if busy { PLAYING_FRAME } else { IDLE_FRAME });
     }
 

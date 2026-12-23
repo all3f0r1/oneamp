@@ -17,9 +17,10 @@
 
 use anyhow::{Context, Result};
 use lofty::config::WriteOptions;
-use lofty::file::TaggedFileExt;
+use lofty::file::{TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 /// Editable subset of an audio file's tags. Every field is independently
@@ -43,12 +44,7 @@ impl EditableTags {
     /// fields `None`) when the file has no tags — distinct from an I/O
     /// error so the editor can still present a blank form to fill in.
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let tagged = Probe::open(path)
-            .with_context(|| format!("lofty failed to open {} for tag reading", path.display()))?
-            .read()
-            .with_context(|| format!("lofty failed to parse tags in {}", path.display()))?;
-
+        let tagged = open(path.as_ref())?;
         let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
             return Ok(Self::default());
         };
@@ -90,10 +86,7 @@ impl EditableTags {
     /// MusicBrainz IDs, …) is untouched too.
     pub fn write<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
-        let mut tagged = Probe::open(path)
-            .with_context(|| format!("lofty failed to open {} for tag writing", path.display()))?
-            .read()
-            .with_context(|| format!("lofty failed to parse tags in {}", path.display()))?;
+        let mut tagged = open(path)?;
 
         // `primary_tag_mut` returns the format's "native" tag (ID3v2
         // on MP3, Vorbis comments on FLAC, MP4 atoms on M4A, …). If
@@ -146,6 +139,18 @@ impl EditableTags {
             .with_context(|| format!("lofty failed to write tags to {}", path.display()))?;
         Ok(())
     }
+}
+
+/// Damaged files can make lofty panic: that is one more way to fail.
+fn open(path: &Path) -> Result<TaggedFile> {
+    let read = || {
+        Probe::open(path)
+            .with_context(|| format!("lofty failed to open {}", path.display()))?
+            .read()
+            .with_context(|| format!("lofty failed to parse tags in {}", path.display()))
+    };
+    catch_unwind(AssertUnwindSafe(read))
+        .unwrap_or_else(|_| anyhow::bail!("lofty gave up on {}", path.display()))
 }
 
 fn get_text(tag: &Tag, key: ItemKey) -> Option<String> {

@@ -24,9 +24,13 @@ local HTTP server, not a real device or network.
 | multichannel fold-down / passthrough | T `surround_is_folded_…`, `dsp::channels` unit tests |
 | audible position vs consumed frames (±80 ms) | T `audible_position_tracks_what_the_device_consumed` (simulated clock) |
 | route change: reopen, resume from audible frame | T `route_change_reopens_and_resumes_from_the_audible_frame` (simulated fault) |
+| a setting is heard with the device's next block, what was decoded ahead included | T `a_setting_is_heard_at_once`; R through PipeWire: about 0.1 s |
 | EQ AUTO by media id, global curve preserved | T `eq_auto_follows_the_media_and_never_overwrites_the_global_curve` |
+| an auto preset starts with the first sample of its media | T `an_auto_preset_starts_with_the_first_sample_of_its_media` |
+| the thread of the device never allocates | T `realtime::an_output_never_allocates`, `realtime::a_processor_never_allocates` |
 | threads released (local, connect, stalled read, preparation) | T `threads::every_scenario_releases_its_threads` |
-| cpal output, real ALSA device | R `remote_playback --device "Discard all samples…"` (null device: open, callbacks, gapless remote transition, 0 underruns) |
+| Linux: the sound server's rate follows the media, or our resampler steps in; pause, move to another device, server gone | T `output::pulse::tests::*` (a server made for the tests); R on PipeWire: 24-bit files come out bit for bit at 44.1, 48 and 96 kHz |
+| Linux without a server: cpal on a real ALSA device | R `remote_playback --device "Discard all samples…"` (null device: open, callbacks, gapless remote transition, 0 underruns) |
 | cpal device loss → reopen | — (code path shared with the simulated route change; no hardware unplug test) |
 
 ## Remote (`http`)
@@ -47,19 +51,33 @@ local HTTP server, not a real device or network.
 | credentials redacted in errors / Debug | T `error::tests::redact_url_…`, `access::tests::static_access_…`, `a_renewed_access_rejected_again_is_final` |
 | cancel during connect / read / preparation | T `threads::every_scenario_releases_its_threads`, `stream_responsiveness` |
 | live ICY stream, titles, no seek | T `live_streams_carry_icy_titles_and_cannot_seek`, `http_stream` unit tests |
+| playlist files followed, never for on-demand media | T `a_link_to_a_playlist_plays_the_first_stream_that_works` |
 | HLS/DASH refused with a clear error | T `segmented_delivery_is_refused_with_a_clear_error` |
 | transcode starting mid-media (`timeline_offset`) | T `a_delivery_starting_mid_media_reports_the_media_timeline` |
 | against a real Tesserafin server | — |
 
 ## Formats (gapless claims)
 
-| format | exact length after decoding | evidence |
-|---|---|---|
-| WAV / FLAC | yes | T `codec_gapless`, engine tests |
-| MP3 (LAME/Xing) | yes | T `codec_gapless` |
-| Ogg Vorbis | yes | T `codec_gapless` |
-| AAC in MP4 | **no** — priming/padding kept (symphonia ignores `elst`) | T `codec_gapless::aac_in_mp4_is_not_gapless_yet` |
-| ALAC, AIFF, CAF | not tested | — |
+Each encoded from a sound whose formula is known, and compared with it:
+T `formats::each_format_comes_out_whole_and_in_its_place`.
+
+| format | exact start and length |
+|---|---|
+| WAV, AIFF, FLAC, ALAC (bare, Ogg, MP4, CAF, Matroska) | yes |
+| MP3 with a LAME tag | yes |
+| AAC in MP4 with an edit list or an iTunes tag, in CAF | yes |
+| Vorbis in Ogg and WebM | yes |
+| Opus in Ogg, WebM and MP4, up to 7.1 | yes |
+| MP3 without a tag, MP2, ADTS AAC, fragmented MP4 without an edit list | what the encoder added at the start stays: nothing in the file says how much |
+| HE-AAC, HE-AAC v2 | R: full band, rate, channels and length on conformance streams |
+
+| on all of them | evidence |
+|---|---|
+| a seek gives what playing up to there would | T `formats::going_somewhere_gives_what_playing_up_to_there_does`: to the sample; Opus within −90 dBFS; lossy formats in Matroska within the millisecond its clock has |
+| remote files are opened and entered with small reads | T `formats::little_is_read_of_a_remote_file` |
+| a damaged packet costs its own length | T `formats::a_damaged_packet_costs_no_more_than_itself` |
+| no damage panics, hangs or gives NaN | T `formats::no_damage_stops_the_player`; R > 900 000 damaged files |
+| files joined together, chained Ogg, format changes on the way | T `formats::files_joined_end_to_end_…`, `engine_local::a_media_that_changes_its_format_…` |
 
 ## Processor, desktop players, other platforms
 
@@ -67,8 +85,8 @@ local HTTP server, not a real device or network.
 |---|---|---|
 | `dsp::Processor` (bypass exactness, ramps, flush, reset, fold-down, sanitizing) | T `dsp::tests::*`, `dsp::stages::tests::*` | stereo stages need ≤ 2 channels (fold or passthrough) |
 | settings JSON (versioning, migration, sanitizing) | T `settings::tests::*` | — |
-| desktop app on the new API | C + T (78 desktop unit tests); R launched in Xephyr, played a file | GUI flows not re-tested by hand beyond launch + play |
-| CLI on the new API (no skins/tags/desktop deps) | C; R `remote_playback` example (same engine) | CLI itself not run against a device |
+| desktop app | C + T (its unit tests); R in a nested X server: playback, equalizer, playlist, skins, mini mode, a profile of 1.4.2 taken over | file dialogs and Windows / macOS not run by hand |
+| CLI (no skins/tags/desktop deps) | C; R `remote_playback` example (same engine) | CLI itself not run against a device |
 | WebAssembly module | C `embedding` (wasm32 build, zero imports); T `test-worklet.mjs` in Node; T `browser-test/test-browser.mjs` in Chromium + Firefox (`OfflineAudioContext`) | not run in Safari/WebKit or on a live `AudioContext`; `setParams` allocates in wasm |
 | Android bridge | C `embedding` (aarch64 + x86_64 Android, JNI export count); T `wire` unit tests; R+CI Kotlin example on a desktop JVM (processor, player, file, HTTP via `AccessCallback`) | **not run on ART, emulator or device** |
 | macOS / Windows | C `cross-platform-check` (`cargo check --all --all-targets`, lib tests) | engine integration tests run on Linux only |
@@ -80,5 +98,10 @@ local HTTP server, not a real device or network.
 * `MultichannelMode::Passthrough` disables EQ, loudness, balance, mono.
 * Pump threads stuck in a stalled socket outlive cancellation until the
   body timeout (ranged) or the OS (live).
-* AAC-in-MP4 gapless needs edit-list support in symphonia.
+* A remote MP3 or ADTS stream of varying bitrate without an index is
+  entered at about the place asked for (≤ 0.35 s off in tests).
+* Files joined together: over HTTP, the length is that of the first when
+  less than 256 KiB follow it. Everything plays.
+* HE-AAC streams that need six patches of the upper band where the standard
+  allows five play that part without its upper half.
 * HLS/DASH need a host adapter.

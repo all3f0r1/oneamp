@@ -1,10 +1,9 @@
 //! Band-limited resampling (rubato FFT) and per-media format conversion.
 //!
-//! Two users: the cpal output, when a device refuses the stream's rate
-//! (one continuous resampler for the life of the output), and the engine
-//! under [`crate::OutputPolicy::Fixed`], where every media is converted to
-//! the fixed format before the chain so transitions between different
-//! rates stay gapless and crossfades mix like with like.
+//! Two users: an output whose device refuses the rate of the media, and the
+//! engine, which converts every media to the format of the output it goes to:
+//! that of the first one, or [`crate::OutputPolicy::Fixed`], so transitions
+//! between different rates stay gapless and crossfades mix like with like.
 
 use crate::dsp::channels::{ChannelLayout, StereoDownmix, map_channels};
 use crate::error::PlayerError;
@@ -15,7 +14,8 @@ use rubato::{Fft, FixedSync, Resampler};
 const CHUNK: usize = 1024;
 
 /// Fixed-ratio resampler with the input buffering rubato's fixed chunk
-/// size needs.
+/// size needs. What it gives back is in step with what it is given, and as
+/// long: the delay of the filter is cut from the start.
 pub struct Resample {
     fft: Fft<f32>,
     channels: usize,
@@ -24,17 +24,12 @@ pub struct Resample {
     chunk_out: Vec<f32>,
     frames_in: u64,
     frames_out: u64,
-    /// Output frames still to drop to cancel the filter delay (per-media
-    /// conversion: the media must come out exactly as long as it went in).
+    /// Output frames still to drop to cancel the filter delay.
     skip: usize,
-    trim_delay: bool,
 }
 
 impl Resample {
-    /// `trim_delay`: drop the filter's leading delay so output frame n
-    /// lines up with input frame n·ratio (per-media conversion). A
-    /// continuous output stream keeps it (it is just latency there).
-    pub fn new(from: u32, to: u32, channels: usize, trim_delay: bool) -> Result<Self, PlayerError> {
+    pub fn new(from: u32, to: u32, channels: usize) -> Result<Self, PlayerError> {
         let fft = Fft::<f32>::new(
             from as usize,
             to as usize,
@@ -44,8 +39,8 @@ impl Resample {
         )
         .map_err(|e| PlayerError::internal(format!("resampler: {e}")))?;
         let chunk_out = vec![0.0; fft.output_frames_max() * channels];
-        let skip = if trim_delay { fft.output_delay() } else { 0 };
         Ok(Self {
+            skip: fft.output_delay(),
             fft,
             channels,
             pending: Vec::new(),
@@ -53,27 +48,16 @@ impl Resample {
             chunk_out,
             frames_in: 0,
             frames_out: 0,
-            skip,
-            trim_delay,
         })
     }
 
-    pub fn ratio(&self) -> f64 {
+    fn ratio(&self) -> f64 {
         self.fft.resample_ratio()
     }
 
-    /// Output frames of delay the resampler adds (0 when trimmed).
-    pub fn delay_frames(&self) -> usize {
-        if self.trim_delay {
-            0
-        } else {
-            self.fft.output_delay()
-        }
-    }
-
-    /// Input frames held back waiting for a full chunk.
-    pub fn pending_frames(&self) -> usize {
-        self.pending.len() / self.channels
+    /// Input frames taken in and not given back yet.
+    pub fn held_frames(&self) -> f64 {
+        self.frames_in as f64 - self.frames_out as f64 / self.ratio()
     }
 
     /// Feed interleaved input; returns every full chunk converted so far.
@@ -109,10 +93,7 @@ impl Resample {
     /// End of input: push silence through until every real input frame
     /// has come out, trim the surplus, and reset.
     pub fn flush(&mut self) -> Vec<f32> {
-        let mut target = (self.frames_in as f64 * self.ratio()).round() as u64;
-        if !self.trim_delay {
-            target += self.fft.output_delay() as u64;
-        }
+        let target = (self.frames_in as f64 * self.ratio()).round() as u64;
         let silence = vec![0.0; CHUNK * self.channels];
         let mut tail = Vec::new();
         let mut guard = 0;
@@ -131,11 +112,7 @@ impl Resample {
         self.pending.clear();
         self.frames_in = 0;
         self.frames_out = 0;
-        self.skip = if self.trim_delay {
-            self.fft.output_delay()
-        } else {
-            0
-        };
+        self.skip = self.fft.output_delay();
     }
 }
 
@@ -149,7 +126,6 @@ pub struct Converter {
     to_channels: usize,
     fold: Option<StereoDownmix>,
     resampler: Option<Resample>,
-    mapped: Vec<f32>,
 }
 
 impl Converter {
@@ -164,7 +140,7 @@ impl Converter {
         let fold = (src_ch > 2 && src_ch > to).then(|| StereoDownmix::new(&from));
         let work_ch = if fold.is_some() { 2 } else { src_ch };
         let resampler = (from_rate != to_rate)
-            .then(|| Resample::new(from_rate, to_rate, work_ch, true))
+            .then(|| Resample::new(from_rate, to_rate, work_ch))
             .transpose()?;
         Ok(Self {
             from_rate,
@@ -173,7 +149,6 @@ impl Converter {
             to_channels: to,
             fold,
             resampler,
-            mapped: Vec::new(),
         })
     }
 
@@ -186,22 +161,35 @@ impl Converter {
         (self.to_rate, self.to_channels as u16)
     }
 
-    pub fn is_identity(&self) -> bool {
+    /// Every sample comes out as it went in, if on more channels.
+    pub fn is_exact(&self) -> bool {
         self.fold.is_none()
             && self.resampler.is_none()
-            && usize::from(self.from.channels()) == self.to_channels
+            && usize::from(self.from.channels()) <= self.to_channels
     }
 
     pub fn resampling(&self) -> bool {
         self.resampler.is_some()
     }
 
-    fn finish_channels(&mut self, data: Vec<f32>, ch: usize) -> Vec<f32> {
+    /// The layout it folds to stereo, if it does.
+    pub fn folded(&self) -> Option<&ChannelLayout> {
+        self.fold.as_ref().map(|_| &self.from)
+    }
+
+    /// Time of what it has taken in and not given back yet.
+    pub fn held_secs(&self) -> f64 {
+        let held = self.resampler.as_ref().map_or(0.0, Resample::held_frames);
+        held / f64::from(self.from_rate)
+    }
+
+    fn finish_channels(&self, data: Vec<f32>, ch: usize) -> Vec<f32> {
         if ch == self.to_channels {
             return data;
         }
-        map_channels(&data, ch, self.to_channels, &mut self.mapped);
-        std::mem::take(&mut self.mapped)
+        let mut placed = vec![0.0; data.len() / ch * self.to_channels];
+        map_channels(&data, ch, &mut placed, self.to_channels);
+        placed
     }
 
     pub fn convert(&mut self, mut samples: Vec<f32>) -> Vec<f32> {
@@ -253,18 +241,20 @@ mod tests {
 
     #[test]
     fn resampler_preserves_tone_frequency_and_level() {
-        let mut r = Resample::new(44_100, 48_000, 1, false).unwrap();
+        let mut r = Resample::new(44_100, 48_000, 1).unwrap();
         let input = tone(44_100.0, 44_100);
         let mut out = Vec::new();
         for chunk in input.chunks(777) {
             out.extend_from_slice(r.process(chunk));
         }
-        assert!((46_000..=48_000).contains(&out.len()), "{}", out.len());
+        assert!((45_000..=48_000).contains(&out.len()), "{}", out.len());
         let peak = out[4000..].iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!((peak - 0.5).abs() < 0.01, "peak {peak}");
-        let delay = r.fft.output_delay();
+        let missing = 44_100.0 - out.len() as f64 / r.ratio();
+        assert!((r.held_frames() - missing).abs() < 1e-6);
         out.extend(r.flush());
-        assert_eq!(out.len(), 48_000 + delay);
+        assert_eq!(out.len(), 48_000);
+        assert_eq!(r.held_frames(), 0.0);
     }
 
     #[test]
@@ -277,8 +267,11 @@ mod tests {
         for chunk in input.chunks(1000) {
             out.extend(c.convert(chunk.to_vec()));
         }
+        let missing = 1.0 - out.len() as f64 / 48_000.0;
+        assert!((c.held_secs() - missing).abs() < 1e-9);
         out.extend(c.flush());
         assert_eq!(out.len(), 48_000);
+        assert_eq!(c.held_secs(), 0.0);
         let reference = tone(48_000.0, 48_000);
         let err = out[1000..47_000]
             .iter()
@@ -292,9 +285,12 @@ mod tests {
         let six = ChannelLayout::default_for(6).unwrap();
         let mut c = Converter::new(48_000, six, 48_000, 2).unwrap();
         assert_eq!(c.convert(vec![0.1; 6 * 10]).len(), 20);
+        assert!(!c.is_exact());
         let mut m = Converter::new(48_000, ChannelLayout::MONO, 48_000, 2).unwrap();
+        assert!(m.is_exact());
         assert_eq!(m.convert(vec![0.3, 0.4]), vec![0.3, 0.3, 0.4, 0.4]);
-        let id = Converter::new(48_000, ChannelLayout::STEREO, 48_000, 2).unwrap();
-        assert!(id.is_identity());
+        let mut id = Converter::new(48_000, ChannelLayout::STEREO, 48_000, 2).unwrap();
+        assert!(id.is_exact());
+        assert_eq!(id.convert(vec![0.3, 0.4]), vec![0.3, 0.4]);
     }
 }

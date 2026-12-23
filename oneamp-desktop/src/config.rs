@@ -1,59 +1,44 @@
 use anyhow::{Context, Result};
-use oneamp_core::{RecentFiles, RepeatMode};
+use oneamp_core::{EqBands, EqCurve, RecentFiles, RepeatMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct EqualizerConfig {
-    /// Every field is `#[serde(default)]` so adding a future field
-    /// (or migrating from an older schema that lacked one) never
-    /// causes the entire config load to fail. Missing fields fall
-    /// back to the `Default for EqualizerConfig` values.
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_eq_gains")]
-    pub gains: Vec<f32>,
-    /// Master pre-amp gain in dB applied after EQ processing. Range
-    /// matches the band sliders (±20 dB). Persisted across sessions.
-    #[serde(default)]
-    pub preamp_db: f32,
-    #[serde(default)]
-    pub current_preset: Option<String>,
-    /// EQ AUTO: load the track's auto-load preset when it plays.
-    #[serde(default)]
+    /// The frequencies of the sliders: Winamp's, which skins have printed
+    /// under them, unless others are chosen.
+    pub sliders: EqBands,
+    /// On the bands it was made for.
+    #[serde(flatten)]
+    pub curve: EqCurve,
+    /// Whether the tracks with a curve of their own play with it.
     pub auto: bool,
-    /// Auto-load presets keyed by track path.
-    #[serde(default)]
-    pub auto_presets: std::collections::BTreeMap<String, AutoEqPreset>,
-}
-
-/// EQ curve tied to one track (Winamp "auto-load preset").
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AutoEqPreset {
-    pub gains: Vec<f32>,
-    #[serde(default)]
-    pub preamp_db: f32,
-}
-
-fn default_eq_gains() -> Vec<f32> {
-    vec![0.0; 10]
+    /// These curves, by the id of the track: its path.
+    pub auto_presets: std::collections::BTreeMap<String, EqCurve>,
 }
 
 impl Default for EqualizerConfig {
     fn default() -> Self {
-        // Delegate per-field defaults to the same `default_*` helpers
-        // serde uses for missing-field recovery, so the in-memory
-        // default and the deserialized-with-missing-field default can
-        // never drift apart.
         Self {
             enabled: false,
-            gains: default_eq_gains(),
-            preamp_db: 0.0,
-            current_preset: None,
+            sliders: EqBands::Winamp,
+            curve: EqCurve {
+                bands: EqBands::Winamp,
+                ..Default::default()
+            },
             auto: false,
             auto_presets: Default::default(),
         }
+    }
+}
+
+impl EqualizerConfig {
+    /// Where the sliders are.
+    pub fn on_sliders(&self) -> EqCurve {
+        self.curve.on(self.sliders)
     }
 }
 
@@ -138,12 +123,6 @@ impl From<RepeatMode> for RepeatModeConfig {
     }
 }
 
-impl AutoEqPreset {
-    pub fn curve(&self) -> oneamp_core::EqCurve {
-        oneamp_core::EqCurve::from_slice(&self.gains, self.preamp_db)
-    }
-}
-
 impl AppConfig {
     /// The engine's settings document for this configuration. The
     /// desktop keeps its own file format; this is the one place it is
@@ -154,20 +133,17 @@ impl AppConfig {
             muted: self.playback.muted,
             balance: self.playback.balance,
             eq_enabled: self.equalizer.enabled,
-            eq: oneamp_core::EqCurve::from_slice(&self.equalizer.gains, self.equalizer.preamp_db),
+            eq: self.equalizer.on_sliders(),
             eq_auto: oneamp_core::settings::EqAutoSettings {
                 enabled: self.equalizer.auto,
                 presets: self
                     .equalizer
                     .auto_presets
                     .iter()
-                    .map(|(k, p)| (k.clone(), p.curve()))
+                    .map(|(k, curve)| (k.clone(), curve.on(self.equalizer.sliders)))
                     .collect(),
             },
-            // The menu only offers a mode (Off/Track/Album/Auto); picking
-            // one is what enables ReplayGain, as before.
-            replaygain_enabled: self.replaygain_mode != oneamp_core::ReplayGainMode::Off,
-            replaygain_mode: self.replaygain_mode,
+            replaygain: self.replaygain,
             loudness: self.loudness_enabled,
             mono: self.mono_enabled,
             crossfade: oneamp_core::settings::CrossfadeSettings {
@@ -201,7 +177,7 @@ pub struct AppConfig {
     #[serde(default = "default_first_run")]
     pub first_run: bool,
     /// Path to a `.wsz` Winamp skin file. `None` falls back to the built-in default skin.
-    #[serde(default)]
+    #[serde(default, with = "oneamp_core::serde_path::option")]
     pub skin_path: Option<PathBuf>,
     /// Stem name of a bundled skin (e.g. `"base-2.91"`,
     /// `"Winamp5_Classified_v5.5"`) chosen from the skin picker. When
@@ -220,19 +196,10 @@ pub struct AppConfig {
     /// menu. Updated on every `Play` command; persisted across sessions.
     #[serde(default)]
     pub recent_files: RecentFiles,
-    /// Opt-in ReplayGain track-level gain normalization. Off by default
-    /// so users without RG-tagged libraries see zero behaviour change.
-    /// Toggled from the clutterbar Options menu; the audio thread reads
-    /// `REPLAYGAIN_TRACK_GAIN` from each loaded track and stacks it on
-    /// the user's preamp setting.
+    /// ReplayGain reference (Audio → ReplayGain). Off until one is
+    /// chosen, so tagged files play as they were mastered.
     #[serde(default)]
-    pub replaygain_enabled: bool,
-    /// Which ReplayGain reference the audio thread normalizes to when
-    /// `replaygain_enabled` is on: per-track, per-album, or auto
-    /// (album-with-track-fallback). Defaults to `Track`, matching the
-    /// historical behaviour. Chosen from Audio → ReplayGain.
-    #[serde(default)]
-    pub replaygain_mode: oneamp_core::ReplayGainMode,
+    pub replaygain: oneamp_core::ReplayGainMode,
     /// Downmix stereo to mono on the fly (Audio → Mono). Off by default.
     /// Mirrors Winamp's mono toggle — useful on single-speaker setups or
     /// to check a mix's mono compatibility.
@@ -288,10 +255,8 @@ pub struct AppConfig {
     /// oscilloscope style). Persisted so the user's Winamp-style tuning
     /// survives a restart.
     #[serde(default)]
-    pub visualizer_options: crate::wsz_ui::components::visualization::VisualizerOptions,
-    /// Whether the player was last in shade (compact 14-px) mode. Restored
-    /// at startup so a user who prefers the mini bar keeps it across
-    /// sessions.
+    pub visualizer_options: crate::wsz_ui::components::visualizer::VisualizerOptions,
+    /// Whether the player was in mini mode. Restored at startup.
     #[serde(default)]
     pub shade_mode: bool,
     /// Whether the equalizer sub-window was open at last close. Restored
@@ -312,7 +277,7 @@ pub struct AppConfig {
     /// `<config_dir>/oneamp/skins`. The Skins… dialog lets the user point
     /// this elsewhere (network share, music drive, …). Bundled and
     /// system-wide skin paths are always scanned in addition to this.
-    #[serde(default)]
+    #[serde(default, with = "oneamp_core::serde_path::option")]
     pub user_skins_dir: Option<PathBuf>,
     /// Template string used to render each playlist row. Tokens are
     /// `{artist}`, `{title}`, `{album}`, `{genre}`, `{tracknumber}`,
@@ -402,8 +367,7 @@ impl Default for AppConfig {
             bundled_skin_name: None,
             always_on_top: false,
             recent_files: RecentFiles::default(),
-            replaygain_enabled: false,
-            replaygain_mode: oneamp_core::ReplayGainMode::default(),
+            replaygain: oneamp_core::ReplayGainMode::Off,
             mono_enabled: false,
             loudness_enabled: false,
             output_device_name: None,
@@ -411,8 +375,7 @@ impl Default for AppConfig {
             last_notified_update_version: None,
             user_scale: None,
             visualizer_mode: VisualizerModeConfig::default(),
-            visualizer_options:
-                crate::wsz_ui::components::visualization::VisualizerOptions::default(),
+            visualizer_options: crate::wsz_ui::components::visualizer::VisualizerOptions::default(),
             shade_mode: false,
             show_equalizer: false,
             show_playlist: false,
@@ -573,8 +536,7 @@ impl AppConfig {
         pull!(bundled_skin_name);
         pull!(always_on_top);
         pull!(recent_files);
-        pull!(replaygain_enabled);
-        pull!(replaygain_mode);
+        pull!(replaygain);
         pull!(mono_enabled);
         pull!(output_device_name);
         pull!(track_notifications_enabled);
@@ -621,14 +583,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_equalizer_config_default() {
+    fn the_equalizer_starts_flat_on_the_frequencies_of_the_skins() {
         let config = EqualizerConfig::default();
-        assert!(!config.enabled, "Equalizer should be disabled by default");
-        assert_eq!(config.gains.len(), 10, "Should have 10 bands");
-        assert!(
-            config.gains.iter().all(|&g| g == 0.0),
-            "All gains should be 0.0"
-        );
+        assert!(!config.enabled);
+        assert_eq!(config.on_sliders().bands, EqBands::Winamp);
+        assert_eq!(config.on_sliders().gains_db, [0.0; 10]);
+    }
+
+    /// OneAmp 1.4 had ISO bands under Winamp's labels.
+    #[test]
+    fn a_curve_of_older_versions_moves_to_the_sliders() {
+        let old = r#"{"enabled":true,"gains":[6,6,6,6,6,0,0,0,0,0],"preamp_db":-2.0,
+            "current_preset":null,"auto":true,
+            "auto_presets":{"/a.flac":{"gains":[0,0,0,0,0,0,0,0,0,3],"preamp_db":-1.0}}}"#;
+        let config: EqualizerConfig = serde_json::from_str(old).unwrap();
+        assert!(config.enabled && config.auto);
+        assert_eq!(config.curve.bands, EqBands::Iso);
+        let curve = config.on_sliders();
+        assert_eq!(curve.bands, EqBands::Winamp);
+        assert_eq!((curve.gains_db[0], curve.gains_db[4]), (6.0, 0.0));
+        assert_eq!(curve.preamp_db, -2.0);
+        let config = AppConfig {
+            equalizer: config,
+            ..Default::default()
+        };
+        let auto = config.audio_settings().eq_auto.presets["/a.flac"];
+        assert_eq!((auto.bands, auto.gains_db[9]), (EqBands::Winamp, 3.0));
     }
 
     #[test]
@@ -642,21 +622,19 @@ mod tests {
     }
 
     #[test]
-    fn test_equalizer_config_serialization() {
+    fn the_equalizer_comes_back_as_it_was_left() {
         let config = EqualizerConfig {
             enabled: true,
-            gains: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
-            preamp_db: 3.5,
-            current_preset: None,
+            sliders: EqBands::Iso,
+            curve: EqCurve::new(
+                EqBands::Iso,
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            ),
             ..Default::default()
         };
-
-        let json = serde_json::to_string(&config).expect("Should serialize");
-        let deserialized: EqualizerConfig =
-            serde_json::from_str(&json).expect("Should deserialize");
-
-        assert_eq!(config.enabled, deserialized.enabled);
-        assert_eq!(config.gains, deserialized.gains);
+        let json = serde_json::to_string(&config).unwrap();
+        let back: EqualizerConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, config);
     }
 
     #[test]
@@ -664,9 +642,6 @@ mod tests {
         let mut config = AppConfig::default();
         config.equalizer = EqualizerConfig {
             enabled: true,
-            gains: vec![1.0; 10],
-            preamp_db: 0.0,
-            current_preset: None,
             ..Default::default()
         };
         config.first_run = false;
@@ -706,7 +681,7 @@ mod tests {
 
         let mut config = AppConfig::default();
         config.equalizer.enabled = true;
-        config.equalizer.gains = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        config.equalizer.curve = EqCurve::new(EqBands::Winamp, [3.0; 10]);
         config.first_run = false;
 
         config
@@ -716,7 +691,7 @@ mod tests {
         let (loaded_config, is_first_run) = AppConfig::load_from(&path);
 
         assert_eq!(config.equalizer.enabled, loaded_config.equalizer.enabled);
-        assert_eq!(config.equalizer.gains, loaded_config.equalizer.gains);
+        assert_eq!(config.equalizer.curve, loaded_config.equalizer.curve);
         // first_run should be false after loading
         assert!(!is_first_run, "Should not be first run after save/load");
     }
@@ -744,12 +719,6 @@ mod tests {
     }
 
     #[test]
-    fn test_first_run_detection() {
-        let (config, _is_first_run) = AppConfig::load();
-        assert_eq!(config.equalizer.gains.len(), 10);
-    }
-
-    #[test]
     fn lenient_merge_preserves_known_fields_from_partial_object() {
         // Simulates a future on-disk schema that lacks the
         // `playlist_display_format` field and uses an older shape
@@ -769,9 +738,9 @@ mod tests {
         assert!((cfg.playback.volume - 0.42).abs() < 1e-6);
         assert!(cfg.playback.muted);
         assert!(cfg.equalizer.enabled);
-        assert_eq!(cfg.equalizer.gains, vec![3.0; 10]);
+        assert_eq!(cfg.equalizer.curve.gains_db, [3.0; 10]);
         // Untouched fields keep defaults.
-        assert!(!cfg.replaygain_enabled);
+        assert_eq!(cfg.replaygain, oneamp_core::ReplayGainMode::Off);
         assert_eq!(
             cfg.playlist_display_format,
             default_playlist_format(),
@@ -831,20 +800,6 @@ mod tests {
     }
 
     #[test]
-    fn equalizer_config_deserializes_with_only_partial_fields() {
-        // An older OneAmp wrote `{ "enabled": true, "gains": [...] }`
-        // with no `preamp_db` or `current_preset`. The serde
-        // attributes must fill those with defaults instead of failing.
-        let raw = r#"{ "enabled": true, "gains": [1.0, 2.0, 3.0] }"#;
-        let cfg: EqualizerConfig = serde_json::from_str(raw)
-            .expect("partial EqualizerConfig should deserialize via #[serde(default)]");
-        assert!(cfg.enabled);
-        assert_eq!(cfg.gains, vec![1.0, 2.0, 3.0]);
-        assert_eq!(cfg.preamp_db, 0.0);
-        assert!(cfg.current_preset.is_none());
-    }
-
-    #[test]
     fn appconfig_deserializes_with_only_some_top_level_fields() {
         // The biggest upgrade-survival test: a config that only
         // carries volume + EQ enabled — everything else is missing —
@@ -857,7 +812,7 @@ mod tests {
             .expect("partial AppConfig should deserialize via #[serde(default)]");
         assert!((cfg.playback.volume - 0.6).abs() < 1e-6);
         assert!(cfg.equalizer.enabled);
-        assert_eq!(cfg.equalizer.gains.len(), 10);
+        assert_eq!(cfg.equalizer.sliders, EqBands::Winamp);
         assert_eq!(cfg.playlist_display_format, default_playlist_format());
     }
 

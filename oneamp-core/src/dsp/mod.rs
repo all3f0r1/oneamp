@@ -21,25 +21,25 @@
 //! the gain stages and the limiter apply — EQ, loudness, balance and
 //! mono are stereo-only and [`ActiveProcessing`] reports them inactive.
 
+pub(crate) mod biquad;
 pub mod channels;
 pub mod stages;
 
-use crate::equalizer::{EQ_MAX_DB, Equalizer};
+use crate::equalizer::{EQ_MAX_DB, EqBands, Equalizer};
 use channels::{ChannelLayout, MAX_CHANNELS, StereoDownmix};
 use stages::{Balance, GainRamp, Limiter, Loudness, mono_downmix};
 
-/// Highest master volume: 1.5 = 150 % (+3.5 dB). The part above 1.0 is
-/// applied ahead of the limiter, so loud masters are limited rather
-/// than clipped.
+/// Highest master volume: 1.5 = 150 % (+3.5 dB). It is applied ahead of the
+/// limiter, so loud masters are limited rather than clipped.
 pub const MAX_VOLUME: f32 = 1.5;
 
 /// Which ReplayGain figure (if any) is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ReplayGainMode {
-    /// No ReplayGain.
-    Off,
-    /// Track gain only (per-track normalisation). The default.
+    /// No ReplayGain: the media plays as it was mastered.
     #[default]
+    Off,
+    /// Track gain only (per-track normalisation).
     Track,
     /// Album gain only; no gain when the album figure is missing
     /// (falling back to track gain would defeat album normalisation).
@@ -123,14 +123,16 @@ pub enum MultichannelMode {
 #[serde(default)]
 pub struct DspParams {
     pub eq_enabled: bool,
-    /// One gain per [`crate::EQ_FREQUENCIES`] band, ±[`EQ_MAX_DB`].
+    pub eq_bands: EqBands,
+    /// One gain per band of `eq_bands`, ±[`EQ_MAX_DB`].
     pub eq_gains_db: [f32; 10],
     /// Applied after the EQ, ±[`EQ_MAX_DB`].
     pub preamp_db: f32,
     pub replaygain: ReplayGainMode,
     /// Cap the ReplayGain so the media's own peak stays at or under full
-    /// scale. Off by default: the limiter already catches overs, and
-    /// capping makes peaky tracks quieter than their neighbours.
+    /// scale. On by default: a quiet track with high peaks then plays a
+    /// little under its neighbours, with its dynamics intact, instead of
+    /// at their level with every peak pushed into the limiter.
     pub replaygain_prevent_clipping: bool,
     /// Linear volume applied inside the chain, ahead of the limiter
     /// (0..=[`MAX_VOLUME`]). The player keeps attenuation in the output
@@ -150,10 +152,11 @@ impl Default for DspParams {
     fn default() -> Self {
         Self {
             eq_enabled: false,
+            eq_bands: EqBands::Iso,
             eq_gains_db: [0.0; 10],
             preamp_db: 0.0,
             replaygain: ReplayGainMode::Off,
-            replaygain_prevent_clipping: false,
+            replaygain_prevent_clipping: true,
             volume: 1.0,
             balance: 0.0,
             mono: false,
@@ -266,6 +269,26 @@ pub struct ActiveProcessing {
     pub bypassed: bool,
 }
 
+impl ActiveProcessing {
+    /// What `params` do to a sound of `channels`.
+    pub(crate) fn of(params: &DspParams, channels: u16) -> Self {
+        let stereo = channels == 2;
+        let flat = params.eq_gains_db.iter().all(|db| *db == 0.0);
+        Self {
+            eq: channels <= 2 && params.eq_enabled && !flat,
+            loudness_db: if channels <= 2 && params.loudness {
+                Loudness::comp_db_for_volume(params.loudness_volume)
+            } else {
+                0.0
+            },
+            mono: stereo && params.mono,
+            balance: if stereo { params.balance } else { 0.0 },
+            gain_db: 20.0 * Chain::gain(params).max(1e-9).log10(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Errors from configuring a processor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DspError {
@@ -322,7 +345,7 @@ impl Chain {
             layout,
             mode: params.multichannel,
             fold: None,
-            eq: Equalizer::new(rate),
+            eq: Equalizer::new(rate, params.eq_bands),
             loudness: Loudness::new(rate),
             gain: GainRamp::new(rate),
             balance: Balance::new(rate),
@@ -331,7 +354,7 @@ impl Chain {
         };
         c.apply_layout();
         c.apply(&params, true);
-        c.eq.snap_to_targets();
+        c.eq.reset();
         Ok(c)
     }
 
@@ -358,10 +381,6 @@ impl Chain {
         } else {
             self.layout.channels()
         }
-    }
-
-    fn stereo_stages(&self) -> bool {
-        self.output_channels() <= 2
     }
 
     /// Change rate or layout. Allocates; not for the real-time thread.
@@ -393,20 +412,28 @@ impl Chain {
         self.apply(&params.sanitized(), false);
     }
 
-    fn apply(&mut self, p: &DspParams, snap: bool) {
-        if self.eq.is_enabled() != p.eq_enabled {
-            self.eq.set_enabled(p.eq_enabled);
-        }
-        if self.eq.get_all_gains() != p.eq_gains_db {
-            self.eq.set_all_gains(&p.eq_gains_db);
-        }
-        self.loudness.configure(p.loudness, p.loudness_volume);
-        let gain = 10_f32.powf(p.preamp_db / 20.0) * p.volume;
-        let gain = if p.preamp_db.abs() < 1e-3 && p.volume == 1.0 {
-            1.0
+    /// Apply a whole parameter set without a glide, for what follows a
+    /// silence. What the limiter still holds stays.
+    #[cfg(feature = "player")]
+    pub(crate) fn jump_to(&mut self, params: &DspParams) {
+        self.apply(&params.sanitized(), true);
+        self.eq.reset();
+        self.loudness.reset();
+    }
+
+    /// Preamp and volume together.
+    fn gain(p: &DspParams) -> f32 {
+        if p.preamp_db.abs() < 1e-3 {
+            p.volume
         } else {
-            gain
-        };
+            10_f32.powf(p.preamp_db / 20.0) * p.volume
+        }
+    }
+
+    fn apply(&mut self, p: &DspParams, snap: bool) {
+        self.eq.set(p.eq_enabled, p.eq_bands, &p.eq_gains_db);
+        self.loudness.configure(p.loudness, p.loudness_volume);
+        let gain = Self::gain(p);
         if snap {
             self.gain.snap(gain);
             self.balance.snap(p.balance);
@@ -426,8 +453,7 @@ impl Chain {
     /// Drop all filter history and the limiter's delay line (seek, new
     /// media). Ramps jump to their targets.
     pub fn reset(&mut self) {
-        self.eq.reset_state();
-        self.eq.snap_to_targets();
+        self.eq.reset();
         self.loudness.reset();
         self.limiter.reset();
         self.gain.snap(self.gain.target());
@@ -450,34 +476,24 @@ impl Chain {
             && !self.limiter.engaged
     }
 
+    /// The limiter attenuated something in the last block.
+    pub fn is_limiting(&self) -> bool {
+        self.limiter.engaged
+    }
+
     pub fn active(&self) -> ActiveProcessing {
-        let stereo = self.stereo_stages();
         ActiveProcessing {
-            eq: stereo && !self.eq.is_transparent(),
-            loudness_db: if stereo && self.loudness.is_enabled() {
-                Loudness::comp_db_for_volume(self.params.loudness_volume)
-            } else {
-                0.0
-            },
-            mono: stereo && self.params.mono && self.output_channels() == 2,
-            balance: if self.output_channels() == 2 {
-                self.params.balance
-            } else {
-                0.0
-            },
-            gain_db: 20.0 * self.gain.target().max(1e-9).log10(),
-            replaygain_db: 0.0,
-            limiter_engaged: self.limiter.engaged,
+            limiter_engaged: self.is_limiting(),
             fold_down_from: self.fold.map(|_| self.layout.label()),
             bypassed: self.is_bypassed(),
+            ..ActiveProcessing::of(&self.params, self.output_channels())
         }
     }
 
     /// Process interleaved input-layout frames in place. Returns the
     /// number of valid output samples at the front of `buf` (fewer than
-    /// `buf.len()` when the input is folded to stereo). `tap` sees the
-    /// post-EQ signal — the player's visualisation reads it there.
-    pub fn process_with_tap(&mut self, buf: &mut [f32], mut tap: impl FnMut(&[f32], u16)) -> usize {
+    /// `buf.len()` when the input is folded to stereo).
+    pub fn process(&mut self, buf: &mut [f32]) -> usize {
         let in_ch = usize::from(self.layout.channels());
         let usable = buf.len() - buf.len() % in_ch;
         let n = match &self.fold {
@@ -487,26 +503,16 @@ impl Chain {
         let out = &mut buf[..n];
         let ch = usize::from(self.output_channels());
         if ch <= 2 {
-            match ch {
-                1 => self.eq.process_mono_in_place(out),
-                _ => self.eq.process_stereo_in_place(out),
-            }
-            tap(out, ch as u16);
+            self.eq.process(out, ch);
             self.loudness.process(out, ch);
             if self.params.mono {
                 mono_downmix(out, ch);
             }
-        } else {
-            tap(out, ch as u16);
         }
         self.gain.process(out, ch);
         self.balance.process(out, ch);
         self.limiter.process(out);
         n
-    }
-
-    pub fn process(&mut self, buf: &mut [f32]) -> usize {
-        self.process_with_tap(buf, |_, _| {})
     }
 }
 
@@ -583,7 +589,7 @@ impl Processor {
     }
 
     /// Process interleaved frames in place; returns the valid output
-    /// sample count (see [`Chain::process_with_tap`]).
+    /// sample count (see [`Chain::process`]).
     pub fn process(&mut self, buf: &mut [f32]) -> usize {
         let in_ch = usize::from(self.chain.input_layout().channels());
         self.track.process(buf, in_ch);
@@ -699,10 +705,6 @@ mod tests {
         assert!((p.active().replaygain_db + 6.02).abs() < 0.01);
 
         // +6 dB on a track peaking at 0.9: capped to 1/0.9.
-        p.set_params(&DspParams {
-            replaygain_prevent_clipping: true,
-            ..params
-        });
         p.set_media_gain(
             MediaGain {
                 track_gain_db: Some(6.0),

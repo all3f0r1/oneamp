@@ -32,30 +32,11 @@ impl Default for VolumeState {
 }
 
 /// Equalizer state
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EqualizerState {
     pub enabled: bool,
-    pub gains: Vec<f32>, // 10 bands
-    /// Master pre-amp gain in dB applied after the band processing.
-    /// Persisted via `EqualizerConfig::preamp_db`.
-    pub preamp_db: f32,
-    /// Name of the last preset the user applied. `None` when the EQ
-    /// has been edited manually since the last preset pick (or has
-    /// never had one applied). Persisted via
-    /// `EqualizerConfig::current_preset` so the dropdown remembers
-    /// the selection across sessions.
-    pub current_preset: Option<String>,
-}
-
-impl Default for EqualizerState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            gains: vec![0.0; 10],
-            preamp_db: 0.0,
-            current_preset: None,
-        }
-    }
+    /// Where the sliders are.
+    pub curve: oneamp_core::EqCurve,
 }
 
 /// Centralized application state
@@ -78,9 +59,6 @@ pub struct AppState {
 
     /// Repeat mode
     pub repeat_mode: RepeatMode,
-
-    /// Shuffle enabled
-    pub shuffle_enabled: bool,
 }
 
 impl Default for AppState {
@@ -92,7 +70,6 @@ impl Default for AppState {
             volume: VolumeState::default(),
             equalizer: EqualizerState::default(),
             repeat_mode: RepeatMode::Off,
-            shuffle_enabled: false,
         }
     }
 }
@@ -107,7 +84,9 @@ impl AppState {
             oneamp_core::AudioEvent::Playing => {
                 self.playback = PlaybackState::Playing;
             }
-            oneamp_core::AudioEvent::Paused => {
+            // After an error, Play tries again from the same place.
+            oneamp_core::AudioEvent::Paused
+            | oneamp_core::AudioEvent::Error { fatal: true, .. } => {
                 self.playback = PlaybackState::Paused;
             }
             oneamp_core::AudioEvent::Stopped => {
@@ -127,18 +106,11 @@ impl AppState {
             oneamp_core::AudioEvent::BalanceUpdated(balance) => {
                 self.volume.balance = balance;
             }
-            oneamp_core::AudioEvent::EqualizerUpdated(enabled, gains) => {
-                self.equalizer.enabled = enabled;
-                self.equalizer.gains = gains;
-            }
-            oneamp_core::AudioEvent::EqualizerPreampUpdated(db) => {
-                self.equalizer.preamp_db = db;
+            oneamp_core::AudioEvent::EqualizerUpdated { enabled, curve } => {
+                self.equalizer = EqualizerState { enabled, curve };
             }
             oneamp_core::AudioEvent::RepeatModeUpdated(mode) => {
                 self.repeat_mode = mode;
-            }
-            oneamp_core::AudioEvent::ShuffleUpdated(enabled) => {
-                self.shuffle_enabled = enabled;
             }
             _ => {}
         }
@@ -153,11 +125,6 @@ impl AppState {
     /// Set repeat mode (state mirror; audio command is sent separately)
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
         self.repeat_mode = mode;
-    }
-
-    /// Toggle shuffle (state mirror; audio command is sent separately)
-    pub fn toggle_shuffle(&mut self) {
-        self.shuffle_enabled = !self.shuffle_enabled;
     }
 }
 
@@ -187,15 +154,5 @@ mod tests {
         let mut state = AppState::default();
         state.handle_audio_event(oneamp_core::AudioEvent::BalanceUpdated(-0.4));
         assert!((state.volume.balance + 0.4).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_handle_audio_event_shuffle() {
-        let mut state = AppState::default();
-        assert!(!state.shuffle_enabled);
-        state.handle_audio_event(oneamp_core::AudioEvent::ShuffleUpdated(true));
-        assert!(state.shuffle_enabled);
-        state.handle_audio_event(oneamp_core::AudioEvent::ShuffleUpdated(false));
-        assert!(!state.shuffle_enabled);
     }
 }

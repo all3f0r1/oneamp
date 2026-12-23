@@ -102,20 +102,20 @@ Description: $DESCRIPTION
  no "smart" anything. It's a music player. It plays music.
  .
  Features:
-  - Decodes MP3, FLAC, OGG Vorbis, WAV, AAC, M4A/MP4, ALAC (Symphonia)
+  - Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF,
+    also in M4A, Ogg, Matroska / WebM and CAF
   - Native pixel-perfect rendering of Winamp 2.x .wsz skins, hot-swappable
-  - 10-band RBJ-biquad equalizer (ISO 266 octave centres, +/-20 dB,
-    constant-Q with coefficient ramping, .eqf preset import/export)
-  - Per-preset auto-preamp so heavy presets don't clip the brickwall limiter
+  - 10-band equalizer that plays the curve its sliders show, with presets,
+    Winamp's .eqf files and a preamp that follows so that nothing clips
   - Internet-radio + podcast streaming over HTTP/HTTPS (Ctrl+L),
-    live ICY now-playing metadata bridged to the playlist row
+    the song a station is playing shown in the playlist
   - Built-in tag editor on the playlist right-click menu (ID3v1/v2,
     Vorbis, MP4 atoms, RIFF, APE) - preserves cover art and ReplayGain
   - Customisable playlist row format with {artist}/{title}/{album}/
     {tracknumber}/{year}/{duration}/{filename} tokens
-  - Gapless transitions, equal-power crossfade, ReplayGain track gain,
-    Fletcher-Munson loudness compensation, constant-power stereo balance
-  - Spectrum analyzer, oscilloscope, peak/RMS meter visualizers
+  - Bit-perfect at the track's own sample rate, gapless, crossfade,
+    ReplayGain by track or album, loudness compensation
+  - Spectrum analyzer, oscilloscope and level meter
   - M3U / PLS playlist load/save, drag-and-drop ingest (files + folders)
   - MPRIS2 media bus, multimedia keys, track-change notifications,
     sleep timer, always-on-top

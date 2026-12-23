@@ -56,7 +56,7 @@ fn load_main_thumbnail(ctx: &Context, name: &str, payload: &SkinPayload) -> Opti
         SkinPayload::Embedded(bytes) => WszLoader::load_from_bytes(bytes).ok()?,
         SkinPayload::File(path) => WszLoader::load_from_file(path).ok()?,
     };
-    let atlas = skin.get_bitmap(&SkinComponent::Main)?;
+    let atlas = skin.get_bitmap(SkinComponent::Main)?;
     let img = ColorImage::from_rgba_unmultiplied(
         [atlas.width as usize, atlas.height as usize],
         &atlas.data,

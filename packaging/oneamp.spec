@@ -51,15 +51,15 @@ and the whole thing stays out of your way.
 Deliberately not a media library, not a CD ripper, not an iPod sync tool,
 not a podcast subscription manager. It's a music player. It plays music.
 
-Decodes MP3, FLAC, OGG Vorbis, WAV, AAC, M4A/MP4, and ALAC via Symphonia +
-rodio. Ships a 10-band RBJ-biquad equalizer at ISO 266 octave centres
-(constant-Q, click-free, 16 built-in presets, .eqf import/export) with
-per-preset auto-preamp so heavy curves don't trip the brickwall limiter.
-HTTP/HTTPS internet-radio + podcast streaming with live ICY metadata.
+Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF, also in
+M4A, Ogg, Matroska / WebM and CAF.
+Ships a 10-band equalizer that plays the curve its sliders show, with
+presets, Winamp's .eqf files and a preamp that follows so that nothing clips.
+HTTP/HTTPS internet-radio + podcast streaming, with the song being played.
 Built-in tag editor (ID3v1/v2, Vorbis, MP4 atoms, RIFF, APE) on the
 playlist right-click menu. Customisable playlist row template, gapless +
-crossfade, ReplayGain, Fletcher-Munson loudness compensation, MPRIS2 media
-bus, multimedia keys, sleep timer.
+crossfade, ReplayGain, loudness compensation, MPRIS2 media bus, multimedia
+keys, sleep timer.
 
 %prep
 %setup -q

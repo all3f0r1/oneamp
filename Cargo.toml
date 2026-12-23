@@ -9,30 +9,28 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "1.4.2"
+version = "2.0.0"
 edition = "2024"
+# What the Flatpak is built with: the last one of Freedesktop 24.08.
+rust-version = "1.89"
 authors = ["all3f0r1"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Audio decoding. `aac` enables the AAC LC decoder; `isomp4` brings the
-# MP4 demuxer so .m4a/.m4b/.mp4/AAC-in-MP4 (and Apple's iTunes lineup)
-# loads. `alac` rounds out Apple Lossless. `aiff`, `caf` and `mkv` add
-# the containers symphonia 0.6 gained (AIFF, Core Audio Format,
+# Audio decoding. `isomp4` brings the MP4 demuxer so .m4a/.m4b/.mp4 load,
+# `alac` rounds out Apple Lossless, `aiff`, `caf` and `mkv` add the
+# containers symphonia 0.6 gained (AIFF, Core Audio Format,
 # Matroska/.mka). `id3v1`/`id3v2`/`ape` are tag readers, `opt-simd` the
-# SIMD DSP paths. AAC is royalty-free since 2017, so shipping the codec
-# in the binary is fine.
-#
-# Raw ADTS (.aac files / shoutcast AAC streams) still has no reader in
-# symphonia 0.6; those streams go through content sniffing.
-symphonia = { version = "0.6", features = [
-    "mp3",
+# SIMD DSP paths. AAC and Opus come from the two crates below, bare
+# MPEG audio and ADTS streams from our own reader (`oneamp-core/src/demux`).
+symphonia = { version = "0.6", default-features = false, features = [
+    "mpa",
     "flac",
     "vorbis",
     "wav",
     "pcm",
+    "adpcm",
     "ogg",
-    "aac",
     "isomp4",
     "alac",
     "aiff",
@@ -43,6 +41,12 @@ symphonia = { version = "0.6", features = [
     "id3v2",
     "opt-simd",
 ] }
+# AAC LC, HE-AAC and HE-AAC v2 (symphonia's own decoder has only the first,
+# and plays the lower half of the band of the others). AAC is royalty-free
+# since 2017, so shipping the codec in the binary is fine.
+aac-decoder-symphonia = "0.0.2"
+# Opus, which symphonia lacks.
+symphonia-opus = "0.1.3"
 
 # Audio output. cpal directly (no rodio): we own the ring, the gain
 # chain and the dither, so rodio only added a mixer that silently
@@ -50,6 +54,11 @@ symphonia = { version = "0.6", features = [
 # interpolation. Opening cpal ourselves lets the stream run at the
 # track's native rate.
 cpal = "0.18"
+# The PulseAudio protocol (pure Rust), which PipeWire speaks too: it tells
+# the rate a sink really runs at, which no ALSA plugin does.
+pulseaudio = "0.3"
+# Already in the tree through cpal.
+audio_thread_priority = "0.35"
 
 # Band-limited (sinc) resampling, used only when the device refuses the
 # track's native sample rate.
@@ -118,7 +127,8 @@ opt-level = 3          # Maximum optimization
 lto = "thin"           # Link-Time Optimization (thin for reasonable compile time)
 codegen-units = 1      # Better optimization across crates
 strip = true           # Strip symbols automatically
-panic = "abort"        # Smaller binary, no unwinding
+# No `panic = "abort"`: a decoder that panics on a damaged file must cost that
+# file, not the player.
 
 [profile.release-with-debug]
 inherits = "release"

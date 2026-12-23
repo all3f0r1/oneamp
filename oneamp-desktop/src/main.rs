@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod config;
 mod dialog_util;
+mod fonts;
 mod format_dialog;
 mod i18n;
 mod jump_dialog;
@@ -102,6 +103,14 @@ fn main() -> eframe::Result {
     {
         *backends = supported_backends;
     }
+    // A Wayland compositor sends no frame callback to a window it does not
+    // show, and vsync waits for one: with the window minimised, the UI thread
+    // would hang and the music stop after the track the engine already has.
+    // `OneAmpApp` caps its own frame rate instead.
+    let vsync = platform_info.display_server != Some(platform_detection::DisplayServer::Wayland);
+    if !vsync {
+        wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
 
     let options = eframe::NativeOptions {
         // `transparent` lets the skin's `region.txt` polygon show through —
@@ -130,6 +139,7 @@ fn main() -> eframe::Result {
             Ok(Box::new(OneAmpApp::new(
                 cc,
                 use_custom_chrome,
+                vsync,
                 arg_paths,
                 ipc_rx,
             )))

@@ -17,8 +17,8 @@
 //!       paths, so the menu shares one code path with the Winamp
 //!       clutterbar buttons and the keyboard shortcuts.
 
+use crate::audio::Transport;
 use crate::windows::{MainWindowAction, PlaylistAction};
-use oneamp_core::AudioCommand;
 
 /// What a menu item asks the app to do. Wraps the pre-existing action
 /// vocabularies so the menu doesn't introduce a third dispatcher —
@@ -27,28 +27,15 @@ use oneamp_core::AudioCommand;
 ///
 /// * `MainWindow` / `Playlist` — high-level UI intents already handled
 ///   by `handle_main_window_action` / `handle_playlist_action`.
-/// * `Audio` — raw engine command for actions that have no UI side
-///   effect (Previous / Next bypass the main-window action vocabulary
-///   and go straight to `audio.send_command(...)`).
-/// * `TogglePlayback` — smart Play/Pause that mirrors the Space-key
-///   logic in `input.rs` (Playing → Pause, Paused → Resume, Stopped →
-///   start current entry). The app handles this in one place so the
-///   menu and the keyboard never disagree.
-// `#[allow(dead_code)]`: on non-macOS the `ShowWindow` and other tray
-// variants are constructed; on macOS the `MainWindow` / `Playlist` /
-// `Audio` / `TogglePlayback` ones are. Compiler can't see the full
-// picture per platform, so flag the whole enum to bypass the warning.
+/// * `Transport` — playback controls, handled by `transport`.
+// `#[allow(dead_code)]`: which variants are constructed depends on the
+// platform (the tray builds some, the macOS menu bar others).
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum MenuCommand {
     MainWindow(MainWindowAction),
     Playlist(PlaylistAction),
-    /// Boxed: a command can carry a whole media descriptor.
-    Audio(Box<AudioCommand>),
-    /// Smart Play/Pause: toggles based on current playback state.
-    /// Handled by `OneAmpApp::toggle_playback` so the menu agrees with
-    /// the Space-key shortcut.
-    TogglePlayback,
+    Transport(Transport),
     /// Bring the OneAmp window to the foreground. Emitted by the tray
     /// icon (left-click and the "Show OneAmp" menu item); dispatched
     /// as `ViewportCommand::Focus` so it works regardless of whether
@@ -79,7 +66,7 @@ impl MacMenuBar {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{AudioCommand, MainWindowAction, MenuCommand, MenuId, PlaylistAction};
+    use super::{MainWindowAction, MenuCommand, MenuId, PlaylistAction, Transport};
     use muda::{
         Menu, MenuItem, PredefinedMenuItem, Submenu,
         accelerator::{Accelerator, Code, Modifiers},
@@ -201,7 +188,10 @@ mod macos {
             // the menu only offers the click path.
             let playback_menu = Submenu::new("Playback", true);
             let play_pause = MenuItem::new("Play / Pause", true, None);
-            bindings.insert(play_pause.id().clone(), MenuCommand::TogglePlayback);
+            bindings.insert(
+                play_pause.id().clone(),
+                MenuCommand::Transport(Transport::Toggle),
+            );
             let previous = MenuItem::new(
                 "Previous",
                 true,
@@ -209,17 +199,14 @@ mod macos {
             );
             bindings.insert(
                 previous.id().clone(),
-                MenuCommand::Audio(Box::new(AudioCommand::Previous)),
+                MenuCommand::Transport(Transport::Previous),
             );
             let next = MenuItem::new(
                 "Next",
                 true,
                 Some(Accelerator::new(Some(Modifiers::SUPER), Code::ArrowRight)),
             );
-            bindings.insert(
-                next.id().clone(),
-                MenuCommand::Audio(Box::new(AudioCommand::Next)),
-            );
+            bindings.insert(next.id().clone(), MenuCommand::Transport(Transport::Next));
             let shuffle = MenuItem::new("Shuffle", true, None);
             bindings.insert(
                 shuffle.id().clone(),

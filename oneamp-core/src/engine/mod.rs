@@ -1,6 +1,10 @@
-//! The playback engine: one thread that owns the decode workers, the
-//! processing chain and the output, driven by commands and observed
-//! through events and a snapshot.
+//! The playback engine: one thread that owns the decode workers and the
+//! output, driven by commands and observed through events and a snapshot.
+//!
+//! What was decoded waits in the output, up to a second ahead, and goes
+//! through the processing chain on its way to the device: a setting is heard
+//! with the device's next block. ReplayGain, which belongs to the media, is
+//! applied before, and a change of it heard once what waits has played.
 //!
 //! * Commands go through a bounded queue. [`AudioEngine::send`] returns
 //!   a [`CommandId`] once the command is *queued*; whether it *worked*
@@ -25,7 +29,7 @@ use crate::media::{MediaDescriptor, MediaId};
 use crate::output::{OutputBackend, OutputDiagnostics, OutputInfo};
 use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::track::TrackInfo;
-use crate::{MeterSnapshot, ReplayGainMode, WaveformSnapshot};
+use crate::{ReplayGainMode, Visuals};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, TrySendError};
 use std::sync::Arc;
@@ -107,6 +111,10 @@ pub enum AudioCommand {
     /// stopped by a recoverable error from where it was.
     Resume,
     Pause,
+    /// Fade to silence over this long, then pause (a sleep timer). The
+    /// volume setting does not move. `None` calls it off, and so does
+    /// `Load`, `Resume`, `Pause` or `Stop`.
+    FadeOut(Option<Duration>),
     /// Stop and release the media, the prepared next one and the output.
     Stop,
     /// Seek on the media's own timeline.
@@ -122,27 +130,16 @@ pub enum AudioCommand {
     /// before it is heard; a `SetNext` arriving after that applies to the
     /// media after the committed one.
     SetNext(Option<MediaDescriptor>),
-    /// Legacy navigation: stops and asks the host for the next media
-    /// ([`AudioEvent::RequestNext`]).
-    Next,
-    /// Legacy navigation: stops and emits [`AudioEvent::RequestPrevious`].
-    Previous,
     SetVolume(f32),
     SetBalance(f32),
     SetMute(bool),
     SetRepeatMode(RepeatMode),
     /// At the end of the current media: stop instead of moving on.
     SetStopAfterCurrent(bool),
-    /// Acknowledged only: shuffle order is the queue owner's.
-    SetShuffle(bool),
     SetEqualizerEnabled(bool),
-    SetEqualizerBand(usize, f32),
-    SetEqualizerBands(Vec<f32>),
-    ResetEqualizer,
-    SetEqualizerPreamp(f32),
+    SetEqualizerCurve(EqCurve),
     /// Enable/disable and length in seconds (0.5..=30).
     SetCrossfade(bool, f32),
-    SetReplayGainEnabled(bool),
     SetReplayGainMode(ReplayGainMode),
     SetReplayGainPreventClipping(bool),
     SetMono(bool),
@@ -233,9 +230,9 @@ pub struct PipelineStatus {
     pub crossfading: bool,
     /// The engine converts the media's rate (fixed output policy).
     pub resampling: bool,
-    /// Nothing between the decoder and the output touched the samples
-    /// and the output format holds the source depth. The output (and an
-    /// OS mixer after it) may still convert: see `OutputInfo`.
+    /// The device is given the media's own samples, whole: nothing changes
+    /// them, the volume included, and its format holds their depth. An OS
+    /// mixer after it may still convert: see `OutputInfo`.
     pub untouched_to_output: bool,
 }
 
@@ -300,7 +297,8 @@ pub struct PlaybackSnapshot {
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
     /// Outcome of a transport command (`Load` once ready, `Seek` once
-    /// reached, `Resume`, `Pause`, `Stop`, `SetNext`, `ApplySettings`,
+    /// reached, `Resume`, `Pause`, `FadeOut` once begun, `Stop`, `SetNext`,
+    /// `ApplySettings`,
     /// `OutputRouteChanged`).
     CommandCompleted {
         id: CommandId,
@@ -318,16 +316,16 @@ pub enum AudioEvent {
     Stopped,
     /// Playing, but waiting for data.
     Buffering,
-    /// The last media ended and nothing follows.
+    /// The media ended and nothing was set to follow it.
     Finished,
-    /// Legacy: nothing was queued at the end with Repeat All, or `Next`.
-    RequestNext,
-    RequestPrevious,
-    /// Audible position (merged: only the latest is queued).
+    /// Audible position (merged: only the latest is queued). About every
+    /// 100 ms while playing; at once, playing or not, when a media starts
+    /// or a seek moves it.
     Position {
         position: Duration,
         duration: Option<Duration>,
     },
+    /// A seek arrived.
     Seeked {
         instance: PlaybackInstance,
         position: Duration,
@@ -339,21 +337,23 @@ pub enum AudioEvent {
         media_id: MediaId,
         error: PlayerError,
     },
-    /// EQ enabled + the gains playing now (merged).
-    EqualizerUpdated(bool, Vec<f32>),
-    /// Preamp playing now (merged).
-    EqualizerPreampUpdated(f32),
+    /// EQ on or off, and the curve playing now (merged).
+    EqualizerUpdated {
+        enabled: bool,
+        curve: EqCurve,
+    },
     /// An auto preset started (`Some`) or stopped (`None`) applying.
     EqAutoApplied(Option<MediaId>),
     /// (volume, muted) (merged).
     VolumeUpdated(f32, bool),
     BalanceUpdated(f32),
-    ReplayGainUpdated(bool),
+    ReplayGainUpdated(ReplayGainMode),
     LoudnessUpdated(bool),
     OutputDeviceUpdated(Option<String>),
     /// An output was opened (load, format change, reopen after a fault).
     OutputChanged(OutputInfo),
-    /// ICY `StreamTitle` of a live stream.
+    /// What a live stream says it plays (ICY `StreamTitle`); empty when it
+    /// doesn't say any more.
     IcyMetadata(String),
     StreamReconnecting {
         attempt: u32,
@@ -361,10 +361,14 @@ pub enum AudioEvent {
     StreamReconnected,
     StreamReconnectFailed,
     RepeatModeUpdated(RepeatMode),
-    ShuffleUpdated(bool),
     Error {
         instance: Option<PlaybackInstance>,
+        media_id: Option<MediaId>,
         error: PlayerError,
+        /// The media stopped because of it; when the error is recoverable,
+        /// `Resume` tries again from the same position. `false`: playback
+        /// goes on (a seek that failed, an output being reopened).
+        fatal: bool,
     },
     /// The consumer fell behind and this many events were dropped. The
     /// snapshot still holds the current state.
@@ -399,17 +403,16 @@ pub struct AudioEngine {
     events: Arc<EventQueue>,
     snapshot: Arc<ArcSwap<PlaybackSnapshot>>,
     thread_handle: Option<thread::JoinHandle<()>>,
-    spectrum: Arc<ArcSwap<Vec<f32>>>,
-    waveform: Arc<ArcSwap<WaveformSnapshot>>,
-    meter: Arc<ArcSwap<MeterSnapshot>>,
+    visuals: Arc<ArcSwap<Visuals>>,
+    watched: Arc<AtomicBool>,
 }
 
 impl AudioEngine {
-    /// The desktop engine: cpal output, default configuration.
-    #[cfg(feature = "cpal-output")]
+    /// The desktop engine: the output of the system, default configuration.
+    #[cfg(feature = "system-output")]
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self::with_backend(
-            Box::new(crate::output::cpal::CpalBackend),
+            Box::new(crate::output::system::SystemBackend::default()),
             EngineConfig::default(),
         )?)
     }
@@ -423,16 +426,14 @@ impl AudioEngine {
         let (command_tx, command_rx) = crossbeam_channel::bounded(config.command_capacity.max(8));
         let events = Arc::new(EventQueue::new(config.event_capacity.max(16)));
         let snapshot = Arc::new(ArcSwap::from_pointee(PlaybackSnapshot::default()));
-        let spectrum = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let waveform = Arc::new(ArcSwap::from_pointee(WaveformSnapshot::empty()));
-        let meter = Arc::new(ArcSwap::from_pointee(MeterSnapshot::silent()));
+        let visuals = Arc::new(ArcSwap::from_pointee(Visuals::silence()));
+        let watched = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shared = core::Shared {
             events: events.clone(),
             snapshot: snapshot.clone(),
-            spectrum: spectrum.clone(),
-            waveform: waveform.clone(),
-            meter: meter.clone(),
+            visuals: visuals.clone(),
+            watched: watched.clone(),
             shutdown: shutdown.clone(),
         };
         let thread_handle = thread::Builder::new()
@@ -446,9 +447,8 @@ impl AudioEngine {
             events,
             snapshot,
             thread_handle: Some(thread_handle),
-            spectrum,
-            waveform,
-            meter,
+            visuals,
+            watched,
         })
     }
 
@@ -484,19 +484,12 @@ impl AudioEngine {
         self.snapshot.load_full()
     }
 
-    /// Latest 16-bin spectrum (empty before the first audio).
-    pub fn latest_spectrum(&self) -> Arc<Vec<f32>> {
-        self.spectrum.load_full()
-    }
-
-    /// Latest oscilloscope frame.
-    pub fn latest_waveform(&self) -> Arc<WaveformSnapshot> {
-        self.waveform.load_full()
-    }
-
-    /// Latest peak/RMS meter values.
-    pub fn latest_meter(&self) -> Arc<MeterSnapshot> {
-        self.meter.load_full()
+    /// Spectrum, waveform and levels of the sound being heard, for a
+    /// display. They are only worked out while this is called: a few times
+    /// a second at least.
+    pub fn visuals(&self) -> Arc<Visuals> {
+        self.watched.store(true, Ordering::Relaxed);
+        self.visuals.load_full()
     }
 
     /// Stop the engine and wait for its thread. Workers and outputs are

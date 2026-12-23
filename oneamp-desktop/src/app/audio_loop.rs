@@ -6,65 +6,76 @@
 //! re-entrancy) can evolve without scrolling through hundreds of
 //! lines of UI dispatch.
 
-use super::{OneAmpApp, PlaybackState, track_path};
-use oneamp_core::{AudioCommand, MediaDescriptor};
+use super::{OneAmpApp, PlaybackState};
+use crate::audio::Transport;
+use oneamp_core::{
+    AudioCommand, ErrorCategory, MediaDescriptor, MediaId, PlayerError, Problem, RepeatMode,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 impl OneAmpApp {
-    /// Send `AudioCommand::Play(path)` to the audio engine and record the
-    /// path in the "recently played" list. Routing every Play through this
-    /// helper keeps the recent-files menu in sync regardless of where the
-    /// play was triggered (file dialog, drag-drop, IPC, playlist click,
-    /// next/prev navigation, …). The list is persisted on exit and
-    /// reloaded on the next launch.
-    pub(super) fn play_audio_path(&mut self, path: PathBuf) {
-        // Whatever was prepared as the next track is moot: `Load` drops
-        // it on the engine side, and the marker must not match this
-        // load's `TrackLoaded` and double-advance `current_index`.
-        self.pending_next_path = None;
-        // Any user-initiated Play implicitly disarms "stop after
-        // current" — the user clearly wants to keep playing past this
-        // track. play_audio_path funnels every Play (manual button,
-        // Next/Previous hotkey, recent-file menu, drag-drop force-play,
-        // IPC handoff, double-click) so resetting here is the one place
-        // we need to touch.
-        self.stop_after_current = false;
-        // Playlist rows that came from "Add URL…" store the URL in the
-        // PathBuf so the dedupe key stays unique; the descriptor turns
-        // them into an HTTP media whose identity is that URL.
-        if oneamp_core::is_stream_url(&path) {
-            self.recent.add_file(path.clone());
-            self.audio.send_command(AudioCommand::Load {
-                media: MediaDescriptor::from_path_or_url(&path),
-                paused: false,
-            });
-            return;
-        }
-        // A restored entry whose file is gone (drive unplugged): say so
-        // quietly instead of a blocking error dialog.
-        if crate::session::is_unavailable(&path) {
-            if let Some(e) = self
-                .playlist
-                .entries_mut()
-                .iter_mut()
-                .find(|e| e.path == path)
-            {
-                e.unavailable = true;
+    /// Make the entry at `index` current and play it.
+    pub(super) fn play_entry(&mut self, index: usize) {
+        self.playlist.set_current(index);
+        self.play_current();
+    }
+
+    /// Play a file or URL: its entry when the playlist has it, else a new
+    /// one at the end.
+    pub(super) fn play_path(&mut self, path: PathBuf) {
+        let known = self.playlist.entries().iter().position(|e| e.path == path);
+        let index = known.unwrap_or_else(|| {
+            self.playlist.add_track(path);
+            self.playlist.len() - 1
+        });
+        self.play_entry(index);
+    }
+
+    /// Play the current entry. When its file is gone, the next one that is
+    /// there takes its place.
+    fn play_current(&mut self) {
+        let mut missing = Vec::new();
+        while let Some(index) = self.playlist.current_index() {
+            let entry = &mut self.playlist.entries_mut()[index];
+            if !crate::session::is_missing(&entry.path) {
+                self.load(index);
+                break;
             }
-            self.push_toast("File not found", std::time::Duration::from_millis(2000));
+            entry.problem = Some(Problem::Missing);
+            missing.push(entry.display_name());
+            if self.repeat_off_at_end() || self.playlist.next_entry().is_none() {
+                self.transport(Transport::Stop);
+                break;
+            }
+        }
+        match missing.as_slice() {
+            [] => {}
+            [name] => self.push_toast(format!("File not found: {name}"), Duration::from_secs(3)),
+            names => self.push_toast(
+                format!("{} files not found", names.len()),
+                Duration::from_secs(3),
+            ),
+        }
+    }
+
+    /// Hand the entry at `index` to the engine.
+    fn load(&mut self, index: usize) {
+        let Some(mut media) = self.media_for(index) else {
             return;
-        }
+        };
+        // What was announced as the next media is moot: `Load` drops it on
+        // the engine side, and it must not match this load's `TrackLoaded`.
+        self.pending_next = None;
+        // Starting a track means going on past it.
+        self.stop_after_current = false;
+        let path = self.playlist.entries()[index].path.clone();
         self.recent.add_file(path.clone());
-        // Resume slots are applied as the start position: the engine
-        // reaches it before the first sample is output, so the beginning
-        // is never heard (the old seek-after-load let it through).
-        let mut media =
-            MediaDescriptor::file(&path).with_listening_context(self.listening_context_for(&path));
-        if let Some(gain) = self.analyzed_gain_for(&path) {
-            media = media.with_gain(gain);
-        }
-        if let Some(start) = self.resume_position_for(&path) {
+        // The engine reaches the start position before the first sample is
+        // output, so the beginning is never heard.
+        if !oneamp_core::is_stream_url(&path)
+            && let Some(start) = self.resume_position_for(&path)
+        {
             media = media.starting_at(Duration::from_secs_f32(start));
             self.push_toast(
                 format!(
@@ -72,13 +83,60 @@ impl OneAmpApp {
                     (start as u32) / 60,
                     (start as u32) % 60
                 ),
-                std::time::Duration::from_millis(1800),
+                Duration::from_millis(1800),
             );
         }
         self.audio.send_command(AudioCommand::Load {
             media,
             paused: false,
         });
+    }
+
+    /// What the engine needs to play the entry at `index`.
+    fn media_for(&self, index: usize) -> Option<MediaDescriptor> {
+        let path = &self.playlist.entries().get(index)?.path;
+        let media = MediaDescriptor::from_path_or_url(path)
+            .with_listening_context(self.playlist.listening_context(index));
+        Some(match self.analyzed_gain_for(path) {
+            Some(gain) => media.with_gain(gain),
+            None => media,
+        })
+    }
+
+    /// The entry the engine knows as `id`, preferably the current one.
+    fn entry_index(&self, id: &MediaId) -> Option<usize> {
+        let entries = self.playlist.entries();
+        let is = |i: &usize| entries[*i].path.to_string_lossy() == id.as_str();
+        self.playlist
+            .current_index()
+            .filter(is)
+            .or_else(|| (0..entries.len()).find(is))
+    }
+
+    /// Path of the track being heard. It comes from the playlist: a media
+    /// id only holds the printable form of a file name.
+    pub(super) fn playing_path(&self) -> Option<PathBuf> {
+        let id = &self.state.current_track.as_ref()?.id;
+        Some(match self.entry_index(id) {
+            Some(i) => self.playlist.entries()[i].path.clone(),
+            None => PathBuf::from(id.as_str()),
+        })
+    }
+
+    /// No station is listened to any more.
+    fn forget_song(&mut self) {
+        for e in self.playlist.entries_mut() {
+            e.now_playing = None;
+        }
+    }
+
+    /// Files that were gone may be back: a drive plugged in again.
+    pub(super) fn recheck_missing(&mut self) {
+        for e in self.playlist.entries_mut() {
+            if e.problem == Some(Problem::Missing) && !crate::session::is_missing(&e.path) {
+                e.problem = None;
+            }
+        }
     }
 
     /// Where `path` should start: the restored session's playhead for the
@@ -100,96 +158,109 @@ impl OneAmpApp {
             .filter(|&saved| saved >= crate::resume_store::RESUME_MIN_OFFSET_SECS)
     }
 
-    /// Smart Play/Pause that mirrors the Space-key semantics in
-    /// `handle_keyboard`: toggle if playing or paused, start the
-    /// current playlist entry if stopped. Shared between the keyboard
-    /// shortcut, the macOS menu bar's `Play / Pause` item and the
-    /// tray icon so they never disagree about what "Play" means now.
-    pub(super) fn toggle_playback(&mut self) {
-        match self.state.playback {
-            PlaybackState::Playing => {
-                self.audio.send_command(AudioCommand::Pause);
-                self.state.playback = PlaybackState::Paused;
-            }
-            PlaybackState::Paused => {
+    /// Carry out a playback control, whichever surface it comes from.
+    pub(super) fn transport(&mut self, control: Transport) {
+        use PlaybackState::{Paused, Playing, Stopped};
+        use Transport as T;
+        self.recheck_missing();
+        match (control, self.state.playback) {
+            (T::Play | T::Pause | T::Toggle | T::MediaPlay, Paused) => {
                 self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
+                self.state.playback = Playing;
             }
-            PlaybackState::Stopped => {
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
-                    self.play_audio_path(path);
+            (T::Pause | T::Toggle | T::MediaPause, Playing) => {
+                self.audio.send_command(AudioCommand::Pause);
+                self.state.playback = Paused;
+            }
+            (T::Play, Playing | Stopped) | (T::Toggle | T::MediaPlay, Stopped) => {
+                if self.playlist.start_entry().is_some() {
+                    self.play_current();
+                } else if control == T::Play && self.playlist.is_empty() {
+                    // Winamp's answer to Play with nothing to play.
+                    self.open_files_replace();
+                }
+            }
+            (T::MediaPlay, Playing) | (T::Pause, Stopped) | (T::MediaPause, Paused | Stopped) => {}
+            (T::Stop, _) => {
+                self.audio.send_command(AudioCommand::Stop);
+                self.state.stop();
+                // Playback ends now, not at the end of this track.
+                self.stop_after_current = false;
+            }
+            (T::Next, _) => {
+                if self.playlist.next_entry().is_some() {
+                    self.play_current();
+                }
+            }
+            (T::Previous, _) => {
+                if self.playlist.previous_entry().is_some() {
+                    self.play_current();
                 }
             }
         }
+    }
+
+    /// The current track is over, played to its end or not: go on with the
+    /// next one, unless this is where playback stops.
+    fn advance(&mut self) {
+        let stop_here = std::mem::take(&mut self.stop_after_current);
+        if stop_here {
+            self.push_toast("Stopped at end of track", Duration::from_millis(2000));
+        }
+        // Repeat off stops after the last track, which stays current.
+        if !stop_here && !self.repeat_off_at_end() && self.playlist.next_entry().is_some() {
+            self.play_current();
+        } else {
+            // A real Stop, so that every window hears of it.
+            self.transport(Transport::Stop);
+        }
+    }
+
+    /// The engine reported an error, `fatal` when playback stopped on it.
+    fn playback_error(&mut self, id: Option<&MediaId>, error: &PlayerError, fatal: bool) {
+        if error.category == ErrorCategory::Cancelled {
+            // A stop or a replaced load, confirmed.
+            return;
+        }
+        let Some(id) = id.filter(|_| fatal) else {
+            self.push_toast(error.message.clone(), Duration::from_secs(3));
+            return;
+        };
+        let failed = self.entry_index(id);
+        if self.blame(id, error) && (failed.is_none() || failed == self.playlist.current_index()) {
+            self.advance();
+        }
+    }
+
+    /// The media `id` can't be played. When that is its own doing, its
+    /// entry is marked and `true` returned: playback goes on without it.
+    /// A stream that dropped or an audio output that is gone may come back
+    /// instead: playback waits, and Play tries again from the same place.
+    fn blame(&mut self, id: &MediaId, error: &PlayerError) -> bool {
+        let stream = oneamp_core::is_stream_url(Path::new(id.as_str()));
+        if error.category == ErrorCategory::Output || (stream && error.recoverable) {
+            self.push_toast(error.message.clone(), Duration::from_secs(4));
+            return false;
+        }
+        let problem = if error.category == ErrorCategory::NotFound && !stream {
+            Problem::Missing
+        } else {
+            Problem::Unplayable(error.message.clone())
+        };
+        let mut name = id.as_str().to_string();
+        if let Some(i) = self.entry_index(id) {
+            let entry = &mut self.playlist.entries_mut()[i];
+            name = entry.display_name();
+            entry.problem = Some(problem.clone());
+        }
+        self.push_toast(format!("{name}: {problem}"), Duration::from_secs(4));
+        true
     }
 
     /// The current track is the playlist's last and Repeat is off:
     /// playback ends with it.
     fn repeat_off_at_end(&self) -> bool {
-        matches!(self.state.repeat_mode, oneamp_core::RepeatMode::Off) && self.playlist.at_end()
-    }
-
-    /// "Play" from the OS media bus (media keys, MPRIS, lock screen):
-    /// resume when paused, start the current entry when stopped, and
-    /// leave a playing track alone — unlike Winamp's `X`, a media-key
-    /// Play must never restart the song.
-    pub(super) fn media_play(&mut self) {
-        if !matches!(self.state.playback, PlaybackState::Playing) {
-            self.toggle_playback();
-        }
-    }
-
-    /// Winamp's `X` ("play") semantics: start the current entry when
-    /// stopped, resume when paused, and **restart from the top** when
-    /// already playing — matching the muscle memory of every classic
-    /// Winamp user, for whom `X` is a hard "play this from the
-    /// beginning". Distinct from `Space`/`C`, which only toggle.
-    pub(super) fn transport_play(&mut self) {
-        match self.state.playback {
-            PlaybackState::Paused => {
-                self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
-            }
-            // Playing → restart, Stopped → start: both funnel through
-            // play_audio_path on the current entry, which (re)issues a
-            // fresh Play from position zero.
-            PlaybackState::Playing | PlaybackState::Stopped => {
-                let current = self.playlist.current_entry().map(|e| e.path.clone());
-                if let Some(path) = current {
-                    self.play_audio_path(path);
-                }
-            }
-        }
-    }
-
-    /// Winamp's `C` ("pause") semantics: toggle pause when playing or
-    /// paused, no-op when stopped. Shares the pause/resume edges with
-    /// `toggle_playback` but, unlike it, never *starts* a stopped track
-    /// — pressing pause on a silent player should stay silent.
-    pub(super) fn transport_pause(&mut self) {
-        match self.state.playback {
-            PlaybackState::Playing => {
-                self.audio.send_command(AudioCommand::Pause);
-                self.state.playback = PlaybackState::Paused;
-            }
-            PlaybackState::Paused => {
-                self.audio.send_command(AudioCommand::Resume);
-                self.state.playback = PlaybackState::Playing;
-            }
-            PlaybackState::Stopped => {}
-        }
-    }
-
-    /// Stop playback now and clear any armed "stop after current".
-    /// Shared by the `V` transport hotkey and the bare-`S` shortcut so
-    /// they can't drift apart.
-    pub(super) fn transport_stop(&mut self) {
-        self.audio.send_command(AudioCommand::Stop);
-        self.state.stop();
-        // An explicit Stop trumps any armed "stop after current" — the
-        // user wants playback ended *now*, not at the end of this track.
-        self.stop_after_current = false;
+        self.state.repeat_mode == RepeatMode::Off && self.playlist.at_end()
     }
 
     /// Arm/disarm "stop after current". The engine gets the flag too so
@@ -213,72 +284,36 @@ impl OneAmpApp {
         let mut events = Vec::new();
         while let Some(event) = self.audio.try_recv_event() {
             // Mirror every audio-side state change onto the MPRIS bus so
-            // the desktop's media widget tracks the player. This runs
-            // before the local match because `RequestNext` / `Finished`
-            // re-enter `play_audio_path` which would otherwise update
-            // metadata before MPRIS knew the old track ended.
+            // the desktop's media widget tracks the player. This and the
+            // app state come before the local match, whose `Finished` and
+            // `Error` arms move on to another track.
             if let Some(mpris) = self.mpris.as_mut() {
                 mpris.sync_audio_event(&event);
             }
+            self.state.handle_audio_event(event.clone());
             match &event {
-                oneamp_core::AudioEvent::Error { error, .. } => {
-                    // Cancellations are the engine confirming a stop or a
-                    // replaced load, not something to tell the user.
-                    if error.category != oneamp_core::ErrorCategory::Cancelled {
-                        crate::dialog_util::show_error(&error.message);
-                    }
-                }
-                oneamp_core::AudioEvent::RequestNext => {
-                    let next = self.playlist.next_entry().map(|e| e.path.clone());
-                    if let Some(path) = next {
-                        self.play_audio_path(path);
-                    }
-                }
-                oneamp_core::AudioEvent::RequestPrevious => {
-                    let prev = self.playlist.previous_entry().map(|e| e.path.clone());
-                    if let Some(path) = prev {
-                        self.play_audio_path(path);
+                oneamp_core::AudioEvent::Error {
+                    media_id,
+                    error,
+                    fatal,
+                    ..
+                } => self.playback_error(media_id.as_ref(), error, *fatal),
+                oneamp_core::AudioEvent::NextFailed { media_id, error } => {
+                    // The entry after it is announced instead, at the next
+                    // position update.
+                    if self.blame(media_id, error) {
+                        self.pending_next = None;
                     }
                 }
                 oneamp_core::AudioEvent::Finished => {
                     // A track that ran to completion has no resume slot
                     // to keep — wipe the entry so the next listen starts
-                    // fresh. `current_track` was set by the most recent
-                    // TrackLoaded and is still pointing at the file
-                    // that just ended.
-                    if let Some(track) = self.state.current_track.as_ref() {
-                        self.resume.remove(&track_path(track));
+                    // fresh. `current_track` still is the one that just
+                    // ended.
+                    if let Some(path) = self.playing_path() {
+                        self.resume.remove(&path);
                     }
-                    // "Stop after current" intercept: when armed, the user
-                    // told us to halt at the end of this track. Disarm
-                    // before sending Stop so the next Play starts clean.
-                    if self.stop_after_current {
-                        self.stop_after_current = false;
-                        self.audio.send_command(AudioCommand::Stop);
-                        self.state.stop();
-                        self.push_toast(
-                            "Stopped at end of track",
-                            std::time::Duration::from_millis(2000),
-                        );
-                    } else {
-                        // Track ended without repeat — auto-advance through
-                        // the playlist, but don't wrap: Repeat off stops
-                        // after the last track, which stays current.
-                        let next = if self.repeat_off_at_end() {
-                            None
-                        } else {
-                            self.playlist.next_entry().map(|e| e.path.clone())
-                        };
-                        if let Some(path) = next {
-                            self.play_audio_path(path);
-                        } else {
-                            // End of playlist: route through a real Stop so
-                            // the engine's `Stopped` reaches every window,
-                            // not just the ones that also read `Finished`.
-                            self.audio.send_command(AudioCommand::Stop);
-                            self.state.stop();
-                        }
-                    }
+                    self.advance();
                 }
                 // Spectrum + waveform are no longer routed through the
                 // event channel — the audio thread publishes directly
@@ -290,15 +325,19 @@ impl OneAmpApp {
                     self.maybe_persist_resume(position.as_secs_f32(), total);
                 }
                 oneamp_core::AudioEvent::TrackLoaded { track, .. } => {
-                    let path = track_path(track);
-                    // A gapless/crossfade transition to the track we told
-                    // the engine comes next: advance the playlist to match
-                    // (the engine switched without going through
-                    // RequestNext). Otherwise just clear the marker.
-                    if let Some(pending) = self.pending_next_path.take()
-                        && pending == path
-                    {
-                        self.playlist.next_entry();
+                    let entry = self.entry_index(&track.id);
+                    // The engine went on to the media announced as the next
+                    // one, joining it gaplessly or in a crossfade: the
+                    // playlist follows.
+                    if self.pending_next.take().as_ref() == Some(&track.id) {
+                        match entry {
+                            Some(i) if self.playlist.peek_next_index() != Some(i) => {
+                                self.playlist.set_current(i);
+                            }
+                            _ => {
+                                self.playlist.next_entry();
+                            }
+                        }
                     }
                     // Fire a desktop toast for the newly-loaded track —
                     // opt-in via Options menu so a multi-hour playlist
@@ -307,33 +346,24 @@ impl OneAmpApp {
                         self.notifications.notify_track(track);
                     }
                     // EQ AUTO is resolved by the engine from the media id.
-                    // A file that loads is available again.
-                    if let Some(e) = self
-                        .playlist
-                        .entries_mut()
-                        .iter_mut()
-                        .find(|e| e.path == path)
-                    {
-                        e.unavailable = false;
+                    self.forget_song();
+                    if let Some(i) = entry {
+                        let entry = &mut self.playlist.entries_mut()[i];
+                        entry.problem = None;
+                        entry.complete(track);
                     }
                 }
                 oneamp_core::AudioEvent::IcyMetadata(title) => {
-                    // Internet-radio "now playing" update. Rewrite the
-                    // currently-playing playlist entry's title so the
-                    // playlist row + title scroller surface the
-                    // upstream song instead of the stream URL. The
-                    // entry's path stays the URL — it's the dedupe
-                    // key, not a display field.
-                    if let Some(idx) = self.playlist.current_index() {
-                        let entries = self.playlist.entries_mut();
-                        if let Some(entry) = entries.get_mut(idx) {
-                            entry.title = Some(title.clone());
-                        }
-                    }
-                    if self.config.track_notifications_enabled {
+                    let song = (!title.is_empty()).then(|| title.clone());
+                    if self.config.track_notifications_enabled && song.is_some() {
                         self.notifications.notify_icy(title);
                     }
+                    let playing = self.state.current_track.as_ref();
+                    if let Some(i) = playing.and_then(|t| self.entry_index(&t.id)) {
+                        self.playlist.entries_mut()[i].now_playing = song;
+                    }
                 }
+                oneamp_core::AudioEvent::Stopped => self.forget_song(),
                 oneamp_core::AudioEvent::StreamReconnecting { attempt } => {
                     self.push_toast(
                         format!("Stream lost — reconnecting (try {})…", attempt),
@@ -351,7 +381,6 @@ impl OneAmpApp {
                 }
                 _ => {}
             }
-            self.state.handle_audio_event(event.clone());
             events.push(event);
         }
         events
@@ -436,19 +465,18 @@ impl OneAmpApp {
         if total < crate::resume_store::RESUME_MIN_DURATION_SECS {
             return;
         }
-        let Some(track) = self.state.current_track.as_ref() else {
-            return;
-        };
-        let path = track_path(track);
-        if oneamp_core::is_stream_url(&path) {
-            return;
-        }
         // Throttle: skip the upsert until SAVE_INTERVAL_SECS have
         // elapsed since the last write.
         let now = std::time::Instant::now();
         if let Some(last) = self.last_resume_save_at
             && now.duration_since(last).as_secs() < crate::resume_store::SAVE_INTERVAL_SECS
         {
+            return;
+        }
+        let Some(path) = self.playing_path() else {
+            return;
+        };
+        if oneamp_core::is_stream_url(&path) {
             return;
         }
         let ratio = current / total;
@@ -467,52 +495,23 @@ impl OneAmpApp {
         }
     }
 
-    /// How `path` is being listened to, for ReplayGain Auto: album gain
-    /// while an album plays in order, track gain otherwise.
-    pub(super) fn listening_context_for(&self, path: &Path) -> oneamp_core::ListeningContext {
-        if self.state.shuffle_enabled {
-            return oneamp_core::ListeningContext::Mixed;
-        }
-        self.playlist
-            .entries()
-            .iter()
-            .position(|e| e.path == path)
-            .map_or(oneamp_core::ListeningContext::Mixed, |i| {
-                self.playlist.listening_context(i)
-            })
-    }
-
     /// Keep the engine's "next media" in step with the playlist. The
     /// engine prepares it ahead of time and joins it gaplessly (or
     /// crossfades) on its own; this only says *what* comes next. No next
-    /// under shuffle (the playlist rolls at advance time), for a
-    /// one-track playlist, or at the end with Repeat off — the engine
-    /// then finishes and `Finished` decides.
+    /// at the end with Repeat off — the engine then finishes and
+    /// `Finished` decides.
     pub(super) fn sync_next(&mut self) {
-        let wanted = if self.state.shuffle_enabled
-            || self.playlist.entries().len() < 2
-            || self.repeat_off_at_end()
-        {
+        let media = if self.repeat_off_at_end() {
             None
         } else {
             self.playlist
                 .peek_next_index()
-                .and_then(|i| self.playlist.entries().get(i))
-                .filter(|e| !e.unavailable)
-                .map(|e| e.path.clone())
+                .and_then(|i| self.media_for(i))
         };
-        if wanted == self.pending_next_path {
-            return;
+        let id = media.as_ref().map(|m| m.id.clone());
+        if id != self.pending_next {
+            self.audio.send_command(AudioCommand::SetNext(media));
+            self.pending_next = id;
         }
-        let media = wanted.as_deref().map(|p| {
-            let mut m = MediaDescriptor::from_path_or_url(p)
-                .with_listening_context(self.listening_context_for(p));
-            if let Some(gain) = self.analyzed_gain_for(p) {
-                m = m.with_gain(gain);
-            }
-            m
-        });
-        self.audio.send_command(AudioCommand::SetNext(media));
-        self.pending_next_path = wanted;
     }
 }

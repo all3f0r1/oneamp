@@ -34,12 +34,6 @@ impl OneAmpApp {
     /// slightly stale settings, not a corrupt file (the atomic rename in
     /// `save` rules out a half-written config).
     pub(super) fn flush_config(&mut self) {
-        // Pull the EQ window's current_preset (the source of truth —
-        // it gets set when the user clicks a preset row, cleared on
-        // manual band drag) back into state before flushing.
-        self.state.equalizer.current_preset =
-            self.windows.equalizer_current_preset().map(String::from);
-
         self.config = self.live_config();
 
         match self.config.save() {
@@ -70,28 +64,22 @@ impl OneAmpApp {
     /// saved without being drift-checked (or the reverse). Anything not
     /// set here (crossfade, ReplayGain, …) keeps whatever the previous
     /// load produced.
-    fn live_config(&mut self) -> crate::config::AppConfig {
+    pub(super) fn live_config(&mut self) -> crate::config::AppConfig {
         let mut c = self.config.clone();
         c.equalizer.enabled = self.state.equalizer.enabled;
         // The global curve, not an auto-loaded preset that's playing.
-        let (gains, preamp_db) = self.global_eq();
-        c.equalizer.gains = gains;
-        c.equalizer.preamp_db = preamp_db;
-        // The EQ window owns the preset name: set on a preset click,
-        // cleared on a manual band drag.
-        c.equalizer.current_preset = self.windows.equalizer_current_preset().map(String::from);
+        c.equalizer.curve = self.global_eq();
         c.playback.volume = self.state.volume.level;
         c.playback.muted = self.state.volume.muted;
         c.playback.balance = self.state.volume.balance;
         c.playback.repeat_mode = self.state.repeat_mode.into();
-        c.playback.shuffle_enabled = self.state.shuffle_enabled;
+        c.playback.shuffle_enabled = self.playlist.is_shuffle_enabled();
         c.first_run = false;
         c.always_on_top = self.always_on_top;
         c.recent_files = self.recent.clone();
         c.user_scale = self.user_scale;
-        c.shade_mode = self.windows.is_shade_mode();
-        c.show_equalizer = self.windows.is_equalizer_visible();
-        c.show_playlist = self.windows.is_playlist_visible();
+        c.shade_mode = self.windows.is_mini();
+        [c.show_equalizer, c.show_playlist] = self.windows.open_windows();
         c.windows = self.live_window_layout();
         c.visualizer_mode = visualizer_to_config(self.windows.main_window_mut().visualizer_mode());
         c.show_remaining = self.windows.main_window_mut().show_remaining();

@@ -4,8 +4,9 @@
 //! `MainWindowAction`s so both stay in sync.
 
 use super::{OneAmpApp, keymap};
-use crate::windows::MainWindowAction as A;
+use crate::windows::{EqualizerAction, MainWindowAction as A};
 use eframe::egui;
+use oneamp_core::EqBands;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum PrefsTab {
@@ -25,6 +26,7 @@ impl OneAmpApp {
         let mut rename: Option<(String, String)> = None;
         let mut delete: Option<String> = None;
         let mut new_profile = self.config.key_profile;
+        let mut sliders = self.config.equalizer.sliders;
         let devices = self.refresh_output_devices().to_vec();
 
         ctx.show_viewport_immediate(
@@ -102,11 +104,7 @@ impl OneAmpApp {
                             }
                             ui.add_space(6.0);
                             use oneamp_core::ReplayGainMode as Rg;
-                            let rg = if self.config.replaygain_enabled {
-                                self.config.replaygain_mode
-                            } else {
-                                Rg::Off
-                            };
+                            let rg = self.config.replaygain;
                             egui::ComboBox::from_label("ReplayGain")
                                 .selected_text(format!("{rg:?}"))
                                 .show_ui(ui, |ui| {
@@ -148,27 +146,38 @@ impl OneAmpApp {
                             }
                         }
                         PrefsTab::Equalizer => {
+                            ui.strong("Frequencies of the sliders");
+                            ui.radio_value(
+                                &mut sliders,
+                                EqBands::Winamp,
+                                "Winamp's, from 60 Hz to 16 kHz, as printed on the skins",
+                            );
+                            ui.radio_value(
+                                &mut sliders,
+                                EqBands::Iso,
+                                "Octaves (ISO), from 31.5 Hz to 16 kHz",
+                            );
+                            ui.add_space(8.0);
                             let mut auto = self.config.equalizer.auto;
                             if ui
-                                .checkbox(&mut auto, "AUTO: load each track's auto-load preset")
+                                .checkbox(&mut auto, "AUTO: some tracks have a curve of their own")
                                 .changed()
                             {
-                                actions.push(A::ToggleEqAuto);
+                                actions.push(A::Equalizer(EqualizerAction::ToggleAuto));
                             }
                             ui.label(format!(
-                                "{} track(s) have an auto-load preset (PRESETS > Auto-load for this track).",
+                                "{} track(s) so far: PRESETS > Save > For this track only.",
                                 self.config.equalizer.auto_presets.len()
                             ));
                             ui.add_space(8.0);
                             ui.strong("Your presets");
                             let names: Vec<String> = self
-                                .preset_manager
-                                .custom_presets()
+                                .presets
                                 .iter()
                                 .map(|p| p.name.clone())
                                 .collect();
                             if names.is_empty() {
-                                ui.label("None yet — PRESETS > Save as preset…");
+                                ui.label("None yet: PRESETS > Save > As a preset…");
                             }
                             for name in names {
                                 ui.horizontal(|ui| {
@@ -212,9 +221,9 @@ impl OneAmpApp {
                                         }
                                     }
                                 });
-                            let mut shade = self.windows.is_shade_mode();
-                            if ui.checkbox(&mut shade, "Mini mode (window shade)").changed() {
-                                actions.push(A::ToggleShade);
+                            let mut mini = self.windows.is_mini();
+                            if ui.checkbox(&mut mini, "Mini mode").changed() {
+                                actions.push(A::ToggleMini);
                             }
                             if ui.button("Language and welcome screen…").clicked() {
                                 actions.push(A::ShowWelcome);
@@ -247,35 +256,18 @@ impl OneAmpApp {
             self.keymap = keymap::bindings(new_profile);
             self.mark_dirty();
         }
+        if sliders != self.config.equalizer.sliders {
+            self.set_eq_sliders(sliders);
+        }
         if let Some((old, new)) = rename {
-            self.rename_user_preset(&old, new.trim());
+            self.rename_preset(&old, new.trim());
         }
         if let Some(name) = delete {
-            self.preset_manager.remove_preset(&name);
-            self.save_preset_store();
+            self.presets.remove(&name);
+            self.save_presets();
         }
         for a in actions {
             self.handle_main_window_action(a, ctx);
-        }
-    }
-
-    fn rename_user_preset(&mut self, old: &str, new: &str) {
-        if new.is_empty() || new == old {
-            return;
-        }
-        if self.preset_manager.preset_exists(new)
-            || oneamp_core::BuiltinPresets::get_by_name(new).is_some()
-        {
-            self.push_toast(
-                format!("\"{new}\" already exists"),
-                std::time::Duration::from_millis(2000),
-            );
-            return;
-        }
-        if let Some(mut p) = self.preset_manager.remove_preset(old) {
-            p.name = new.to_string();
-            let _ = self.preset_manager.add_preset(p);
-            self.save_preset_store();
         }
     }
 }

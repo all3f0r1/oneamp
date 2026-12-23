@@ -43,6 +43,7 @@ malformed JSON throws `IllegalArgumentException`):
 ```json
 {"type":"load","paused":false,"media":{...}}
 {"type":"resume"}  {"type":"pause"}  {"type":"stop"}
+{"type":"fadeOut","ms":10000}             // then pauses: a sleep timer; "ms":null calls it off
 {"type":"seek","positionMs":61000}
 {"type":"setNext","media":{...}}          // or "media": null
 {"type":"setVolume","value":0.8}
@@ -77,10 +78,11 @@ Events (`pollEvent(timeoutMs)`), each with a `type`: `commandCompleted`
 (`id`, `instance`, `ok`, `error`), `trackLoaded` (`instance`, `track`),
 `playing`, `paused`, `stopped`, `buffering`, `finished`, `position`
 (`positionMs`, `durationMs`), `seeked`, `nextPrepared`, `nextFailed`,
-`error` (`instance`, `error`), `icyMetadata`, `streamReconnecting`,
-`streamReconnected`, `streamReconnectFailed`, `outputChanged`, `volume`,
-`balance`, `equalizer`, `preamp`, `eqAuto`, `replayGain`, `loudness`,
-`repeat`, `shuffle`, `outputDevice`, `eventsDropped`.
+`error` (`instance`, `mediaId`, `error`, `fatal`), `icyMetadata`,
+`streamReconnecting`, `streamReconnected`, `streamReconnectFailed`, `outputChanged`, `volume`,
+`balance`, `equalizer` (`enabled`, `bands`, `gainsDb`, `preampDb`),
+`eqAuto`, `replayGain`, `loudness`, `repeat`, `outputDevice`,
+`eventsDropped`.
 Errors: `{"category":"Network|Timeout|AccessExpired|AccessDenied|NotFound|ResourceChanged|InvalidResponse|Unsupported|Decode|Output|InvalidRequest|Cancelled|Internal","recoverable":bool,"message":"…"}`
 — messages never contain a credential.
 

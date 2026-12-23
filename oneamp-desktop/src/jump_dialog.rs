@@ -136,6 +136,10 @@ impl DialogView for JumpDialog {
                     let (index, label) = &self.rows[row];
                     let on = pos == self.highlighted;
                     let r = ui.selectable_label(on, format!("{}. {}", index + 1, label));
+                    if ui.is_rect_visible(r.rect) {
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        crate::fonts::need(ui.ctx(), &font, label);
+                    }
                     if on && (up || down || page_up || page_down) {
                         r.scroll_to_me(None);
                     }

@@ -1,7 +1,7 @@
 //! The individual stages of the processing chain. Each is
 //! allocation-free once constructed and bit-exact when idle.
 
-use crate::equalizer::BiquadFilter;
+use super::biquad::{self, Biquad};
 
 /// Length of every gain ramp (preamp, ReplayGain, balance, volume
 /// boost): long enough that a change is click-free, short enough to feel
@@ -173,34 +173,35 @@ pub fn mono_downmix(samples: &mut [f32], channels: usize) {
 /// 3.1 dB at 0.3, 6 dB at 0.1.
 #[derive(Debug, Clone)]
 pub struct Loudness {
-    sample_rate: f32,
-    enabled: bool,
+    rate: f64,
     comp_db: f32,
-    pub(crate) low_shelf: BiquadFilter,
-    pub(crate) high_shelf: BiquadFilter,
-    bypassed: bool,
+    shelves: [Biquad; 2],
+    /// Frames until the shelves, gone flat, have rung out.
+    ringing: u32,
 }
 
 impl Loudness {
-    const LOW_FREQ_HZ: f32 = 120.0;
-    const HIGH_FREQ_HZ: f32 = 4000.0;
+    const LOW_HZ: f64 = 120.0;
+    const HIGH_HZ: f64 = 4000.0;
     pub const MAX_COMP_DB: f32 = 6.0;
     const COMP_RATIO: f32 = 0.3;
+    const RING_SECS: f64 = 0.050;
 
     pub fn new(sample_rate: f32) -> Self {
-        let mut f = Self {
-            sample_rate,
-            enabled: false,
+        let rate = f64::from(sample_rate);
+        Self {
+            rate,
             comp_db: 0.0,
-            low_shelf: BiquadFilter::new(),
-            high_shelf: BiquadFilter::new(),
-            bypassed: true,
-        };
-        f.low_shelf
-            .set_low_shelf_snap(sample_rate, Self::LOW_FREQ_HZ, 0.0);
-        f.high_shelf
-            .set_high_shelf_snap(sample_rate, Self::HIGH_FREQ_HZ, 0.0);
-        f
+            shelves: Self::shelves(rate, 0.0).map(Biquad::new),
+            ringing: 0,
+        }
+    }
+
+    fn shelves(rate: f64, db: f32) -> [biquad::Coefs; 2] {
+        [
+            biquad::low_shelf(rate, Self::LOW_HZ, f64::from(db)),
+            biquad::high_shelf(rate, Self::HIGH_HZ, f64::from(db)),
+        ]
     }
 
     pub fn comp_db_for_volume(volume: f32) -> f32 {
@@ -211,72 +212,56 @@ impl Loudness {
 
     /// Enable/disable and follow `volume` in one step.
     pub fn configure(&mut self, enabled: bool, volume: f32) {
-        self.enabled = enabled;
         let target = if enabled {
             Self::comp_db_for_volume(volume)
         } else {
             0.0
         };
-        if (target - self.comp_db).abs() < 0.01 {
+        if target == self.comp_db {
             return;
         }
         self.comp_db = target;
-        self.low_shelf
-            .set_low_shelf(self.sample_rate, Self::LOW_FREQ_HZ, target);
-        self.high_shelf
-            .set_high_shelf(self.sample_rate, Self::HIGH_FREQ_HZ, target);
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_sample_rate(&mut self, sample_rate: f32) {
-        if (self.sample_rate - sample_rate).abs() < 0.1 {
-            return;
+        for (shelf, coefs) in self
+            .shelves
+            .iter_mut()
+            .zip(Self::shelves(self.rate, target))
+        {
+            shelf.set(coefs, self.rate);
         }
-        self.sample_rate = sample_rate;
-        self.low_shelf
-            .set_low_shelf_snap(sample_rate, Self::LOW_FREQ_HZ, self.comp_db);
-        self.high_shelf
-            .set_high_shelf_snap(sample_rate, Self::HIGH_FREQ_HZ, self.comp_db);
+        self.ringing = biquad::ramp_frames(self.rate) + (self.rate * Self::RING_SECS) as u32;
+    }
+
+    /// Also forgets what was played.
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.rate = f64::from(sample_rate);
+        self.shelves = Self::shelves(self.rate, self.comp_db).map(Biquad::new);
+        self.ringing = 0;
     }
 
     pub fn reset(&mut self) {
-        self.low_shelf.reset();
-        self.high_shelf.reset();
-        self.low_shelf.snap_to_target();
-        self.high_shelf.snap_to_target();
+        for shelf in &mut self.shelves {
+            shelf.reset();
+        }
+        self.ringing = 0;
     }
 
-    /// No compensation and no ramp in flight: skipped entirely (0 dB
-    /// shelves are unity in theory, not bit-exact in float).
+    /// It leaves every sample as it is.
     pub fn is_transparent(&self) -> bool {
-        self.comp_db.abs() < 1e-3 && !self.low_shelf.ramp_active() && !self.high_shelf.ramp_active()
+        self.comp_db == 0.0 && self.ringing == 0
     }
 
     /// Mono or stereo; wider buffers pass through (the chain folds them
     /// to stereo before this stage).
     pub fn process(&mut self, samples: &mut [f32], channels: usize) {
         if self.is_transparent() {
-            self.bypassed = true;
             return;
         }
-        if self.bypassed {
-            self.reset();
-            self.bypassed = false;
-        }
-        if channels == 2 {
-            for chunk in samples.as_chunks_mut::<2>().0 {
-                let (l, r) = self.low_shelf.process_stereo(chunk[0], chunk[1]);
-                let (l, r) = self.high_shelf.process_stereo(l, r);
-                chunk[0] = l;
-                chunk[1] = r;
-            }
-        } else if channels == 1 {
-            for s in samples.iter_mut() {
-                let v = self.low_shelf.process_mono(*s);
-                *s = self.high_shelf.process_mono(v);
+        biquad::run(&mut self.shelves, samples, channels);
+        if self.comp_db == 0.0 {
+            let frames = (samples.len() / channels.max(1)) as u32;
+            self.ringing = self.ringing.saturating_sub(frames);
+            if self.ringing == 0 {
+                self.reset();
             }
         }
     }
@@ -397,8 +382,9 @@ impl Limiter {
             self.engaged |= gain < 1.0;
 
             for s in frame.iter_mut() {
-                self.delay.push_back(*s);
+                // Out before in: the line never grows, which would allocate.
                 let out = self.delay.pop_front().unwrap_or(0.0);
+                self.delay.push_back(*s);
                 *s = if gain < 1.0 { out * gain } else { out };
             }
             self.frame += 1;
@@ -547,13 +533,11 @@ mod tests {
         f.process(&mut samples, 2);
         assert_eq!(samples, original);
         f.configure(true, 0.3);
-        let tau = std::f32::consts::TAU;
-        let low_db = 20.0 * f.low_shelf.target_magnitude(tau * 50.0 / 44100.0).log10();
-        let high_db = 20.0
-            * f.high_shelf
-                .target_magnitude(tau * 10000.0 / 44100.0)
-                .log10();
-        assert!(low_db > 1.5 && low_db < Loudness::MAX_COMP_DB + 0.5);
-        assert!(high_db > 1.5 && high_db < Loudness::MAX_COMP_DB + 0.5);
+        let gain = |shelf: &Biquad, hz: f64| {
+            10.0 * biquad::power(shelf.target(), biquad::place(hz, 44100.0)).log10()
+        };
+        for db in [gain(&f.shelves[0], 50.0), gain(&f.shelves[1], 10000.0)] {
+            assert!(db > 1.5 && db < f64::from(Loudness::MAX_COMP_DB) + 0.5);
+        }
     }
 }
