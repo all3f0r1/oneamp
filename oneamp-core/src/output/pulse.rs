@@ -14,10 +14,8 @@
 //! new sink may run at another rate.
 
 use super::cpal::{DitherRng, to_device};
-use super::ring::{RingReader, ring};
-use super::{
-    Device, FaultSlot, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput, report,
-};
+use super::ring::{RingReader, channel_mapping, ring};
+use super::{Device, FaultSlot, Output, OutputFault, OutputInfo, OutputRequest, report};
 use crate::dsp::channels::{ChannelLayout, Speaker};
 use crate::error::{ErrorCategory, PlayerError};
 use audio_thread_priority::promote_current_thread_to_real_time;
@@ -498,7 +496,7 @@ impl Feeder {
         }
         let sample_bytes = self.stream.spec.format.bytes_per_sample();
         if !self.started {
-            self.wait_for_audio(bytes / sample_bytes);
+            self.wait_for_audio(bytes / self.stream.frame_bytes());
         }
         {
             let mut writer = self.stream.connection.writer();
@@ -556,10 +554,10 @@ impl Feeder {
 
     /// The engine writes its first block right after opening the output.
     /// Sending silence meanwhile would only delay the music.
-    fn wait_for_audio(&self, samples: usize) {
+    fn wait_for_audio(&mut self, frames: usize) {
         let deadline = Instant::now() + FIRST_BLOCK;
         while !self.reader.paused()
-            && !self.reader.can_start(samples)
+            && !self.reader.can_start(frames)
             && !self.closing.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
@@ -618,7 +616,7 @@ impl SoundServer {
     pub fn open(
         &mut self,
         req: &OutputRequest,
-    ) -> Option<std::result::Result<Box<dyn OutputStream>, PlayerError>> {
+    ) -> Option<std::result::Result<Output, PlayerError>> {
         let path = server_socket()?;
         let connection = Connection::open(&path).ok()?;
         Some(self.open_on(connection, &path, req))
@@ -629,7 +627,7 @@ impl SoundServer {
         connection: Connection,
         path: &Path,
         req: &OutputRequest,
-    ) -> std::result::Result<Box<dyn OutputStream>, PlayerError> {
+    ) -> std::result::Result<Output, PlayerError> {
         let stream = self.stream(connection, path, req).map_err(output_error)?;
         let SampleSpec {
             format,
@@ -653,8 +651,8 @@ impl SoundServer {
             device_rate: sample_rate,
             device_channels: u16::from(channels),
             sample_format: if is_s16 { "I16" } else { "F32" }.into(),
-            resampled: writer.resampling(),
-            channel_mapping: writer.channel_mapping(),
+            resampled: writer.is_resampling(),
+            channel_mapping: channel_mapping(req.channels, u16::from(channels)),
             dither: is_s16,
             device_bits: is_s16.then_some(16),
             shared_mode: true,
@@ -691,13 +689,7 @@ impl SoundServer {
             .spawn(move || feeder.run(slot))
             .map_err(|e| PlayerError::internal(format!("output thread: {e}")))?;
         playing.thread = Some(thread);
-        Ok(Box::new(RingOutput {
-            writer,
-            info,
-            fault,
-            last_error: None,
-            device: playing,
-        }))
+        Ok(Output::new(writer, info, fault, playing))
     }
 
     /// Open a stream at the rate its sink really runs at, which is the
@@ -760,7 +752,9 @@ impl SoundServer {
 #[cfg(test)]
 mod tests {
     use super::super::Entry;
+    use super::super::ring::Stretch;
     use super::*;
+    use crate::dsp::DspParams;
     use pulseaudio::protocol::{
         PlaybackStreamMovedParams, Request, SubscriptionEvent, SubscriptionEventType,
     };
@@ -825,7 +819,7 @@ mod tests {
             self.state.lock().unwrap()
         }
 
-        fn play(&self, server: &mut SoundServer, rate: u32) -> Box<dyn OutputStream> {
+        fn play(&self, server: &mut SoundServer, rate: u32) -> Output {
             let request = OutputRequest {
                 sample_rate: rate,
                 channels: 2,
@@ -990,14 +984,18 @@ mod tests {
     fn a_sink_that_follows_gets_the_track_untouched() {
         let server = Server::start(48_000, SampleFormat::S32Le, true);
         let mut output = server.play(&mut SoundServer::default(), 44_100);
-        let info = output.info();
+        let info = output.info;
         assert_eq!((info.device_rate, info.mixer_rate), (44_100, Some(44_100)));
         assert!(!info.resampled);
-        output.set_exact(true);
+        output.ring.plan(&[Stretch {
+            from: 0,
+            params: DspParams::default(),
+            exact: true,
+        }]);
         let audio = ramp(30_000);
-        output.write(&audio);
-        output.finish();
-        wait("the end", || output.is_drained());
+        output.ring.write(&audio);
+        output.ring.finish();
+        wait("the end", || output.ring.is_drained());
         let heard = server.heard();
         let start = heard.iter().position(|&s| s != 0.0).unwrap();
         assert_eq!(heard[start..start + audio.len()], audio);
@@ -1008,14 +1006,14 @@ mod tests {
     fn a_sink_that_keeps_its_rate_gets_our_resampler() {
         let server = Server::start(48_000, SampleFormat::S32Le, false);
         let mut known = SoundServer::default();
-        let info = server.play(&mut known, 44_100).info();
+        let info = server.play(&mut known, 44_100).info;
         assert_eq!((info.device_rate, info.mixer_rate), (48_000, Some(48_000)));
         assert!(info.resampled);
         let rates = |s: &State| -> Vec<u32> { s.streams.iter().map(|s| s.0.sample_rate).collect() };
         assert_eq!(rates(&server.state()), [44_100, 48_000]);
         // Asked once, it is not asked again.
         server.state().sinks[0].state = SinkState::Idle;
-        assert!(server.play(&mut known, 44_100).info().resampled);
+        assert!(server.play(&mut known, 44_100).info.resampled);
         assert_eq!(rates(&server.state()), [44_100, 48_000, 48_000]);
     }
 
@@ -1025,8 +1023,8 @@ mod tests {
         server.state().forced = Some(96_000);
         let mut known = SoundServer::default();
         let mut output = server.play(&mut known, 48_000);
-        assert!(!output.info().resampled);
-        output.write(&ramp(48_000));
+        assert!(!output.info.resampled);
+        output.ring.write(&ramp(48_000));
         wait("some audio", || !server.state().streams[0].1.is_empty());
         let event = Command::SubscribeEvent(SubscriptionEvent {
             event_facility: SubscriptionEventFacility::Sink,
@@ -1045,12 +1043,12 @@ mod tests {
             sink.sample_spec.sample_rate = 48_000;
         }
         let mut output = server.play(&mut known, 48_000);
-        assert_eq!(output.info().device_rate, 96_000);
-        output.write(&ramp(48_000));
+        assert_eq!(output.info.device_rate, 96_000);
+        output.ring.write(&ramp(48_000));
         wait("some audio", || server.heard().len() > 40_000);
         server.tell(&event);
-        output.finish();
-        wait("the end", || output.is_drained());
+        output.ring.finish();
+        wait("the end", || output.ring.is_drained());
         assert_eq!(output.take_fault(), None);
     }
 
@@ -1058,7 +1056,7 @@ mod tests {
     fn a_sink_playing_something_else_is_left_at_its_rate() {
         let server = Server::start(48_000, SampleFormat::S32Le, true);
         server.state().sinks[0].state = SinkState::Running;
-        let info = server.play(&mut SoundServer::default(), 44_100).info();
+        let info = server.play(&mut SoundServer::default(), 44_100).info;
         assert_eq!(info.device_rate, 48_000);
         assert_eq!(server.state().streams.len(), 1);
     }
@@ -1067,9 +1065,9 @@ mod tests {
     fn a_16_bit_sink_gets_our_dither() {
         let server = Server::start(48_000, SampleFormat::S16Le, true);
         let mut output = server.play(&mut SoundServer::default(), 48_000);
-        assert_eq!(output.info().device_bits, Some(16));
+        assert_eq!(output.info.device_bits, Some(16));
         // A quarter of a step: rounding alone would mute it.
-        output.write(&vec![0.25 / 32_768.0; 48_000]);
+        output.ring.write(&vec![0.25 / 32_768.0; 48_000]);
         wait("some audio", || server.heard().len() > 40_000);
         let heard = server.heard();
         let mean = heard.iter().sum::<f32>() / heard.len() as f32 * 32_768.0;
@@ -1080,24 +1078,25 @@ mod tests {
     fn a_pause_puts_the_stream_to_sleep_and_loses_nothing() {
         let server = Server::start(48_000, SampleFormat::S32Le, true);
         let mut output = server.play(&mut SoundServer::default(), 48_000);
-        output.write(&ramp(40_000));
+        output.ring.write(&ramp(40_000));
         wait("some audio", || server.heard().len() > 20_000);
         output.set_paused(true);
         wait("sleep", || server.state().corks == [true]);
-        assert!(output.is_silent());
+        assert!(output.ring.is_silent());
         let before = server.heard().len();
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(server.heard().len(), before, "asleep");
         output.set_paused(false);
-        output.finish();
-        wait("the end", || output.is_drained());
+        output.ring.finish();
+        wait("the end", || output.ring.is_drained());
         assert_eq!(server.state().corks, [true, false]);
         // Frames advance by one all along: before, after, and across.
         let heard = server.heard();
         let frame = |s: f32| (s * 65_536.0).round() as i64;
         let resumed = before + 2 * 960;
         let last = heard[..before].iter().rposition(|&s| s != 0.0).unwrap();
-        let faded_out = frame(heard[last - 2 * 960]) + 960;
+        // The fade's own last frame is silent.
+        let faded_out = frame(heard[last - 2 * 959]) + 960;
         assert_eq!(frame(heard[resumed]), faded_out + 961);
         assert_eq!(frame(heard.iter().fold(0.0, |m, &s| s.max(m))), 40_000);
     }
@@ -1106,7 +1105,7 @@ mod tests {
     fn a_move_to_another_sink_reopens() {
         let server = Server::start(48_000, SampleFormat::S32Le, true);
         let mut output = server.play(&mut SoundServer::default(), 48_000);
-        output.write(&ramp(48_000));
+        output.ring.write(&ramp(48_000));
         wait("some audio", || server.heard().len() > 5_000);
         assert_eq!(output.take_fault(), None);
         let moved = Command::PlaybackStreamMoved(PlaybackStreamMovedParams {
@@ -1125,16 +1124,16 @@ mod tests {
         });
         assert_eq!(fault, Some(OutputFault::RouteChanged));
         // Still there to fade out.
-        output.clear(Entry::MidTrack);
+        output.ring.clear(Entry::MidTrack);
         output.set_paused(true);
-        wait("silence", || output.is_silent());
+        wait("silence", || output.ring.is_silent());
     }
 
     #[test]
     fn a_server_that_dies_is_a_lost_device() {
         let server = Server::start(48_000, SampleFormat::S32Le, true);
         let mut output = server.play(&mut SoundServer::default(), 48_000);
-        output.write(&ramp(48_000));
+        output.ring.write(&ramp(48_000));
         wait("some audio", || server.heard().len() > 5_000);
         let client = server.state().client.take().unwrap();
         client.shutdown(Shutdown::Both).unwrap();
@@ -1157,7 +1156,7 @@ mod tests {
             };
             let connection = Connection::open(&server.path).unwrap();
             let output = SoundServer::default().open_on(connection, &server.path, &request);
-            output.unwrap().info()
+            output.unwrap().info
         };
         assert_eq!(open("second").device, "Second sink");
         assert_eq!(open("second").device_channels, 2);

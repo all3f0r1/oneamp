@@ -242,20 +242,26 @@ impl StereoDownmix {
     }
 }
 
-/// Map interleaved frames of `src_ch` channels onto `dst_ch`, for an
-/// output whose channel count differs from what the chain produced:
-/// mono is copied to every output, stereo goes to the first pair, and
-/// any further output channels stay silent. Never drops input: callers
-/// fold anything wider than the output with [`StereoDownmix`] first.
-pub fn map_channels(src: &[f32], src_ch: usize, dst_ch: usize, out: &mut Vec<f32>) {
-    out.clear();
-    for frame in src.chunks_exact(src_ch) {
-        for c in 0..dst_ch {
-            out.push(match (src_ch, frame.get(c)) {
-                (1, _) => frame[0],
-                (_, Some(&s)) => s,
-                (_, None) => 0.0,
-            });
+/// Place the interleaved frames of `src`, of `src_ch` channels each, on the
+/// `dst_ch` channels of `dst`, which has room for as many. Mono goes to every
+/// channel, stereo to the first two and to a single one as its mean, and the
+/// channels that get nothing stay silent. More than two are to be folded with
+/// [`StereoDownmix`] first when `dst` has fewer.
+pub fn map_channels(src: &[f32], src_ch: usize, dst: &mut [f32], dst_ch: usize) {
+    if src_ch == dst_ch {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let frames = src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch));
+    for (from, to) in frames {
+        match (from, to) {
+            ([mono], to) => to.fill(*mono),
+            ([l, r], [mono]) => *mono = 0.5 * (l + r),
+            (from, to) => {
+                for (i, to) in to.iter_mut().enumerate() {
+                    *to = from.get(i).copied().unwrap_or(0.0);
+                }
+            }
         }
     }
 }
@@ -317,11 +323,15 @@ mod tests {
     }
 
     #[test]
-    fn map_channels_upmixes_mono_and_pads_extra() {
-        let mut out = Vec::new();
-        map_channels(&[0.1, 0.2], 1, 2, &mut out);
-        assert_eq!(out, vec![0.1, 0.1, 0.2, 0.2]);
-        map_channels(&[0.1, 0.2], 2, 4, &mut out);
-        assert_eq!(out, vec![0.1, 0.2, 0.0, 0.0]);
+    fn every_channel_is_placed_somewhere() {
+        let placed = |src: &[f32], src_ch, dst_ch| {
+            let mut out = vec![f32::NAN; src.len() / src_ch * dst_ch];
+            map_channels(src, src_ch, &mut out, dst_ch);
+            out
+        };
+        assert_eq!(placed(&[0.1, 0.2], 1, 2), [0.1, 0.1, 0.2, 0.2]);
+        assert_eq!(placed(&[0.1, 0.2], 2, 4), [0.1, 0.2, 0.0, 0.0]);
+        assert_eq!(placed(&[0.1, 0.2, 0.3, 0.4], 2, 2), [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(placed(&[0.5, 0.25, 1.0, -1.0], 2, 1), [0.375, 0.0]);
     }
 }

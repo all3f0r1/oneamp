@@ -256,10 +256,8 @@ impl AudioSettings {
     }
 
     /// Chain parameters for a media, applying `curve` (an auto preset or
-    /// the global curve). Volume follows the player's split: the part
-    /// above unity in the chain, the rest left to the output.
+    /// the global curve).
     pub fn dsp_params(&self, curve: &EqCurve) -> DspParams {
-        let audible = if self.muted { 0.0 } else { self.volume };
         DspParams {
             eq_enabled: self.eq_enabled,
             eq_bands: curve.bands,
@@ -272,25 +270,13 @@ impl AudioSettings {
             },
             replaygain: self.replaygain,
             replaygain_prevent_clipping: self.replaygain_prevent_clipping,
-            volume: if self.muted {
-                1.0
-            } else {
-                self.volume.max(1.0)
-            },
+            volume: if self.muted { 0.0 } else { self.volume },
             balance: self.balance,
             mono: self.mono,
             loudness: self.loudness,
-            loudness_volume: audible.min(1.0),
+            // Nothing is heard while muted: the curve stays as it was.
+            loudness_volume: self.volume.min(1.0),
             multichannel: self.multichannel,
-        }
-    }
-
-    /// Attenuation left to the output (0..=1).
-    pub fn device_volume(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            self.volume.min(1.0)
         }
     }
 }
@@ -362,13 +348,16 @@ mod tests {
     }
 
     #[test]
-    fn volume_above_unity_goes_through_the_chain() {
-        let s = AudioSettings {
-            volume: 1.4,
+    fn the_loudness_curve_stays_while_muted() {
+        let mut s = AudioSettings {
+            volume: 0.3,
             ..Default::default()
         };
-        assert_eq!(s.dsp_params(&s.eq).volume, 1.4);
-        assert_eq!(s.device_volume(), 1.0);
+        let before = s.dsp_params(&s.eq);
+        assert_eq!((before.volume, before.loudness_volume), (0.3, 0.3));
+        s.muted = true;
+        let muted = s.dsp_params(&s.eq);
+        assert_eq!((muted.volume, muted.loudness_volume), (0.0, 0.3));
     }
 
     #[test]

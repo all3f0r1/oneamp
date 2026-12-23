@@ -13,10 +13,9 @@
 //! # let _ = (engine, frames);
 //! ```
 
-use super::ring::{RingReader, ring};
+use super::ring::{RingReader, channel_mapping, ring};
 use super::{
-    Device, FaultSlot, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream,
-    RingOutput, report,
+    Device, FaultSlot, Output, OutputBackend, OutputFault, OutputInfo, OutputRequest, report,
 };
 use crate::error::PlayerError;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,7 +113,7 @@ impl PullHandle {
 }
 
 impl OutputBackend for PullBackend {
-    fn open(&mut self, req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
+    fn open(&mut self, req: &OutputRequest) -> Result<Output, PlayerError> {
         let (rate, channels) = self
             .config
             .device_format
@@ -128,8 +127,8 @@ impl OutputBackend for PullBackend {
             device_rate: rate,
             device_channels: channels,
             sample_format: "F32".into(),
-            resampled: writer.resampling(),
-            channel_mapping: writer.channel_mapping(),
+            resampled: writer.is_resampling(),
+            channel_mapping: channel_mapping(req.channels, channels),
             dither: false,
             device_bits: None,
             shared_mode: true,
@@ -142,13 +141,12 @@ impl OutputBackend for PullBackend {
             .map_err(|_| PlayerError::internal("pull output poisoned"))? = Some(reader);
         let format = u64::from(rate) << 16 | u64::from(channels);
         self.bridge.format.store(format, Ordering::Release);
-        Ok(Box::new(RingOutput {
+        Ok(Output::new(
             writer,
             info,
-            fault: self.bridge.fault.clone(),
-            last_error: None,
-            device: SlotGuard(self.bridge.clone()),
-        }))
+            self.bridge.fault.clone(),
+            SlotGuard(self.bridge.clone()),
+        ))
     }
 
     fn name(&self) -> &str {
@@ -183,7 +181,8 @@ mod tests {
             device: None,
         };
         let mut output = backend.open(&request).unwrap();
-        output.write(&vec![0.5; 48_000]);
+        output.ring.write(&vec![0.5; 48_000]);
+        output.ring.finish();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..3 {
@@ -205,7 +204,7 @@ mod tests {
             assert_eq!(silent, 0, "blocks lost");
         });
         handle.render(&mut [0.0; 8]);
-        assert!(output.latency() > Duration::from_secs(19));
+        assert!(output.ring.latency() > Duration::from_secs(19));
         drop(output);
         assert_eq!(handle.format(), None);
     }

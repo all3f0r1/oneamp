@@ -1,6 +1,10 @@
-//! The playback engine: one thread that owns the decode workers, the
-//! processing chain and the output, driven by commands and observed
-//! through events and a snapshot.
+//! The playback engine: one thread that owns the decode workers and the
+//! output, driven by commands and observed through events and a snapshot.
+//!
+//! What was decoded waits in the output, up to a second ahead, and goes
+//! through the processing chain on its way to the device: a setting is heard
+//! with the device's next block. ReplayGain, which belongs to the media, is
+//! applied before, and a change of it heard once what waits has played.
 //!
 //! * Commands go through a bounded queue. [`AudioEngine::send`] returns
 //!   a [`CommandId`] once the command is *queued*; whether it *worked*
@@ -226,9 +230,9 @@ pub struct PipelineStatus {
     pub crossfading: bool,
     /// The engine converts the media's rate (fixed output policy).
     pub resampling: bool,
-    /// Nothing between the decoder and the output touched the samples
-    /// and the output format holds the source depth. The output (and an
-    /// OS mixer after it) may still convert: see `OutputInfo`.
+    /// The device is given the media's own samples, whole: nothing changes
+    /// them, the volume included, and its format holds their depth. An OS
+    /// mixer after it may still convert: see `OutputInfo`.
     pub untouched_to_output: bool,
 }
 

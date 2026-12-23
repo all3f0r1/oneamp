@@ -2,7 +2,8 @@
 //! output, and a scriptable local HTTP server.
 #![allow(dead_code)]
 
-use oneamp_core::output::pull::{PullConfig, PullHandle, pull_output};
+use oneamp_core::output::OutputBackend;
+use oneamp_core::output::pull::{PullBackend, PullConfig, PullHandle, pull_output};
 use oneamp_core::{AudioCommand, AudioEngine, AudioEvent, EngineConfig, PlayerState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -121,12 +122,17 @@ pub enum Pace {
 
 impl Rig {
     pub fn new(config: EngineConfig, pace: Pace) -> Self {
-        Self::with_pull(config, PullConfig::default(), pace)
+        Self::with_backend(config, |pull| Box::new(pull), pace)
     }
 
-    pub fn with_pull(config: EngineConfig, pull: PullConfig, pace: Pace) -> Self {
-        let (backend, handle) = pull_output(pull);
-        let engine = AudioEngine::with_backend(Box::new(backend), config).unwrap();
+    /// On an output that `wrap` puts something around.
+    pub fn with_backend(
+        config: EngineConfig,
+        wrap: impl FnOnce(PullBackend) -> Box<dyn OutputBackend>,
+        pace: Pace,
+    ) -> Self {
+        let (backend, handle) = pull_output(PullConfig::default());
+        let engine = AudioEngine::with_backend(wrap(backend), config).unwrap();
         let collected = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (h, c, s) = (handle.clone(), collected.clone(), stop.clone());

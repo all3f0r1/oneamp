@@ -174,7 +174,6 @@ pub fn mono_downmix(samples: &mut [f32], channels: usize) {
 #[derive(Debug, Clone)]
 pub struct Loudness {
     rate: f64,
-    enabled: bool,
     comp_db: f32,
     shelves: [Biquad; 2],
     /// Frames until the shelves, gone flat, have rung out.
@@ -192,7 +191,6 @@ impl Loudness {
         let rate = f64::from(sample_rate);
         Self {
             rate,
-            enabled: false,
             comp_db: 0.0,
             shelves: Self::shelves(rate, 0.0).map(Biquad::new),
             ringing: 0,
@@ -214,7 +212,6 @@ impl Loudness {
 
     /// Enable/disable and follow `volume` in one step.
     pub fn configure(&mut self, enabled: bool, volume: f32) {
-        self.enabled = enabled;
         let target = if enabled {
             Self::comp_db_for_volume(volume)
         } else {
@@ -232,10 +229,6 @@ impl Loudness {
             shelf.set(coefs, self.rate);
         }
         self.ringing = biquad::ramp_frames(self.rate) + (self.rate * Self::RING_SECS) as u32;
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Also forgets what was played.
@@ -389,8 +382,9 @@ impl Limiter {
             self.engaged |= gain < 1.0;
 
             for s in frame.iter_mut() {
-                self.delay.push_back(*s);
+                // Out before in: the line never grows, which would allocate.
                 let out = self.delay.pop_front().unwrap_or(0.0);
+                self.delay.push_back(*s);
                 *s = if gain < 1.0 { out * gain } else { out };
             }
             self.frame += 1;

@@ -26,7 +26,9 @@ network; everything is allocated at construction, so `process`,
 
 Both run the same chain: per-media gain (ReplayGain) → fold-down when
 wider than stereo → 10-band EQ → loudness → mono → preamp + volume →
-balance → 2 ms lookahead limiter.
+balance → 2 ms lookahead limiter. The player applies the gain and the fold
+to what it decodes, and has the rest run by the thread of the device, behind
+the output's buffer: a setting is heard with the device's next block.
 
 ## Cargo features
 
@@ -204,8 +206,8 @@ corrupt packets, transport reconnects).
 
 Positions are `Duration`s; internally frames (`u64`) at the source rate.
 The audible position is the decoded position minus everything between
-the decoder and the speaker — the chain lookahead, the output ring, a
-resampler, and the device latency as the backend reports it (cpal:
+the decoder and the speaker — a resampler, the output ring, the chain's
+lookahead, and the device latency as the backend reports it (cpal:
 callback timestamps; sound server: its own measure; pull hosts:
 `PullHandle::set_latency`), and it moves on between two blocks. Its
 accuracy is bounded by that report; tests check it within 80 ms of what a
@@ -244,8 +246,8 @@ seconds" clamp any more.
   work across rates and the output never reopens.
 * **Crossfade**: equal-power, starting exactly `seconds` before the end;
   each media keeps its own ReplayGain until the end of the fade. The EQ
-  follows the incoming media from its first contributing sample
-  (ramped): its auto preset, or the global curve.
+  goes over to the curve of the incoming media (its auto preset, or the
+  global curve) half-way, where both are as loud.
 * **Repeat One** is the engine's: the media is prepared again as its own
   successor, joined gaplessly. Repeat All/Off and shuffle are the queue
   owner's.
@@ -289,18 +291,18 @@ ITU-R BS.775 weights, normalised so the fold cannot clip, unless
 the limiter apply, and the snapshot shows the stereo stages inactive).
 Nothing is silently dropped any more.
 
-Outputs implement `output::OutputBackend` / `OutputStream`: `system`
-(desktop: the PipeWire/PulseAudio server on Linux, cpal elsewhere and
-without a server), `pull` (host-driven: Android, offline render, tests).
-A sound server gets the stream at the rate its device really runs at, so
-that only the output's own resampler converts it. Writes
+An `output::OutputBackend` opens an `Output`: `system` (desktop: the
+PipeWire/PulseAudio server on Linux, cpal elsewhere and without a server) or
+`pull` (host-driven: Android, offline render, tests, and any device the
+others don't know). A sound server gets the stream at the rate its device
+really runs at, so that only the output's own resampler converts it. Writes
 never drop audio; what the ring cannot take stays pending
 (`overflow_waits`). Device loss and route changes reopen the output and
 resume from the audible frame (`output_reopens`).
 `OutputInfo` states the conversions really performed (resampling,
 channel mapping, dither) and `shared_mode: true`: no path is claimed
-bit-perfect up to the DAC; `untouched_to_output` only says that nothing
-between decoder and output modified the samples.
+bit-perfect up to the DAC; `untouched_to_output` says that the device was
+given the media's own samples.
 
 ## Threads
 
@@ -308,8 +310,9 @@ The engine thread never does I/O. One worker per media in preparation or
 playback (plus an HTTP pump thread per open connection and a short-lived
 connect thread per request). All are released when their media is
 dropped; `shutdown()` returns after the engine thread has released
-everything. The cpal callback never locks and never allocates (beyond a
-one-time scratch growth).
+everything. What runs on the thread of the device (the host's own with
+`pull`), the chain included, never waits for another thread and never
+allocates (tested).
 
 ## Examples
 

@@ -4,15 +4,18 @@ mod common;
 
 use common::*;
 use oneamp_core::dsp::MultichannelMode;
+use oneamp_core::output::pull::PullBackend;
+use oneamp_core::output::{Output, OutputBackend, OutputFault, OutputRequest};
 use oneamp_core::symphonia_player::MediaSource;
 use oneamp_core::{
-    AudioCommand, AudioEvent, AudioSettings, CancelToken, EngineConfig, ErrorCategory,
-    MediaDescriptor, MediaId, MediaLocation, OutputPolicy, PlayerError, PlayerState, RepeatMode,
-    SourceFactory, Visuals,
+    AudioCommand, AudioEvent, AudioSettings, CancelToken, EngineConfig, EqBands, EqCurve,
+    ErrorCategory, MediaDescriptor, MediaId, MediaLocation, OutputPolicy, PlayerError, PlayerState,
+    RepeatMode, SourceFactory, Visuals,
 };
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(10);
@@ -177,10 +180,15 @@ fn a_seek_says_at_once_where_it_goes() {
         paused: true,
     });
     rig.wait_for(T, at(500));
-    // Not playing: nothing else would say it.
+    // Not playing: nothing else would say it. One that arrives at once is
+    // told of once.
     rig.send(AudioCommand::Seek(Duration::from_secs(2)));
-    rig.wait_for(T, at(2000));
-    rig.wait_for(T, |e| matches!(e, AudioEvent::Seeked { .. }));
+    let (mut told, mut arrived) = (false, false);
+    rig.wait_for(T, |e| {
+        told |= at(2000)(e);
+        arrived |= matches!(e, AudioEvent::Seeked { .. });
+        told && arrived
+    });
     assert_eq!(rig.engine.snapshot().position, Duration::from_secs(2));
 }
 
@@ -732,6 +740,103 @@ fn no_transport_command_clicks() {
     assert_eq!(rig.handle.format(), None, "stop releases the device");
 }
 
+/// Up to a second is decoded ahead: a setting applies to that too.
+#[test]
+fn a_setting_is_heard_at_once() {
+    let path = tone_file("at-once.wav", 48000, 5.0);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(1.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path),
+        paused: false,
+    });
+    rig.wait_state(T, PlayerState::Playing);
+    std::thread::sleep(Duration::from_millis(500));
+    // The level of each side after a tenth of a second.
+    let after = |cmd: AudioCommand| {
+        rig.take();
+        rig.send(cmd);
+        std::thread::sleep(Duration::from_millis(100));
+        let heard = rig.take();
+        assert!(steepest_step(&heard) < 0.01);
+        let end = &heard[heard.len() - 2 * 960..];
+        let peak = |side: usize| {
+            let side = end.iter().skip(side).step_by(2);
+            side.fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        [peak(0), peak(1)]
+    };
+    let near = |[left, right]: [f32; 2], expected: [f32; 2]| {
+        let off = (left - expected[0]).abs().max((right - expected[1]).abs());
+        assert!(off < 0.01, "{left} {right}, not {expected:?}");
+    };
+    let quiet = EqCurve {
+        preamp_db: -6.0206,
+        ..EqCurve::default()
+    };
+    near(after(AudioCommand::SetEqualizerEnabled(true)), [0.5; 2]);
+    near(after(AudioCommand::SetEqualizerCurve(quiet)), [0.25; 2]);
+    near(after(AudioCommand::SetEqualizerEnabled(false)), [0.5; 2]);
+    near(after(AudioCommand::SetBalance(1.0)), [0.0, 0.5]);
+    near(after(AudioCommand::SetBalance(0.0)), [0.5; 2]);
+    near(after(AudioCommand::SetVolume(0.5)), [0.25; 2]);
+    near(after(AudioCommand::SetMute(true)), [0.0; 2]);
+    near(after(AudioCommand::SetMute(false)), [0.25; 2]);
+}
+
+/// Takes a while to open a device again.
+struct Reluctant {
+    pull: PullBackend,
+    refuses: Arc<AtomicBool>,
+}
+
+impl OutputBackend for Reluctant {
+    fn open(&mut self, request: &OutputRequest) -> Result<Output, PlayerError> {
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(PlayerError::new(ErrorCategory::Output, "busy"));
+        }
+        self.pull.open(request)
+    }
+
+    fn name(&self) -> &str {
+        "reluctant"
+    }
+}
+
+#[test]
+fn a_device_that_comes_back_gets_what_was_playing() {
+    let (path, _) = wav_file("back.wav", 26, 48000, 6, 48000 * 3);
+    let refuses = Arc::new(AtomicBool::new(false));
+    let wrap = |pull| -> Box<dyn OutputBackend> {
+        let refuses = refuses.clone();
+        Box::new(Reluctant { pull, refuses })
+    };
+    let mut rig = Rig::with_backend(EngineConfig::default(), wrap, Pace::RealTime(2.0));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&path),
+        paused: false,
+    });
+    rig.wait_state(T, PlayerState::Playing);
+    std::thread::sleep(Duration::from_millis(200));
+    // This is for the next media: the one that plays was folded down.
+    let settings = AudioSettings {
+        multichannel: MultichannelMode::Passthrough,
+        ..Default::default()
+    };
+    rig.send(AudioCommand::ApplySettings(Box::new(settings)));
+    refuses.store(true, Ordering::Relaxed);
+    let lost = OutputFault::DeviceLost("unplugged".into());
+    rig.handle.report_fault(lost);
+    rig.wait_for(T, |e| matches!(e, AudioEvent::Error { fatal: false, .. }));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(rig.handle.format(), None);
+    refuses.store(false, Ordering::Relaxed);
+    rig.wait_for(
+        T,
+        |e| matches!(e, AudioEvent::OutputChanged(info) if info.input_channels == 2),
+    );
+    rig.finished(T);
+}
+
 #[test]
 fn a_fade_out_ends_in_a_pause_and_leaves_the_volume_alone() {
     let a = tone_file("fade.wav", 48000, 5.0);
@@ -777,8 +882,60 @@ fn a_fade_out_ends_in_a_pause_and_leaves_the_volume_alone() {
 }
 
 #[test]
+fn an_auto_preset_starts_with_the_first_sample_of_its_media() {
+    let (a, sa) = wav_file("first-a.wav", 27, 48000, 2, 24000);
+    let (b, sb) = wav_file("first-b.wav", 28, 48000, 2, 24000);
+    let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+    let half = EqCurve {
+        preamp_db: -6.0206,
+        ..EqCurve::default()
+    };
+    rig.send(AudioCommand::SetEqualizerEnabled(true));
+    rig.send(AudioCommand::SetEqAutoPreset(
+        MediaId::from_path(&b),
+        Some(half),
+    ));
+    rig.send(AudioCommand::SetEqAuto(true));
+    rig.send(AudioCommand::Load {
+        media: MediaDescriptor::file(&a),
+        paused: false,
+    });
+    rig.send(AudioCommand::SetNext(Some(MediaDescriptor::file(&b))));
+    rig.finished(T);
+    let out = rig.take();
+    let (first, second) = out.split_at(sa.len());
+    assert_eq!(first, sa);
+    // A glide of 10 ms from there on.
+    let glide = 2 * 480;
+    let ratio = |n: usize| second[n] / sb[n];
+    assert!((ratio(20) - 0.99).abs() < 0.005, "{}", ratio(20));
+    for n in (glide..sb.len()).step_by(997) {
+        assert!((ratio(n) - 0.5).abs() < 1e-3, "{} at {n}", ratio(n));
+    }
+}
+
+#[test]
+fn a_rate_no_chain_works_at_is_played_at_a_multiple_of_it() {
+    for (rate, played_at) in [(4_000, 8_000), (768_000, 384_000)] {
+        let name = format!("rate-{rate}.wav");
+        let (path, _) = wav_file(&name, 29, rate, 2, rate as usize / 4);
+        let mut rig = Rig::new(EngineConfig::default(), Pace::Free);
+        rig.send(AudioCommand::Load {
+            media: MediaDescriptor::file(&path),
+            paused: false,
+        });
+        rig.finished(T);
+        let format = |e: &AudioEvent| match e {
+            AudioEvent::OutputChanged(info) => Some((info.input_rate, info.input_channels)),
+            _ => None,
+        };
+        assert_eq!(rig.events.iter().find_map(format), Some((played_at, 2)));
+        assert_eq!(rig.take().len(), 2 * played_at as usize / 4);
+    }
+}
+
+#[test]
 fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
-    use oneamp_core::{EqBands, EqCurve, MediaId};
     let (a, _) = wav_file("eqa.wav", 24, 48000, 2, 24000);
     let (b, _) = wav_file("eqb.wav", 25, 48000, 2, 24000);
     let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(2.0));

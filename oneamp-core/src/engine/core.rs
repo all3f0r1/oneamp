@@ -12,6 +12,11 @@
 //! in the output, minus the device latency — mapped back through those
 //! records. A transition's `TrackLoaded` is emitted when the first frame
 //! of the incoming media reaches that point.
+//!
+//! The output runs the processing chain, on its way to the device. It is
+//! told what each part of what it holds needs ([`Core::send_plan`]): a
+//! setting applies to all of it at once, a curve of EQ AUTO from the first
+//! sample of its media on.
 
 use super::{
     AudioCommand, AudioEvent, Capabilities, CommandId, Diagnostics, EngineConfig, EqStatus,
@@ -19,10 +24,11 @@ use super::{
     PlaybackSnapshot, PlayerState, SourceFormat,
 };
 use crate::dsp::channels::ChannelLayout;
-use crate::dsp::{Chain, TrackGain};
+use crate::dsp::{ActiveProcessing, DspParams, MultichannelMode, SAMPLE_RATES, TrackGain};
 use crate::error::{ErrorCategory, PlayerError};
 use crate::media::{MediaDescriptor, MediaId};
-use crate::output::{Entry, OutputBackend, OutputFault, OutputInfo, OutputRequest, OutputStream};
+use crate::output::ring::Stretch;
+use crate::output::{Entry, Output, OutputBackend, OutputFault, OutputRequest};
 use crate::resample::Converter;
 use crate::settings::{AudioSettings, EqCurve, RepeatMode};
 use crate::source::SourceConfig;
@@ -299,78 +305,50 @@ impl Media {
     }
 }
 
+/// A chunk of audio given to the output.
 struct Segment {
+    /// The frame it starts at, as the output counts them.
     out_start: u64,
     instance: PlaybackInstance,
     media_secs: f64,
+    /// Whose curve the equalizer follows: the louder one's in a crossfade.
+    eq_of: PlaybackInstance,
+    /// The samples are those of the media.
+    exact: bool,
 }
 
 struct Pipeline {
-    output: Box<dyn OutputStream>,
-    info: OutputInfo,
-    chain: Chain,
+    output: Output,
     rate: u32,
     layout: ChannelLayout,
-    out_channels: u16,
-    written: u64,
-    /// Frames of the chain's look-ahead still to drop: after a reset it
-    /// first gives that much silence, and the audio must start at once.
-    preroll: usize,
     scope: Scope,
+    /// What is still to be heard, the one being heard first.
     segments: VecDeque<Segment>,
-    pending_out: Vec<f32>,
-    finish_requested: bool,
+    /// Everything is written: the output plays to its end.
     finished: bool,
 }
 
 impl Pipeline {
     /// Drop everything under way: what is written next begins at `next`.
     fn restart(&mut self, next: Entry) {
-        self.output.clear(next);
-        self.chain.reset();
-        self.preroll = self.chain.latency_frames();
-        self.scope.restart(self.written);
+        self.output.ring.clear(next);
+        self.scope.restart(self.output.ring.written());
         self.segments.clear();
-        self.pending_out.clear();
-        self.finish_requested = false;
         self.finished = false;
     }
 
-    /// Run `chunk` through the chain; returns the frames of look-ahead
-    /// silence removed from its front.
-    fn process(&mut self, chunk: &mut Vec<f32>) -> usize {
-        let n = self.chain.process(chunk);
-        let ch = usize::from(self.out_channels.max(1));
-        let dropped = self.preroll.min(n / ch);
-        self.preroll -= dropped;
-        chunk.truncate(n);
-        chunk.drain(..dropped * ch);
-        dropped
-    }
-
-    /// Give `samples` to the output, which takes them now or as soon as it
-    /// has room.
-    fn queue(&mut self, samples: &[f32]) {
+    fn write(&mut self, samples: &[f32]) {
         self.scope.push(samples);
-        self.written += (samples.len() / usize::from(self.out_channels.max(1))) as u64;
-        self.pending_out.extend_from_slice(samples);
-        self.flush();
-    }
-
-    /// Whether the output took everything.
-    fn flush(&mut self) -> bool {
-        if !self.pending_out.is_empty() {
-            let taken = self.output.write(&self.pending_out);
-            self.pending_out.drain(..taken);
-        }
-        self.pending_out.is_empty()
+        self.output.ring.write(samples);
     }
 
     fn audible_out(&self) -> u64 {
-        let lat = (self.output.latency().as_secs_f64() * f64::from(self.rate)) as u64;
-        let pending = (self.pending_out.len() / usize::from(self.out_channels.max(1))) as u64;
-        self.written
-            .saturating_sub(self.output.buffered_frames() + pending + lat)
+        let ring = &self.output.ring;
+        // In this order, a block given to the device meanwhile counts as
+        // heard too late, not too early.
+        let buffered = ring.buffered_frames();
+        let lat = (ring.latency().as_secs_f64() * f64::from(self.rate)) as u64;
+        ring.written().saturating_sub(buffered + lat)
     }
 
     fn audible(&mut self) -> Option<(PlaybackInstance, f64)> {
@@ -386,15 +364,26 @@ impl Pipeline {
 
 /// An output on its way out: kept until its fade has been heard.
 struct Closing {
-    output: Box<dyn OutputStream>,
+    output: Output,
     deadline: Instant,
 }
 
 impl Closing {
     fn done(&self) -> bool {
         Instant::now() >= self.deadline
-            || (self.output.is_silent() && self.output.latency().is_zero())
+            || (self.output.ring.is_silent() && self.output.ring.latency().is_zero())
     }
+}
+
+/// An output that would not open is tried again.
+#[derive(Clone, Copy)]
+struct Reopen {
+    due: Instant,
+    attempts: u32,
+    rate: u32,
+    layout: ChannelLayout,
+    /// Where to go on.
+    position: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -411,8 +400,12 @@ struct Core {
     backend: Box<dyn OutputBackend>,
     sh: Shared,
     settings: AudioSettings,
+    /// The curve being heard, and the media whose auto preset it is, as
+    /// last announced.
     eq_active: EqCurve,
     eq_auto_for: Option<MediaId>,
+    /// This one plays with the curve set by hand, though it has a preset.
+    eq_by_hand: Option<PlaybackInstance>,
     pipeline: Option<Pipeline>,
     closing: Option<Closing>,
     current: Option<Media>,
@@ -421,7 +414,9 @@ struct Core {
     next_failed: bool,
     state: PlayerState,
     paused: bool,
-    /// The fade to a pause in progress: since when, and how long.
+    /// The fade to a pause: since when, and how long. Kept until playback
+    /// resumes: the volume coming back earlier would be heard under the end
+    /// of the pause's own fade.
     fade_out: Option<(Instant, Duration)>,
     instance_seq: u64,
     last_error: Option<PlayerError>,
@@ -434,10 +429,9 @@ struct Core {
     shown: Option<(PlaybackInstance, TrackInfo)>,
     end_action: Option<EndAction>,
     crossfading: bool,
-    untouched: bool,
     stop_after_current: bool,
     output_reopens: u32,
-    reopen: Option<(Instant, u32, f64)>,
+    reopen: Option<Reopen>,
     last_position: Instant,
     /// The position jumped: say so now, playing or not.
     position_due: bool,
@@ -453,6 +447,19 @@ struct Core {
     /// them is published: a consumer never sees an event the snapshot
     /// does not show yet.
     outbox: std::cell::RefCell<Vec<AudioEvent>>,
+}
+
+/// The rate to play a media of `rate` at: its own, or the nearest simple
+/// ratio of it that the chain works at.
+fn playable_rate(rate: u32) -> u32 {
+    let mut rate = rate.max(1);
+    while rate < *SAMPLE_RATES.start() {
+        rate *= 2;
+    }
+    while rate > *SAMPLE_RATES.end() {
+        rate /= 2;
+    }
+    rate
 }
 
 fn layout_for(channels: u16) -> ChannelLayout {
@@ -472,6 +479,7 @@ impl Core {
             sh,
             eq_active: settings.eq,
             eq_auto_for: None,
+            eq_by_hand: None,
             settings,
             pipeline: None,
             closing: None,
@@ -489,7 +497,6 @@ impl Core {
             shown: None,
             end_action: None,
             crossfading: false,
-            untouched: false,
             stop_after_current: false,
             output_reopens: 0,
             reopen: None,
@@ -541,7 +548,7 @@ impl Core {
             || preparing(&self.current)
             || preparing(&self.next)
             || self.current.as_ref().is_some_and(|c| c.seeking.is_some())
-            || self.pipeline.as_ref().is_some_and(|p| p.finish_requested)
+            || self.pipeline.as_ref().is_some_and(|p| p.finished)
             || self.reopen.is_some()
             || self.closing.is_some()
     }
@@ -554,39 +561,72 @@ impl Core {
     // ---------------------------------------------------------------
     // Parameters
 
-    fn params(&self) -> crate::dsp::DspParams {
-        self.settings.dsp_params(&self.eq_active)
+    /// What the chain does with `curve`, under the fade-out in progress.
+    fn params(&self, curve: &EqCurve) -> DspParams {
+        let fade = self.fade_out.map_or(1.0, |(since, len)| {
+            let done = since.elapsed().as_secs_f32() / len.as_secs_f32();
+            (1.0 - done.min(1.0)).powi(2)
+        });
+        let mut params = self.settings.dsp_params(curve);
+        params.volume *= fade;
+        params
     }
 
-    fn apply_params(&mut self) {
-        let p = self.params();
-        if let Some(pl) = self.pipeline.as_mut() {
-            pl.chain.set_params(&p);
+    /// The curve `instance` plays with, and its media if it is an auto
+    /// preset.
+    fn curve_of(&self, instance: Option<PlaybackInstance>) -> (EqCurve, Option<&MediaId>) {
+        let mut playing = self.leaving.iter().chain(&self.current).chain(&self.next);
+        let media = playing.find(|m| Some(m.instance) == instance);
+        media
+            .filter(|_| self.eq_by_hand != instance)
+            .and_then(|m| Some((self.settings.eq_auto.resolve(m.id().as_str())?, m.id())))
+            .map_or((self.settings.eq, None), |(curve, id)| (curve, Some(id)))
+    }
+
+    /// Whose curve is heard, once something is.
+    fn eq_heard(&self) -> Option<PlaybackInstance> {
+        let segment = self.pipeline.as_ref().and_then(|p| p.segments.front());
+        let current = self.current.as_ref().filter(|c| c.attached);
+        segment.map(|s| s.eq_of).or(current.map(|c| c.instance))
+    }
+
+    /// Tell the output what to do with everything it was given.
+    fn send_plan(&mut self) {
+        let Some(p) = self.pipeline.as_ref() else {
+            return;
+        };
+        let mut plan: Vec<Stretch> = Vec::new();
+        let mut before = None;
+        for s in &p.segments {
+            if before.replace((s.eq_of, s.exact)) == Some((s.eq_of, s.exact)) {
+                continue;
+            }
+            let params = self.params(&self.curve_of(Some(s.eq_of)).0);
+            let last = plan.last();
+            if last.is_none_or(|last| (last.params, last.exact) != (params, s.exact)) {
+                plan.push(Stretch {
+                    from: s.out_start,
+                    params,
+                    exact: s.exact,
+                });
+            }
         }
-        self.apply_volume();
+        if let Some(p) = self.pipeline.as_mut() {
+            p.output.ring.plan(&plan);
+        }
+    }
+
+    /// A setting of the sound changed: it is heard at once.
+    fn apply_params(&mut self) {
+        let p = self.params(&self.settings.eq);
         for m in [self.current.as_mut(), self.next.as_mut()]
             .into_iter()
             .flatten()
         {
             m.gain.update(&p);
         }
+        self.send_plan();
         self.dirty = true;
-    }
-
-    /// The volume, under the fade-out in progress.
-    fn output_volume(&self) -> f32 {
-        let fade = self.fade_out.map_or(1.0, |(since, len)| {
-            let done = since.elapsed().as_secs_f32() / len.as_secs_f32();
-            (1.0 - done.min(1.0)).powi(2)
-        });
-        self.settings.device_volume() * fade
-    }
-
-    fn apply_volume(&mut self) {
-        let volume = self.output_volume();
-        if let Some(p) = self.pipeline.as_mut() {
-            p.output.set_volume(volume);
-        }
     }
 
     fn echo_eq(&self) {
@@ -596,23 +636,27 @@ impl Core {
         });
     }
 
-    /// Pick the curve for `id`: its auto preset when AUTO is on, else
-    /// the global curve.
-    fn resolve_eq(&mut self, id: Option<&MediaId>) {
-        let preset = id.and_then(|id| self.settings.eq_auto.resolve(id.as_str()));
-        let (curve, auto_for) = match preset {
-            Some(c) => (c, id.cloned()),
-            None => (self.settings.eq, None),
-        };
-        let changed_auto = auto_for != self.eq_auto_for;
-        let changed_curve = curve != self.eq_active;
+    /// Announce the curve being heard, if it is another one. Whether it is.
+    fn show_eq(&mut self) -> bool {
+        let (curve, auto_for) = self.curve_of(self.eq_heard());
+        let auto_for = auto_for.cloned();
+        if curve == self.eq_active && auto_for == self.eq_auto_for {
+            return false;
+        }
         self.eq_active = curve;
-        self.eq_auto_for = auto_for.clone();
-        if changed_auto {
+        if auto_for != self.eq_auto_for {
+            self.eq_auto_for = auto_for.clone();
             self.emit(AudioEvent::EqAutoApplied(auto_for));
         }
-        if changed_curve || changed_auto {
-            self.apply_params();
+        self.echo_eq();
+        self.dirty = true;
+        true
+    }
+
+    /// The curves changed, or the presets.
+    fn apply_eq(&mut self) {
+        self.apply_params();
+        if !self.show_eq() {
             self.echo_eq();
         }
     }
@@ -620,14 +664,9 @@ impl Core {
     /// The curve set by hand. While an auto preset plays, it takes its
     /// place (the contract of EQ AUTO).
     fn set_eq(&mut self, curve: EqCurve) {
-        let curve = curve.sanitized();
-        self.settings.eq = curve;
-        self.eq_active = curve;
-        if self.eq_auto_for.take().is_some() {
-            self.emit(AudioEvent::EqAutoApplied(None));
-        }
-        self.apply_params();
-        self.echo_eq();
+        self.settings.eq = curve.sanitized();
+        self.eq_by_hand = self.eq_heard();
+        self.apply_eq();
     }
 
     // ---------------------------------------------------------------
@@ -732,26 +771,26 @@ impl Core {
             }
             SetEqAuto(on) => {
                 self.settings.eq_auto.enabled = on;
-                let id = self.shown_id();
-                self.resolve_eq(id.as_ref());
-                self.dirty = true;
+                self.eq_by_hand = None;
+                self.apply_params();
+                self.show_eq();
             }
             SetEqAutoPreset(media, curve) => {
+                let presets = &mut self.settings.eq_auto.presets;
                 match curve {
                     Some(c) => {
-                        self.settings
-                            .eq_auto
-                            .presets
-                            .insert(media.as_str().to_string(), c.sanitized());
+                        presets.insert(media.as_str().to_string(), c.sanitized());
+                        let heard = self.leaving.front().or(self.current.as_ref());
+                        if heard.is_some_and(|m| *m.id() == media) {
+                            self.eq_by_hand = None;
+                        }
                     }
                     None => {
-                        self.settings.eq_auto.presets.remove(media.as_str());
+                        presets.remove(media.as_str());
                     }
                 }
-                if self.shown_id().as_ref() == Some(&media) {
-                    self.resolve_eq(Some(&media));
-                }
-                self.dirty = true;
+                self.apply_params();
+                self.show_eq();
             }
             ApplySettings(s) => {
                 let s = s.sanitized();
@@ -761,12 +800,8 @@ impl Core {
                 if repeat_changed {
                     self.next = None;
                 }
-                self.eq_active = self.settings.eq;
-                self.eq_auto_for = None;
-                let media = self.shown_id();
-                self.resolve_eq(media.as_ref());
-                self.apply_params();
-                self.echo_eq();
+                self.eq_by_hand = None;
+                self.apply_eq();
                 self.emit(AudioEvent::VolumeUpdated(
                     self.settings.volume,
                     self.settings.muted,
@@ -796,13 +831,6 @@ impl Core {
         if let Err(error) = self.reopen_output(false) {
             self.report(error, false);
         }
-    }
-
-    fn shown_id(&self) -> Option<MediaId> {
-        self.shown
-            .as_ref()
-            .map(|(_, t)| t.id.clone())
-            .or_else(|| self.current.as_ref().map(|m| m.id().clone()))
     }
 
     /// Commands still waiting on a media that is being dropped get their
@@ -882,7 +910,7 @@ impl Core {
             self.paused = false;
             return;
         }
-        self.apply_volume();
+        self.send_plan();
         match self.state {
             PlayerState::Preparing => {
                 self.paused = false;
@@ -917,9 +945,6 @@ impl Core {
         let Some(instance) = self.current.as_ref().map(|c| c.instance) else {
             return self.complete(id, None, Err(PlayerError::invalid("nothing loaded")));
         };
-        // The volume comes back when playback does: raising it now would be
-        // heard under the end of the pause's own fade.
-        self.fade_out = None;
         if !self.paused {
             self.paused = true;
             if let Some(p) = self.pipeline.as_mut() {
@@ -933,8 +958,6 @@ impl Core {
         self.complete(id, Some(instance), Ok(()));
     }
 
-    /// Restart the current media's worker at `at` (resume after an
-    /// error). Same instance; completion reported on readiness.
     fn fade_out(&mut self, id: CommandId, len: Option<Duration>) {
         if !self.is_playing() {
             return self.complete(id, None, Err(PlayerError::invalid("nothing playing")));
@@ -942,13 +965,13 @@ impl Core {
         // Divided by: a fade of no length is a pause.
         let len = len.map(|l| l.max(Duration::from_millis(1)));
         self.fade_out = len.map(|len| (Instant::now(), len));
-        self.apply_volume();
+        self.send_plan();
         let instance = self.current.as_ref().map(|c| c.instance);
         self.complete(id, instance, Ok(()));
     }
 
     fn poll_fade_out(&mut self) {
-        let Some((since, len)) = self.fade_out else {
+        let Some((since, len)) = self.fade_out.filter(|_| !self.paused) else {
             return;
         };
         if !self.is_playing() {
@@ -956,7 +979,7 @@ impl Core {
         } else if since.elapsed() >= len {
             self.pause(CommandId(0));
         } else {
-            self.apply_volume();
+            self.send_plan();
         }
     }
 
@@ -966,6 +989,8 @@ impl Core {
         !self.paused && matches!(self.state, Preparing | Playing | Buffering)
     }
 
+    /// Restart the current media's worker at `at` (resume after an
+    /// error). Same instance; completion reported on readiness.
     fn retry_current(&mut self, at: Duration, cmd: Option<CommandId>) {
         let Some(old) = self.current.take() else {
             return;
@@ -1012,8 +1037,8 @@ impl Core {
         self.return_to_heard();
         self.position_due = true;
         // Where to go on once there is an output again.
-        if let Some((_, _, at)) = self.reopen.as_mut() {
-            *at = pos.as_secs_f64();
+        if let Some(reopen) = self.reopen.as_mut() {
+            reopen.position = pos.as_secs_f64();
         }
         let cur = self.current.as_mut().expect("checked");
         if cur.failed.is_some() {
@@ -1035,8 +1060,6 @@ impl Core {
         if self.crossfading {
             self.next = None;
             self.crossfading = false;
-            let id = self.current.as_ref().map(|c| c.id().clone());
-            self.resolve_eq(id.as_ref());
         }
         self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
@@ -1068,10 +1091,8 @@ impl Core {
             _ => after.map(|m| m.desc),
         };
         self.crossfading = false;
-        heard.gain.update(&self.params());
-        let id = heard.id().clone();
+        heard.gain.update(&self.params(&self.settings.eq));
         self.current = Some(heard);
-        self.resolve_eq(Some(&id));
         self.dirty = true;
     }
 
@@ -1088,8 +1109,13 @@ impl Core {
             // The fade was into the media being replaced: back to the
             // current media's curve, the new successor fades in later.
             self.crossfading = false;
-            let id = self.current.as_ref().map(|c| c.id().clone());
-            self.resolve_eq(id.as_ref());
+            let next = self.next.as_ref().map(|n| n.instance);
+            let current = self.current.as_ref().map(|c| c.instance);
+            if let (Some(p), Some(current)) = (self.pipeline.as_mut(), current) {
+                let faded = p.segments.iter_mut().filter(|s| Some(s.eq_of) == next);
+                faded.for_each(|s| s.eq_of = current);
+            }
+            self.send_plan();
         }
         self.next = None;
         self.next_failed = false;
@@ -1113,15 +1139,18 @@ impl Core {
     // ---------------------------------------------------------------
     // Pipeline
 
-    /// Format the pipeline needs for `m`: (rate, chain input layout).
+    /// Format of the output for a media: (rate, layout).
     fn pipeline_format(&self, info: &SourceInfo) -> (u32, ChannelLayout) {
+        let channels = info.layout.channels();
         match self.cfg.output_policy {
+            OutputPolicy::NativePerMedia
+                if channels > 2 && self.settings.multichannel == MultichannelMode::Passthrough =>
+            {
+                (playable_rate(info.rate), info.layout)
+            }
             // Mono on both sides: the balance works, and stereo that follows
             // comes without a gap.
-            OutputPolicy::NativePerMedia if info.layout.channels() == 1 => {
-                (info.rate, ChannelLayout::STEREO)
-            }
-            OutputPolicy::NativePerMedia => (info.rate, info.layout),
+            OutputPolicy::NativePerMedia => (playable_rate(info.rate), ChannelLayout::STEREO),
             OutputPolicy::Fixed {
                 sample_rate,
                 channels,
@@ -1143,12 +1172,12 @@ impl Core {
         let Some(mut p) = self.pipeline.take() else {
             return;
         };
-        if p.finished && p.output.is_drained() {
+        if p.finished && p.output.ring.is_drained() {
             return;
         }
         p.output.set_paused(true);
         self.closing = Some(Closing {
-            deadline: Instant::now() + p.output.latency() + CLOSE_TIMEOUT,
+            deadline: Instant::now() + p.output.ring.latency() + CLOSE_TIMEOUT,
             output: p.output,
         });
     }
@@ -1174,39 +1203,21 @@ impl Core {
     fn open_pipeline(&mut self, rate: u32, layout: ChannelLayout) -> Result<(), PlayerError> {
         self.close_pipeline();
         self.await_closed();
-        let params = self.params();
-        let chain = Chain::new(rate, layout, &params)
-            .map_err(|e| PlayerError::unsupported(e.to_string()))?;
-        let out_channels = chain.output_channels();
-        let output_layout = if out_channels == layout.channels() {
-            layout
-        } else {
-            ChannelLayout::STEREO
-        };
-        let preroll = chain.latency_frames();
-        let req = OutputRequest {
+        let scope =
+            Scope::new(rate, &layout).map_err(|e| PlayerError::unsupported(e.to_string()))?;
+        let mut output = self.backend.open(&OutputRequest {
             sample_rate: rate,
-            channels: out_channels,
+            channels: layout.channels(),
             device: self.settings.output_device.clone(),
-        };
-        let mut output = self.backend.open(&req)?;
-        output.set_volume(self.output_volume());
+        })?;
         output.set_paused(self.paused);
-        let info = output.info();
-        self.emit(AudioEvent::OutputChanged(info.clone()));
+        self.emit(AudioEvent::OutputChanged(output.info.clone()));
         self.pipeline = Some(Pipeline {
             output,
-            info,
-            chain,
             rate,
             layout,
-            out_channels,
-            written: 0,
-            preroll,
-            scope: Scope::new(rate, &output_layout),
+            scope,
             segments: VecDeque::new(),
-            pending_out: Vec::new(),
-            finish_requested: false,
             finished: false,
         });
         Ok(())
@@ -1219,8 +1230,9 @@ impl Core {
         let conv = Converter::new(info.rate, info.layout, rate, layout.channels())?;
         m.conv = Some(conv);
         m.gain = TrackGain::new(rate as f32);
+        let params = self.params(&self.settings.eq);
         m.gain
-            .set_media(info.track.gain, m.desc.listening_context, &self.params());
+            .set_media(info.track.gain, m.desc.listening_context, &params);
         m.attached = true;
         Ok(())
     }
@@ -1248,17 +1260,15 @@ impl Core {
         self.current = Some(cur);
         result?;
         if let Some(p) = self.pipeline.as_mut() {
-            p.output.clear(entry);
+            p.restart(entry);
             p.output.set_paused(self.paused);
         }
-        self.apply_volume();
         let track = track.expect("ready");
-        let id = track.id.clone();
         self.announce(u64::MAX);
         self.shown = Some((instance, track.clone()));
         self.position_due = true;
         self.emit(AudioEvent::TrackLoaded { instance, track });
-        self.resolve_eq(Some(&id));
+        self.show_eq();
         Ok(())
     }
 
@@ -1269,23 +1279,33 @@ impl Core {
             return Ok(());
         };
         let (rate, layout) = (p.rate, p.layout);
-        let pos = self.position_secs();
+        let position = self.position_secs();
         if gone {
             self.pipeline = None;
         }
-        match self.open_pipeline(rate, layout) {
-            Ok(()) => {
-                self.output_reopens += 1;
-                self.reopen = None;
-                self.resync_after_reopen(pos);
-                Ok(())
-            }
-            Err(e) => {
-                let attempts = self.reopen.map_or(0, |r| r.1) + 1;
-                self.reopen = Some((Instant::now() + REOPEN_RETRY, attempts, pos));
-                Err(e)
-            }
+        self.try_reopen(Reopen {
+            due: Instant::now(),
+            attempts: 0,
+            rate,
+            layout,
+            position,
+        })
+    }
+
+    fn try_reopen(&mut self, reopen: Reopen) -> Result<(), PlayerError> {
+        let opened = self.open_pipeline(reopen.rate, reopen.layout);
+        if opened.is_ok() {
+            self.output_reopens += 1;
+            self.reopen = None;
+            self.resync_after_reopen(reopen.position);
+        } else {
+            self.reopen = Some(Reopen {
+                due: Instant::now() + REOPEN_RETRY,
+                attempts: reopen.attempts + 1,
+                ..reopen
+            });
         }
+        opened
     }
 
     /// After a new output replaced a lost one: what was queued in the
@@ -1307,7 +1327,7 @@ impl Core {
         // The end was queued in the old output: it is reached again.
         self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
-            p.output.clear(Entry::MidTrack);
+            p.restart(Entry::MidTrack);
         }
         let Some(cur) = self.current.as_mut() else {
             return;
@@ -1482,33 +1502,14 @@ impl Core {
     }
 
     fn check_output(&mut self) {
-        if let Some((at, attempts, pos)) = self.reopen
-            && Instant::now() >= at
+        if let Some(reopen) = self.reopen
+            && Instant::now() >= reopen.due
             && self.pipeline.is_none()
+            && let Err(e) = self.try_reopen(reopen)
+            && reopen.attempts >= REOPEN_ATTEMPTS
         {
-            let fmt = self
-                .current
-                .as_ref()
-                .and_then(|c| c.info.as_ref())
-                .map(|i| self.pipeline_format(i));
-            if let Some((rate, layout)) = fmt {
-                match self.open_pipeline(rate, layout) {
-                    Ok(()) => {
-                        self.output_reopens += 1;
-                        self.reopen = None;
-                        self.resync_after_reopen(pos);
-                    }
-                    Err(e) if attempts >= REOPEN_ATTEMPTS => {
-                        self.reopen = None;
-                        self.fail_current(e.with_recoverable(true), None);
-                    }
-                    Err(_) => {
-                        self.reopen = Some((Instant::now() + REOPEN_RETRY, attempts + 1, pos))
-                    }
-                }
-            } else {
-                self.reopen = None;
-            }
+            self.reopen = None;
+            self.fail_current(e.with_recoverable(true), None);
         }
         let fault = self.pipeline.as_mut().and_then(|p| p.output.take_fault());
         if let Some(f) = fault {
@@ -1528,7 +1529,7 @@ impl Core {
 
     fn position_secs(&mut self) -> f64 {
         let fallback = match self.reopen {
-            Some((_, _, at)) => at,
+            Some(reopen) => reopen.position,
             None => self.current.as_ref().map_or(0.0, |c| c.carry_secs),
         };
         let shown = self.shown.as_ref().map(|s| s.0);
@@ -1553,34 +1554,20 @@ impl Core {
             let Some(p) = self.pipeline.as_mut() else {
                 return;
             };
-            if !p.flush() {
-                return;
-            }
-            if p.finish_requested {
-                if !p.finished {
-                    p.output.finish();
-                    p.finished = true;
-                }
-                return;
-            }
-            if !p.output.wants_data() {
+            if p.finished || !p.output.ring.wants_data() {
                 return;
             }
             match self.next_chunk() {
-                Some((chunk, secs, instance)) => {
+                Some((chunk, segment)) => {
                     if self.state == PlayerState::Buffering {
                         self.set_state(PlayerState::Playing);
                         self.emit(AudioEvent::Playing);
                     }
-                    self.write_chunk(chunk, secs, instance);
+                    self.write_chunk(&chunk, segment);
                 }
                 None => {
                     let starving = self.current.as_ref().is_some_and(|c| !c.worker_ended);
-                    if starving
-                        && let Some(p) = self.pipeline.as_ref()
-                        && (p.output.buffered_frames() as f64) < BUFFERING_SECS * f64::from(p.rate)
-                        && self.state == PlayerState::Playing
-                    {
+                    if starving && self.is_running_dry() && self.state == PlayerState::Playing {
                         self.set_state(PlayerState::Buffering);
                         self.emit(AudioEvent::Buffering);
                     }
@@ -1588,6 +1575,13 @@ impl Core {
                 }
             }
         }
+    }
+
+    fn is_running_dry(&self) -> bool {
+        self.pipeline.as_ref().is_some_and(|p| {
+            let buffered = p.output.ring.buffered_frames() as f64;
+            buffered < BUFFERING_SECS * f64::from(p.rate)
+        })
     }
 
     /// Fill a media's carry from its queue; false when it has nothing.
@@ -1600,15 +1594,14 @@ impl Core {
         true
     }
 
-    /// Next chunk to process: the current media's carry, mixed with the
+    /// Next chunk to write: the current media's carry, mixed with the
     /// incoming media inside the crossfade window. Per-media gains are
     /// applied before mixing.
-    fn next_chunk(&mut self) -> Option<(Vec<f32>, f64, PlaybackInstance)> {
+    fn next_chunk(&mut self) -> Option<(Vec<f32>, Segment)> {
         let max = self.cfg.decode_queue_blocks;
-        let (rate, ch) = {
-            let p = self.pipeline.as_ref()?;
-            (p.rate, usize::from(p.layout.channels()))
-        };
+        let p = self.pipeline.as_ref()?;
+        let (rate, ch) = (p.rate, usize::from(p.layout.channels()));
+        let (out_start, device_bits) = (p.output.ring.written(), p.output.info.device_bits);
         let xf_secs = f64::from(self.settings.crossfade.seconds);
         let xf_on = self.settings.crossfade.enabled
             && !self.stop_after_current
@@ -1628,7 +1621,6 @@ impl Core {
             }
         }
         let remaining = cur.duration_secs().map(|d| d - cur.carry_secs);
-        let instance = cur.instance;
         // Cut the chunk where the fade starts, so the overlap is exactly
         // the fade length rather than rounded to the decoder's blocks.
         let half_frame = 0.5 / f64::from(rate);
@@ -1642,8 +1634,18 @@ impl Core {
                 limit = Some(until);
             }
         }
-        let (mut chunk, secs) = cur.take_carry(ch, rate, limit);
+        let (mut chunk, media_secs) = cur.take_carry(ch, rate, limit);
         cur.gain.process(&mut chunk, ch);
+        let own = cur.gain.is_identity() && cur.conv.as_ref().is_some_and(Converter::is_exact);
+        let bits = cur.info.as_ref().and_then(|i| i.source_bits);
+        let whole = bits.is_some_and(|b| device_bits.is_none_or(|d| b <= d));
+        let mut segment = Segment {
+            out_start,
+            instance: cur.instance,
+            media_secs,
+            eq_of: cur.instance,
+            exact: own && whole,
+        };
 
         let fade = match remaining {
             Some(r) if xf_on && limit.is_none() && r > 0.0 && r < xf_secs + half_frame => Some((
@@ -1653,8 +1655,12 @@ impl Core {
             _ => None,
         };
         if let Some((pos0, step)) = fade {
-            let first = !self.crossfading;
+            self.crossfading = true;
+            segment.exact = false;
             let next = self.next.as_mut().expect("checked");
+            if pos0 >= 0.5 {
+                segment.eq_of = next.instance;
+            }
             while next.carry.len() < chunk.len() {
                 if !next.refill() {
                     let _ = next.poll(max);
@@ -1676,56 +1682,31 @@ impl Core {
                     *s = *s * fade_out + inc * fade_in;
                 }
             }
-            if first {
-                // The EQ follows the incoming media from the first sample
-                // it contributes; the change is ramped by the chain.
-                self.crossfading = true;
-                let id = self.next.as_ref().map(|n| n.id().clone());
-                self.resolve_eq(id.as_ref());
-            }
         }
-        Some((chunk, secs, instance))
+        Some((chunk, segment))
     }
 
-    fn write_chunk(&mut self, mut chunk: Vec<f32>, secs: f64, instance: PlaybackInstance) {
-        let untouched_src = self.current.as_ref().is_some_and(|c| {
-            c.conv.as_ref().is_some_and(Converter::is_exact)
-                && c.gain.is_identity()
-                && c.info.as_ref().is_some_and(|i| i.source_bits.is_some())
-        });
-        let src_bits = self
-            .current
-            .as_ref()
-            .and_then(|c| c.info.as_ref())
-            .and_then(|i| i.source_bits);
-        let crossfading = self.crossfading;
+    fn write_chunk(&mut self, chunk: &[f32], segment: Segment) {
         let Some(p) = self.pipeline.as_mut() else {
             return;
         };
-        let dropped = p.process(&mut chunk);
-        let untouched = untouched_src
-            && !crossfading
-            && p.chain.is_bypassed()
-            && src_bits.is_some_and(|b| p.info.device_bits.is_none_or(|d| b <= d));
-        self.untouched = untouched;
-        p.output.set_exact(untouched);
-        let lat = (p.chain.latency_frames() - dropped) as f64 / f64::from(p.rate);
-        p.segments.push_back(Segment {
-            out_start: p.written,
-            instance,
-            media_secs: secs - lat,
-        });
-        p.queue(&chunk);
+        let last = p.segments.back().map(|s| (s.eq_of, s.exact));
+        let differs = last != Some((segment.eq_of, segment.exact));
+        p.segments.push_back(segment);
+        // Before the samples it is about.
+        if differs {
+            self.send_plan();
+        }
+        if let Some(p) = self.pipeline.as_mut() {
+            p.write(chunk);
+        }
     }
 
-    /// Ask the chain for its lookahead tail and the output to flush.
+    /// Nothing more comes: have the output play what it has.
     fn request_finish(&mut self, action: EndAction) {
         if let Some(p) = self.pipeline.as_mut() {
-            let in_ch = usize::from(p.layout.channels());
-            let mut tail = vec![0.0; p.chain.latency_frames() * in_ch];
-            p.process(&mut tail);
-            p.queue(&tail);
-            p.finish_requested = true;
+            p.output.ring.finish();
+            p.finished = true;
         }
         self.end_action = Some(action);
     }
@@ -1734,7 +1715,7 @@ impl Core {
         // Finishing: wait for the output to play everything out.
         if let Some(action) = self.end_action {
             let drained = match self.pipeline.as_mut() {
-                Some(p) => p.finished && p.pending_out.is_empty() && p.output.is_drained(),
+                Some(p) => p.output.ring.is_drained(),
                 None => true,
             };
             if !drained {
@@ -1801,14 +1782,10 @@ impl Core {
             Some((true, true, false)) => self.switch_to_next(),
             // Prepared but needs another output format.
             Some((true, false, false)) => self.request_finish(EndAction::StartNext),
-            // Still preparing (network): wait, keeping the limiter tail
-            // in place so the join stays gapless if it arrives in time.
+            // Still preparing (network): wait. The join stays gapless if it
+            // arrives in time.
             Some((false, _, false)) => {
-                if self.state == PlayerState::Playing
-                    && self.pipeline.as_ref().is_some_and(|p| {
-                        (p.output.buffered_frames() as f64) < BUFFERING_SECS * f64::from(p.rate)
-                    })
-                {
+                if self.state == PlayerState::Playing && self.is_running_dry() {
                     self.set_state(PlayerState::Buffering);
                     self.emit(AudioEvent::Buffering);
                 }
@@ -1831,17 +1808,13 @@ impl Core {
         let next = self.next.take().expect("next");
         let instance = next.instance;
         let track = next.info.as_ref().map(|i| i.track.clone()).expect("ready");
-        let id = track.id.clone();
         let at = self
             .pipeline
             .as_ref()
-            .map_or(0, |p| p.written + p.chain.latency_frames() as u64);
+            .map_or(0, |p| p.output.ring.written());
         self.leaving.extend(self.current.replace(next));
         self.next_desc = None;
         self.next_failed = false;
-        if !self.crossfading {
-            self.resolve_eq(Some(&id));
-        }
         self.crossfading = false;
         self.pending_loaded.push_back((at, instance, track));
         self.dirty = true;
@@ -1889,6 +1862,9 @@ impl Core {
         let _ = p.audible();
         p.scope.trim(out);
         self.announce(out);
+        if self.eq_heard().is_some() {
+            self.show_eq();
+        }
     }
 
     /// Announce the media whose first frame is among the `out` first ones
@@ -1943,10 +1919,15 @@ impl Core {
         if self.sh.watched.swap(false, Ordering::Relaxed) {
             self.watched_until = Some(now + WATCHED_FOR);
         }
+        // The sound as the settings make it, at full volume.
+        let params = DspParams {
+            volume: 1.0,
+            ..self.params(&self.eq_active)
+        };
         let heard = match (self.state, self.pipeline.as_mut()) {
             (PlayerState::Paused, _) => return,
             (PlayerState::Playing, Some(p)) => Some(p),
-            (PlayerState::Buffering, Some(p)) if p.output.buffered_frames() > 0 => Some(p),
+            (PlayerState::Buffering, Some(p)) if p.output.ring.buffered_frames() > 0 => Some(p),
             _ => None,
         };
         match heard {
@@ -1955,7 +1936,7 @@ impl Core {
                 if watched && now.duration_since(self.last_visuals) >= VISUALS_EVERY {
                     self.last_visuals = now;
                     let out = p.audible_out();
-                    self.sh.visuals.store(Arc::new(p.scope.look(out)));
+                    self.sh.visuals.store(Arc::new(p.scope.look(out, &params)));
                     self.visuals_shown = true;
                 }
             }
@@ -2009,21 +1990,29 @@ impl Core {
         self.seq += 1;
         let position = self.position_secs();
         let shown = self.shown.clone();
-        let cur = self.current.as_ref();
+        // The one being heard.
+        let cur = self.leaving.front().or(self.current.as_ref());
         let info = cur.and_then(|c| c.info.as_ref());
         let decoded = cur.map_or(0.0, |c| match c.seeking {
             Some(_) => c.carry_secs,
             None => c.decoded_secs,
         });
         let p = self.pipeline.as_ref();
-        let chain = p.map(|p| p.chain.active()).unwrap_or_default();
-        let mut processing = PipelineStatus {
-            chain,
+        let conv = cur.and_then(|c| c.conv.as_ref());
+        let done = p.map(|p| p.output.ring.treatment()).unwrap_or_default();
+        let chain = p.map(|p| ActiveProcessing {
+            replaygain_db: cur.map_or(0.0, |c| c.gain.applied_db()),
+            limiter_engaged: done.limited,
+            fold_down_from: conv.and_then(|c| Some(c.folded()?.label())),
+            bypassed: done.bypassed,
+            ..ActiveProcessing::of(&self.params(&self.eq_active), p.layout.channels())
+        });
+        let processing = PipelineStatus {
+            chain: chain.unwrap_or_default(),
             crossfading: self.crossfading,
-            resampling: cur.is_some_and(|c| c.conv.as_ref().is_some_and(|c| c.resampling())),
-            untouched_to_output: self.untouched,
+            resampling: conv.is_some_and(Converter::resampling),
+            untouched_to_output: done.exact,
         };
-        processing.chain.replaygain_db = cur.map_or(0.0, |c| c.gain.applied_db());
         let next = if let Some(n) = self.next.as_ref() {
             Some(NextStatus {
                 media_id: n.id().clone(),
@@ -2077,7 +2066,7 @@ impl Core {
                 codec: i.track.codec.clone(),
                 bits: i.source_bits,
             }),
-            output: p.map(|p| p.info.clone()),
+            output: p.map(|p| p.output.info.clone()),
             processing,
             eq: EqStatus {
                 enabled: self.settings.eq_enabled,

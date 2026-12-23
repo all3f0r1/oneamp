@@ -29,9 +29,8 @@ use crate::equalizer::{EQ_MAX_DB, EqBands, Equalizer};
 use channels::{ChannelLayout, MAX_CHANNELS, StereoDownmix};
 use stages::{Balance, GainRamp, Limiter, Loudness, mono_downmix};
 
-/// Highest master volume: 1.5 = 150 % (+3.5 dB). The part above 1.0 is
-/// applied ahead of the limiter, so loud masters are limited rather
-/// than clipped.
+/// Highest master volume: 1.5 = 150 % (+3.5 dB). It is applied ahead of the
+/// limiter, so loud masters are limited rather than clipped.
 pub const MAX_VOLUME: f32 = 1.5;
 
 /// Which ReplayGain figure (if any) is applied.
@@ -270,6 +269,26 @@ pub struct ActiveProcessing {
     pub bypassed: bool,
 }
 
+impl ActiveProcessing {
+    /// What `params` do to a sound of `channels`.
+    pub(crate) fn of(params: &DspParams, channels: u16) -> Self {
+        let stereo = channels == 2;
+        let flat = params.eq_gains_db.iter().all(|db| *db == 0.0);
+        Self {
+            eq: channels <= 2 && params.eq_enabled && !flat,
+            loudness_db: if channels <= 2 && params.loudness {
+                Loudness::comp_db_for_volume(params.loudness_volume)
+            } else {
+                0.0
+            },
+            mono: stereo && params.mono,
+            balance: if stereo { params.balance } else { 0.0 },
+            gain_db: 20.0 * Chain::gain(params).max(1e-9).log10(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Errors from configuring a processor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DspError {
@@ -364,10 +383,6 @@ impl Chain {
         }
     }
 
-    fn stereo_stages(&self) -> bool {
-        self.output_channels() <= 2
-    }
-
     /// Change rate or layout. Allocates; not for the real-time thread.
     /// Filter state is cleared.
     pub fn configure(&mut self, sample_rate: u32, layout: ChannelLayout) -> Result<(), DspError> {
@@ -397,15 +412,28 @@ impl Chain {
         self.apply(&params.sanitized(), false);
     }
 
+    /// Apply a whole parameter set without a glide, for what follows a
+    /// silence. What the limiter still holds stays.
+    #[cfg(feature = "player")]
+    pub(crate) fn jump_to(&mut self, params: &DspParams) {
+        self.apply(&params.sanitized(), true);
+        self.eq.reset();
+        self.loudness.reset();
+    }
+
+    /// Preamp and volume together.
+    fn gain(p: &DspParams) -> f32 {
+        if p.preamp_db.abs() < 1e-3 {
+            p.volume
+        } else {
+            10_f32.powf(p.preamp_db / 20.0) * p.volume
+        }
+    }
+
     fn apply(&mut self, p: &DspParams, snap: bool) {
         self.eq.set(p.eq_enabled, p.eq_bands, &p.eq_gains_db);
         self.loudness.configure(p.loudness, p.loudness_volume);
-        let gain = 10_f32.powf(p.preamp_db / 20.0) * p.volume;
-        let gain = if p.preamp_db.abs() < 1e-3 && p.volume == 1.0 {
-            1.0
-        } else {
-            gain
-        };
+        let gain = Self::gain(p);
         if snap {
             self.gain.snap(gain);
             self.balance.snap(p.balance);
@@ -448,26 +476,17 @@ impl Chain {
             && !self.limiter.engaged
     }
 
+    /// The limiter attenuated something in the last block.
+    pub fn is_limiting(&self) -> bool {
+        self.limiter.engaged
+    }
+
     pub fn active(&self) -> ActiveProcessing {
-        let stereo = self.stereo_stages();
         ActiveProcessing {
-            eq: stereo && !self.eq.is_transparent(),
-            loudness_db: if stereo && self.loudness.is_enabled() {
-                Loudness::comp_db_for_volume(self.params.loudness_volume)
-            } else {
-                0.0
-            },
-            mono: stereo && self.params.mono && self.output_channels() == 2,
-            balance: if self.output_channels() == 2 {
-                self.params.balance
-            } else {
-                0.0
-            },
-            gain_db: 20.0 * self.gain.target().max(1e-9).log10(),
-            replaygain_db: 0.0,
-            limiter_engaged: self.limiter.engaged,
+            limiter_engaged: self.is_limiting(),
             fold_down_from: self.fold.map(|_| self.layout.label()),
             bypassed: self.is_bypassed(),
+            ..ActiveProcessing::of(&self.params, self.output_channels())
         }
     }
 

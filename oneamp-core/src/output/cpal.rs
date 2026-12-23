@@ -1,8 +1,7 @@
 //! Audio output straight on cpal.
 //!
-//! Engine thread → [`OutputStream::write`] → (optional sinc resampler
-//! and peak guard) → channel mapping → lock-free SPSC ring → cpal callback (volume,
-//! dither, quantization) → device.
+//! Engine thread → (optional resampler) → lock-free ring → cpal callback
+//! (processing chain, channel mapping, dither, quantization) → device.
 //!
 //! The stream is opened at the track's native sample rate whenever the
 //! device accepts it, in the most precise sample format it offers, so a
@@ -13,10 +12,8 @@
 //! to end. Only when the device refuses the native rate does a
 //! band-limited FFT resampler (rubato) kick in.
 
-use super::ring::{RingReader, ring};
-use super::{
-    Device, FaultSlot, OutputFault, OutputInfo, OutputRequest, OutputStream, RingOutput, report,
-};
+use super::ring::{RingReader, channel_mapping, ring};
+use super::{Device, FaultSlot, Output, OutputFault, OutputInfo, OutputRequest, report};
 use crate::error::{ErrorCategory, PlayerError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
@@ -161,7 +158,6 @@ where
 {
     let quant = quant_step(format);
     let mut rng = DitherRng::new();
-    // Grown once if a backend hands a bigger buffer than this.
     let mut scratch = vec![0.0_f32; 8192 * usize::from(config.channels.max(1))];
     let counters = reader.shared.clone();
     device
@@ -170,18 +166,17 @@ where
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let ts = info.timestamp();
                 reader.set_latency(ts.playback.duration_since(ts.callback));
-                if scratch.len() < data.len() {
-                    scratch.resize(data.len(), 0.0);
-                }
-                let buf = &mut scratch[..data.len()];
-                reader.render(buf);
-                let dither = quant.filter(|_| !reader.last_exact).map(|q| 1.0 / q);
-                for (out, &v) in data.iter_mut().zip(buf.iter()) {
-                    let v = match dither {
-                        Some(lsb) => v + rng.tpdf(lsb),
-                        None => v,
-                    };
-                    *out = to_device(v, quant);
+                for data in data.chunks_mut(scratch.len()) {
+                    let buf = &mut scratch[..data.len()];
+                    reader.render(buf);
+                    let dither = quant.filter(|_| !reader.last_exact).map(|q| 1.0 / q);
+                    for (out, &v) in data.iter_mut().zip(buf.iter()) {
+                        let v = match dither {
+                            Some(lsb) => v + rng.tpdf(lsb),
+                            None => v,
+                        };
+                        *out = to_device(v, quant);
+                    }
                 }
             },
             move |e: cpal::Error| {
@@ -209,7 +204,7 @@ where
 
 impl Device for cpal::Stream {}
 
-pub(super) fn open(req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
+pub(super) fn open(req: &OutputRequest) -> Result<Output, PlayerError> {
     let device =
         pick_device(req.device.as_deref()).ok_or_else(|| output_error("no audio output device"))?;
     let (config, format) = choose_config(&device, req.sample_rate, req.channels)?;
@@ -242,20 +237,14 @@ pub(super) fn open(req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerE
         device_rate: dev_rate,
         device_channels: dev_ch,
         sample_format: format!("{format:?}"),
-        resampled: writer.resampling(),
-        channel_mapping: writer.channel_mapping(),
+        resampled: writer.is_resampling(),
+        channel_mapping: channel_mapping(req.channels, dev_ch),
         dither: quant_step(format).is_some(),
         device_bits: (format.is_int() || format.is_uint()).then(|| format.bits_per_sample()),
         shared_mode: true,
         mixer_rate: None,
     };
-    Ok(Box::new(RingOutput {
-        writer,
-        info,
-        fault,
-        last_error: None,
-        device: stream,
-    }))
+    Ok(Output::new(writer, info, fault, stream))
 }
 
 #[cfg(test)]

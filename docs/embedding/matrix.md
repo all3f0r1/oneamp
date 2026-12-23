@@ -24,7 +24,10 @@ local HTTP server, not a real device or network.
 | multichannel fold-down / passthrough | T `surround_is_folded_…`, `dsp::channels` unit tests |
 | audible position vs consumed frames (±80 ms) | T `audible_position_tracks_what_the_device_consumed` (simulated clock) |
 | route change: reopen, resume from audible frame | T `route_change_reopens_and_resumes_from_the_audible_frame` (simulated fault) |
+| a setting is heard with the device's next block, what was decoded ahead included | T `a_setting_is_heard_at_once`; R through PipeWire: about 0.1 s |
 | EQ AUTO by media id, global curve preserved | T `eq_auto_follows_the_media_and_never_overwrites_the_global_curve` |
+| an auto preset starts with the first sample of its media | T `an_auto_preset_starts_with_the_first_sample_of_its_media` |
+| the thread of the device never allocates | T `realtime::an_output_never_allocates`, `realtime::a_processor_never_allocates` |
 | threads released (local, connect, stalled read, preparation) | T `threads::every_scenario_releases_its_threads` |
 | cpal output, real ALSA device | R `remote_playback --device "Discard all samples…"` (null device: open, callbacks, gapless remote transition, 0 underruns) |
 | cpal device loss → reopen | — (code path shared with the simulated route change; no hardware unplug test) |

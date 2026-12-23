@@ -1,6 +1,6 @@
 //! The audio devices of the machine the player runs on.
 
-use super::{OutputBackend, OutputRequest, OutputStream, cpal};
+use super::{Output, OutputBackend, OutputRequest, cpal};
 use crate::error::PlayerError;
 
 /// The desktop output. On Linux it plays through the sound server when
@@ -13,21 +13,21 @@ pub struct SystemBackend {
 }
 
 impl SystemBackend {
-    fn open_device(&mut self, req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
+    fn open_device(&mut self, req: &OutputRequest) -> Result<Output, PlayerError> {
         #[cfg(target_os = "linux")]
         if req.device.is_none()
-            && let Some(stream) = self.server.open(req)
+            && let Some(output) = self.server.open(req)
         {
-            return stream;
+            return output;
         }
         cpal::open(req)
     }
 }
 
 impl OutputBackend for SystemBackend {
-    fn open(&mut self, req: &OutputRequest) -> Result<Box<dyn OutputStream>, PlayerError> {
-        let stream = self.open_device(req)?;
-        let info = stream.info();
+    fn open(&mut self, req: &OutputRequest) -> Result<Output, PlayerError> {
+        let output = self.open_device(req)?;
+        let info = &output.info;
         eprintln!(
             "AudioOutput: {} — source {} Hz/{}ch → {} {} Hz/{}ch {}{}",
             info.device,
@@ -39,7 +39,7 @@ impl OutputBackend for SystemBackend {
             info.sample_format,
             if info.resampled { " (resampled)" } else { "" },
         );
-        Ok(stream)
+        Ok(output)
     }
 
     fn name(&self) -> &str {

@@ -3,6 +3,7 @@
 //! engine thread and published wait-free.
 
 use crate::dsp::channels::{ChannelLayout, StereoDownmix};
+use crate::dsp::{Chain, DspError, DspParams, MultichannelMode};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::collections::VecDeque;
@@ -30,6 +31,8 @@ const TRIGGER_SECS: f32 = 0.020;
 /// between them.
 const PEAK_SECS: f32 = 0.050;
 const RMS_SECS: f32 = 0.300;
+/// Sound the chain is run through before its result is worth showing.
+const SETTLE_SECS: f32 = 0.050;
 
 /// The sound being heard, measured for display.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,8 +74,8 @@ pub fn spectrum_hz(x: f32) -> f32 {
     LOWEST_HZ * (HIGHEST_HZ / LOWEST_HZ).powf(x)
 }
 
-/// A stereo copy of what the output was given, from a little before what is
-/// being heard. Frames are counted as the output counts them.
+/// The sound given to an output, from a little before what is being heard.
+/// Frames are counted as the output counts them.
 struct Heard {
     frames: VecDeque<[f32; 2]>,
     /// The one `frames` begins with.
@@ -80,6 +83,10 @@ struct Heard {
 }
 
 impl Heard {
+    fn end(&self) -> u64 {
+        self.first + self.frames.len() as u64
+    }
+
     /// `len` frames from `from` on. What isn't there is silence.
     fn span(&self, from: i64, len: usize) -> impl Iterator<Item = [f32; 2]> + '_ {
         let from = from - self.first as i64;
@@ -93,10 +100,18 @@ impl Heard {
     }
 }
 
-/// Follows what one output plays.
+/// Follows what one output plays: is given what the output is, and does to it
+/// what the output will.
 pub(crate) struct Scope {
     rate: f32,
-    mono: bool,
+    layout: ChannelLayout,
+    /// What the output was given, all channels interleaved, from this frame
+    /// on.
+    given: VecDeque<f32>,
+    given_first: u64,
+    chain: Chain,
+    /// The look-ahead of the chain still to come out of it.
+    preroll: usize,
     /// For an output of more than two channels.
     fold: Option<StereoDownmix>,
     heard: Heard,
@@ -105,55 +120,113 @@ pub(crate) struct Scope {
 
 impl Scope {
     /// `layout`: of the output.
-    pub(crate) fn new(rate: u32, layout: &ChannelLayout) -> Self {
-        let rate = rate as f32;
-        Self {
-            rate,
-            mono: layout.channels() == 1,
+    pub(crate) fn new(rate: u32, layout: &ChannelLayout) -> Result<Self, DspError> {
+        let params = DspParams {
+            multichannel: MultichannelMode::Passthrough,
+            ..DspParams::default()
+        };
+        let chain = Chain::new(rate, *layout, &params)?;
+        Ok(Self {
+            rate: rate as f32,
+            layout: *layout,
+            given: VecDeque::new(),
+            given_first: 0,
+            preroll: chain.latency_frames(),
+            chain,
             fold: (layout.channels() > 2).then(|| StereoDownmix::new(layout)),
             heard: Heard {
                 frames: VecDeque::new(),
                 first: 0,
             },
-            analyzer: Analyzer::new(rate),
-        }
+            analyzer: Analyzer::new(rate as f32),
+        })
     }
 
     fn frames(&self, secs: f32) -> usize {
         (self.rate * secs) as usize
     }
 
+    fn channels(&self) -> usize {
+        usize::from(self.layout.channels())
+    }
+
     /// The output is given `samples`, all channels interleaved.
     pub(crate) fn push(&mut self, samples: &[f32]) {
-        let frames = &mut self.heard.frames;
-        if let Some(fold) = &self.fold {
-            let mut stereo = samples.to_vec();
-            let n = fold.apply_in_place(&mut stereo);
-            frames.extend(stereo[..n].as_chunks::<2>().0);
-        } else if self.mono {
-            frames.extend(samples.iter().map(|&s| [s, s]));
-        } else {
-            frames.extend(samples.as_chunks::<2>().0);
-        }
+        self.given.extend(samples);
     }
 
     /// The output dropped what it had: it is given `frame` next.
     pub(crate) fn restart(&mut self, frame: u64) {
+        self.given.clear();
+        self.given_first = frame;
+        self.begin_at(frame);
+    }
+
+    /// Run the chain from `frame` on.
+    fn begin_at(&mut self, frame: u64) {
+        self.chain.reset();
+        self.preroll = self.chain.latency_frames();
         self.heard.frames.clear();
         self.heard.first = frame;
     }
 
     /// Forget what is over when `now` is being heard.
     pub(crate) fn trim(&mut self, now: u64) {
-        let from = now.saturating_sub(self.frames(RMS_SECS) as u64);
+        let from = now.saturating_sub(self.frames(RMS_SECS + SETTLE_SECS) as u64);
+        let ch = self.channels();
+        let over = from.saturating_sub(self.given_first);
+        let over = over.min((self.given.len() / ch) as u64);
+        self.given.drain(..over as usize * ch);
+        self.given_first += over;
         let Heard { frames, first } = &mut self.heard;
-        let over = (from.saturating_sub(*first)).min(frames.len() as u64);
+        let over = from.saturating_sub(*first).min(frames.len() as u64);
         frames.drain(..over as usize);
         *first += over;
     }
 
-    /// Measure the sound at `now`.
-    pub(crate) fn look(&mut self, now: u64) -> Visuals {
+    /// Bring what was given up to the frame `to` through the chain, as far as
+    /// it is there.
+    fn follow(&mut self, now: u64, to: u64, params: &DspParams) {
+        // Nobody looked for a while.
+        let needed = now.saturating_sub(self.frames(RMS_SECS) as u64);
+        if self.heard.end() < needed {
+            let settled = needed.saturating_sub(self.frames(SETTLE_SECS) as u64);
+            self.begin_at(settled.max(self.given_first));
+        }
+        self.chain.set_params(params);
+
+        let ch = self.channels();
+        // What went in and hasn't come out is the look-ahead.
+        let inside = self.chain.latency_frames() - self.preroll;
+        let from = self.heard.end() + inside as u64;
+        let from = from.saturating_sub(self.given_first) as usize * ch;
+        let to = to + self.chain.latency_frames() as u64;
+        let to = to.saturating_sub(self.given_first) as usize * ch;
+        let to = to.min(self.given.len());
+        if from >= to {
+            return;
+        }
+        let mut sound: Vec<f32> = self.given.range(from..to).copied().collect();
+        self.chain.process(&mut sound);
+        let silence = self.preroll.min(sound.len() / ch);
+        self.preroll -= silence;
+        sound.drain(..silence * ch);
+        if let Some(fold) = &self.fold {
+            let n = fold.apply_in_place(&mut sound);
+            sound.truncate(n);
+        }
+        let frames = &mut self.heard.frames;
+        if ch == 1 {
+            frames.extend(sound.iter().map(|&s| [s, s]));
+        } else {
+            frames.extend(sound.as_chunks::<2>().0);
+        }
+    }
+
+    /// Measure the sound at `now`, to which `params` are applied.
+    pub(crate) fn look(&mut self, now: u64, params: &DspParams) -> Visuals {
+        let ahead = (self.analyzer.window.len() / 2) as u64;
+        self.follow(now, now + ahead, params);
         let now = now as i64;
         let mut peak = [0.0_f32; 2];
         let recent = self.frames(PEAK_SECS);
@@ -277,7 +350,12 @@ mod tests {
     use super::*;
 
     fn stereo(rate: u32) -> Scope {
-        Scope::new(rate, &ChannelLayout::STEREO)
+        Scope::new(rate, &ChannelLayout::STEREO).unwrap()
+    }
+
+    /// With nothing done to the sound.
+    fn look(scope: &mut Scope, now: u64) -> Visuals {
+        scope.look(now, &DspParams::default())
     }
 
     /// One second of `sound`, looked at in its middle.
@@ -287,7 +365,7 @@ mod tests {
             .flat_map(|n| sound(n as f32 / rate as f32))
             .collect();
         scope.push(&samples);
-        scope.look(u64::from(rate / 2))
+        look(&mut scope, u64::from(rate / 2))
     }
 
     fn sine(hz: f32, t: f32) -> f32 {
@@ -346,7 +424,8 @@ mod tests {
         scope.push(&samples);
         let mut mean = [0.0_f32; SPECTRUM_BANDS];
         for i in 0..60 {
-            for (mean, level) in mean.iter_mut().zip(scope.look(20_000 + i * 2_500).spectrum) {
+            let seen = look(&mut scope, 20_000 + i * 2_500).spectrum;
+            for (mean, level) in mean.iter_mut().zip(seen) {
                 *mean += level / 60.0;
             }
         }
@@ -369,11 +448,11 @@ mod tests {
             .flat_map(|n| [0.7 * sine(200.0, n as f32 / 48_000.0); 2])
             .collect();
         scope.push(&samples);
-        let first = scope.look(24_000).waveform;
+        let first = look(&mut scope, 24_000).waveform;
         assert_eq!(first.len(), WAVEFORM_COLUMNS);
         assert!(first[0].0.abs() < 0.05, "{:?}", first[0]);
         for now in [24_111, 24_777, 25_013] {
-            for (a, b) in scope.look(now).waveform.iter().zip(&first) {
+            for (a, b) in look(&mut scope, now).waveform.iter().zip(&first) {
                 assert!((a.0 - b.0).abs() < 0.03 && (a.1 - b.1).abs() < 0.03);
             }
         }
@@ -405,33 +484,62 @@ mod tests {
         let mut scope = stereo(48_000);
         scope.push(&vec![0.0; 48_000 * 2]);
         scope.push(&vec![0.5; 48_000 * 2]);
-        assert_eq!(scope.look(47_000).peak, [0.0; 2]);
-        assert_eq!(scope.look(48_500).peak, [0.5; 2]);
+        assert_eq!(look(&mut scope, 47_000).peak, [0.0; 2]);
+        assert_eq!(look(&mut scope, 48_500).peak, [0.5; 2]);
         // Nothing needed goes, nor does the count.
-        let before = scope.look(60_000);
+        let before = look(&mut scope, 60_000);
         scope.trim(60_000);
-        assert_eq!(scope.look(60_000), before);
-        assert!(scope.heard.frames.len() < 96_000 - 45_000);
+        assert_eq!(look(&mut scope, 60_000), before);
+        assert!(scope.given.len() < 2 * (96_000 - 42_000));
+        assert!(scope.heard.frames.len() < 24_000);
         // Past the end, and past what was dropped: silence.
-        assert_eq!(scope.look(200_000), Visuals::silence());
+        assert_eq!(look(&mut scope, 200_000), Visuals::silence());
         scope.restart(70_000);
         scope.push(&vec![0.25; 48_000 * 2]);
-        assert_eq!(scope.look(65_000), Visuals::silence());
-        assert_eq!(scope.look(80_000).peak, [0.25; 2]);
+        assert_eq!(look(&mut scope, 65_000), Visuals::silence());
+        assert_eq!(look(&mut scope, 80_000).peak, [0.25; 2]);
+    }
+
+    #[test]
+    fn what_is_done_to_the_sound_shows() {
+        let mut scope = stereo(48_000);
+        let samples: Vec<f32> = (0..96_000)
+            .flat_map(|n| [0.5 * sine(1000.0, n as f32 / 48_000.0); 2])
+            .collect();
+        scope.push(&samples);
+        let level = |seen: &Visuals| seen.spectrum[band(1000.0)];
+        let plain = look(&mut scope, 24_000);
+        let params = DspParams {
+            preamp_db: -6.0,
+            balance: 1.0,
+            ..DspParams::default()
+        };
+        // The left goes silent.
+        let after = scope.look(48_000, &params);
+        assert!((level(&plain) - level(&after) - 9.0).abs() < 0.1);
+        assert_eq!(after.peak[0], 0.0);
+        assert!((after.peak[1] - 0.25).abs() < 0.01, "{:?}", after.peak);
+        // Whether somebody looked all the time or not.
+        let mut later = stereo(48_000);
+        later.push(&samples);
+        let late = later.look(72_000, &params);
+        let steady = scope.look(72_000, &params);
+        assert!((level(&late) - level(&steady)).abs() < 0.01);
+        assert!((late.rms[1] - steady.rms[1]).abs() < 1e-3);
     }
 
     #[test]
     fn every_channel_of_a_wide_output_is_seen() {
         let layout = ChannelLayout::default_for(6).unwrap();
-        let mut scope = Scope::new(48_000, &layout);
+        let mut scope = Scope::new(48_000, &layout).unwrap();
         let samples: Vec<f32> = (0..48_000)
             .flat_map(|n| [0.0, 0.0, 0.0, 0.0, sine(1000.0, n as f32 / 48_000.0), 0.0])
             .collect();
         scope.push(&samples);
-        let got = scope.look(24_000);
+        let got = look(&mut scope, 24_000);
         assert!(got.peak[0] > 0.1 && got.peak[1] == 0.0, "{:?}", got.peak);
-        let mut mono = Scope::new(48_000, &ChannelLayout::MONO);
+        let mut mono = Scope::new(48_000, &ChannelLayout::MONO).unwrap();
         mono.push(&vec![0.5; 48_000]);
-        assert_eq!(mono.look(24_000).peak, [0.5; 2]);
+        assert_eq!(look(&mut mono, 24_000).peak, [0.5; 2]);
     }
 }
