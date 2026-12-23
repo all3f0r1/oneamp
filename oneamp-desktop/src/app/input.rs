@@ -181,13 +181,9 @@ impl OneAmpApp {
                 self.push_toast(msg, std::time::Duration::from_millis(1800));
                 self.mark_dirty();
             }
-            MainWindowAction::OpenEqualizerAtBand(band) => {
-                // Pop the EQ open if it was closed, then flash the
-                // band so the user sees which one was picked. The
-                // flash auto-clears in the EQ window's paint pass
-                // after ~1.5 s.
+            MainWindowAction::OpenEqualizerAt(hz) => {
                 self.windows.set_equalizer_visible(true);
-                self.windows.flash_eq_band(band);
+                self.windows.flash_eq_band(hz);
                 self.mark_dirty();
             }
             MainWindowAction::OpenSavePresetDialog => {
@@ -507,30 +503,18 @@ impl OneAmpApp {
                 }
             }
             C::EqBand { band, up } => {
-                if let Some(g) = self.state.equalizer.gains.get(band).copied() {
-                    let step = if up { 1.0 } else { -1.0 };
-                    let g = (g + step).clamp(-oneamp_core::EQ_MAX_DB, oneamp_core::EQ_MAX_DB);
-                    let old = self.state.equalizer.gains.clone();
-                    let mut new = old.clone();
-                    new[band] = g;
-                    if let Some(p) =
-                        oneamp_core::follow_preamp_db(self.state.equalizer.preamp_db, &old, &new)
-                    {
-                        self.audio.send_command(AudioCommand::SetEqualizerPreamp(
-                            p.clamp(-oneamp_core::EQ_MAX_DB, oneamp_core::EQ_MAX_DB),
-                        ));
-                    }
-                    self.audio
-                        .send_command(AudioCommand::SetEqualizerBand(band, g));
-                    self.windows.set_equalizer_current_preset(None);
-                }
+                let curve = self.state.equalizer.curve;
+                let step = if up { 1.0 } else { -1.0 };
+                let curve = curve.with_band(band, curve.gains_db[band] + step);
+                self.audio
+                    .send_command(AudioCommand::SetEqualizerCurve(curve));
+                self.windows.set_equalizer_current_preset(None);
             }
             C::EqPreamp { up } => {
-                let step = if up { 1.0 } else { -1.0 };
-                let db = (self.state.equalizer.preamp_db + step)
-                    .clamp(-oneamp_core::EQ_MAX_DB, oneamp_core::EQ_MAX_DB);
+                let mut curve = self.state.equalizer.curve;
+                curve.preamp_db += if up { 1.0 } else { -1.0 };
                 self.audio
-                    .send_command(AudioCommand::SetEqualizerPreamp(db));
+                    .send_command(AudioCommand::SetEqualizerCurve(curve.sanitized()));
             }
             C::EqToggle => {
                 self.audio.send_command(AudioCommand::SetEqualizerEnabled(

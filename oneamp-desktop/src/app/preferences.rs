@@ -6,6 +6,7 @@
 use super::{OneAmpApp, keymap};
 use crate::windows::MainWindowAction as A;
 use eframe::egui;
+use oneamp_core::EqBands;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum PrefsTab {
@@ -25,6 +26,7 @@ impl OneAmpApp {
         let mut rename: Option<(String, String)> = None;
         let mut delete: Option<String> = None;
         let mut new_profile = self.config.key_profile;
+        let mut sliders = self.config.equalizer.sliders;
         let devices = self.refresh_output_devices().to_vec();
 
         ctx.show_viewport_immediate(
@@ -144,6 +146,18 @@ impl OneAmpApp {
                             }
                         }
                         PrefsTab::Equalizer => {
+                            ui.strong("Frequencies of the sliders");
+                            ui.radio_value(
+                                &mut sliders,
+                                EqBands::Winamp,
+                                "Winamp's, from 60 Hz to 16 kHz, as printed on the skins",
+                            );
+                            ui.radio_value(
+                                &mut sliders,
+                                EqBands::Iso,
+                                "Octaves (ISO), from 31.5 Hz to 16 kHz",
+                            );
+                            ui.add_space(8.0);
                             let mut auto = self.config.equalizer.auto;
                             if ui
                                 .checkbox(&mut auto, "AUTO: load each track's auto-load preset")
@@ -159,7 +173,6 @@ impl OneAmpApp {
                             ui.strong("Your presets");
                             let names: Vec<String> = self
                                 .preset_manager
-                                .custom_presets()
                                 .iter()
                                 .map(|p| p.name.clone())
                                 .collect();
@@ -243,11 +256,14 @@ impl OneAmpApp {
             self.keymap = keymap::bindings(new_profile);
             self.mark_dirty();
         }
+        if sliders != self.config.equalizer.sliders {
+            self.set_eq_sliders(sliders);
+        }
         if let Some((old, new)) = rename {
             self.rename_user_preset(&old, new.trim());
         }
         if let Some(name) = delete {
-            self.preset_manager.remove_preset(&name);
+            self.preset_manager.remove(&name);
             self.save_preset_store();
         }
         for a in actions {
@@ -259,18 +275,16 @@ impl OneAmpApp {
         if new.is_empty() || new == old {
             return;
         }
-        if self.preset_manager.preset_exists(new)
-            || oneamp_core::BuiltinPresets::get_by_name(new).is_some()
-        {
+        if self.preset_manager.contains(new) {
             self.push_toast(
                 format!("\"{new}\" already exists"),
                 std::time::Duration::from_millis(2000),
             );
             return;
         }
-        if let Some(mut p) = self.preset_manager.remove_preset(old) {
+        if let Some(mut p) = self.preset_manager.remove(old) {
             p.name = new.to_string();
-            let _ = self.preset_manager.add_preset(p);
+            self.preset_manager.add(p);
             self.save_preset_store();
         }
     }

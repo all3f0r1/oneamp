@@ -4,7 +4,7 @@ mod paint;
 use super::renderer::WszRenderer;
 use egui::{Context, Pos2, Rect, Vec2};
 use oneamp_core::wsz::skin::WszSkin;
-use oneamp_core::{AudioEngine, AudioEvent};
+use oneamp_core::{AudioEngine, AudioEvent, EqCurve};
 use std::sync::Arc;
 
 /// Visual + audio range for the equalizer sliders, in decibels: ±12 dB,
@@ -82,10 +82,7 @@ impl SkinRect {
 
 pub struct EqualizerWindow {
     pub(super) renderer: WszRenderer,
-    /// Per-band gain in dB, indexed 0..10 (low → high frequency)
-    pub(super) eq_bands: [f32; 10],
-    /// Pre-amp gain in dB.
-    pub(super) preamp: f32,
+    pub(super) curve: EqCurve,
     pub(super) enabled: bool,
     pub(super) auto: bool,
     /// Index of the band currently being dragged (10 = preamp).
@@ -121,7 +118,7 @@ pub struct EqualizerWindow {
     /// at boot and refreshed in place whenever the user adds one via
     /// "Save as preset…". Rendered in the PRESETS dropdown after the
     /// built-ins so muscle memory for stock presets stays intact.
-    pub(super) user_presets: Vec<oneamp_core::equalizer_presets::EqualizerPreset>,
+    pub(super) user_presets: Vec<oneamp_core::EqualizerPreset>,
     /// Action picked in the PRESETS dropdown or on a button that the
     /// app must carry out. The next `show()` returns and clears it.
     pub(super) pending_action: Option<EqualizerAction>,
@@ -153,9 +150,9 @@ pub(super) enum PresetRow<'a> {
     SaveAutoPreset,
     RemoveAutoPreset,
     /// Built-in preset row (Rock, Pop, Jazz, …).
-    Builtin(&'a oneamp_core::equalizer_presets::EqualizerPreset),
+    Builtin(&'a oneamp_core::EqualizerPreset),
     /// User-defined preset (saved earlier via "Save as preset…").
-    User(&'a oneamp_core::equalizer_presets::EqualizerPreset),
+    User(&'a oneamp_core::EqualizerPreset),
 }
 
 impl EqualizerWindow {
@@ -169,26 +166,10 @@ impl EqualizerWindow {
         self.renderer.set_skin(skin);
     }
 
-    pub fn new(
-        skin: Arc<WszSkin>,
-        scale: f32,
-        gains: &[f32],
-        preamp_db: f32,
-        enabled: bool,
-    ) -> Self {
-        let mut eq_bands = [0.0; 10];
-        for (i, slot) in eq_bands.iter_mut().enumerate() {
-            *slot = gains
-                .get(i)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-        }
-
+    pub fn new(skin: Arc<WszSkin>, scale: f32, curve: EqCurve, enabled: bool) -> Self {
         Self {
             renderer: WszRenderer::new(skin, scale),
-            eq_bands,
-            preamp: preamp_db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB),
+            curve,
             enabled,
             auto: false,
             dragging: None,
@@ -209,23 +190,16 @@ impl EqualizerWindow {
     /// the PRESETS dropdown can render them after the built-ins. Called
     /// by the app at boot (when the JSON store loads) and after every
     /// successful "Save as preset…" submission.
-    pub fn set_user_presets(
-        &mut self,
-        presets: Vec<oneamp_core::equalizer_presets::EqualizerPreset>,
-    ) {
+    pub fn set_user_presets(&mut self, presets: Vec<oneamp_core::EqualizerPreset>) {
         self.user_presets = presets;
     }
 
-    /// Trigger a temporary highlight on `band` for ~1.5 s. Used by the
-    /// app when the user Shift+clicks a frequency on the main-window
-    /// spectrum visualiser — surfacing which band the engine actually
-    /// considers nearest. Re-calling resets the timer.
-    pub fn flash_band(&mut self, band: usize) {
-        if band >= 10 {
-            return;
-        }
+    /// Trigger a temporary highlight on the band closest to `hz` for
+    /// ~1.5 s. Used by the app when the user Shift+clicks a frequency on
+    /// the main-window spectrum visualiser. Re-calling resets the timer.
+    pub fn flash_band(&mut self, hz: f32) {
         self.flash_band_state = Some((
-            band,
+            self.curve.bands.nearest(hz),
             std::time::Instant::now() + std::time::Duration::from_millis(1500),
         ));
     }
@@ -256,19 +230,9 @@ impl EqualizerWindow {
     /// Apply audio events to the window so it reflects the engine's state.
     pub fn update(&mut self, events: &[AudioEvent]) {
         for event in events {
-            match event {
-                AudioEvent::EqualizerPreampUpdated(db) => {
-                    self.preamp = db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-                }
-                AudioEvent::EqualizerUpdated(enabled, gains) => {
-                    self.enabled = *enabled;
-                    for (i, slot) in self.eq_bands.iter_mut().enumerate() {
-                        if let Some(g) = gains.get(i).copied() {
-                            *slot = g.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-                        }
-                    }
-                }
-                _ => {}
+            if let AudioEvent::EqualizerUpdated { enabled, curve } = event {
+                self.enabled = *enabled;
+                self.curve = *curve;
             }
         }
     }
@@ -375,9 +339,9 @@ impl EqualizerWindow {
     /// Slider value (preamp at index 0, then 10 bands).
     pub(super) fn value_for(&self, slider_idx: usize) -> f32 {
         if slider_idx == 0 {
-            self.preamp
+            self.curve.preamp_db
         } else {
-            self.eq_bands[slider_idx - 1]
+            self.curve.gains_db[slider_idx - 1]
         }
     }
 }

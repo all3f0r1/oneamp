@@ -13,8 +13,7 @@ fn replaceable(e: &AudioEvent) -> bool {
         AudioEvent::Position { .. }
             | AudioEvent::VolumeUpdated(..)
             | AudioEvent::BalanceUpdated(..)
-            | AudioEvent::EqualizerUpdated(..)
-            | AudioEvent::EqualizerPreampUpdated(..)
+            | AudioEvent::EqualizerUpdated { .. }
             | AudioEvent::StreamReconnecting { .. }
     )
 }

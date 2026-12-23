@@ -778,14 +778,13 @@ fn a_fade_out_ends_in_a_pause_and_leaves_the_volume_alone() {
 
 #[test]
 fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
-    use oneamp_core::{EqCurve, MediaId};
+    use oneamp_core::{EqBands, EqCurve, MediaId};
     let (a, _) = wav_file("eqa.wav", 24, 48000, 2, 24000);
     let (b, _) = wav_file("eqb.wav", 25, 48000, 2, 24000);
     let mut rig = Rig::new(EngineConfig::default(), Pace::RealTime(2.0));
-    let global = EqCurve::from_slice(&[1.0; 10], -1.0);
-    let preset = EqCurve::from_slice(&[6.0; 10], -4.0);
-    rig.send(AudioCommand::SetEqualizerBands(global.gains_db.to_vec()));
-    rig.send(AudioCommand::SetEqualizerPreamp(global.preamp_db));
+    let global = EqCurve::new(EqBands::Iso, [1.0; 10]);
+    let preset = EqCurve::new(EqBands::Winamp, [6.0; 10]);
+    rig.send(AudioCommand::SetEqualizerCurve(global));
     rig.send(AudioCommand::SetEqAutoPreset(
         MediaId::from_path(&a),
         Some(preset),
@@ -811,10 +810,9 @@ fn eq_auto_follows_the_media_and_never_overwrites_the_global_curve() {
         paused: false,
     });
     rig.wait_for(T, |e| matches!(e, AudioEvent::EqAutoApplied(Some(_))));
-    rig.send(AudioCommand::SetEqualizerBand(0, 2.0));
+    let edited = preset.with_band(0, 2.0);
+    rig.send(AudioCommand::SetEqualizerCurve(edited));
     rig.wait_for(T, |e| matches!(e, AudioEvent::EqAutoApplied(None)));
-    let mut edited = preset;
-    edited.gains_db[0] = 2.0;
     let snap = rig.engine.snapshot();
     assert_eq!(snap.eq.global, edited);
     assert_eq!(snap.eq.auto_for, None);

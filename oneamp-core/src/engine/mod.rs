@@ -133,10 +133,7 @@ pub enum AudioCommand {
     /// At the end of the current media: stop instead of moving on.
     SetStopAfterCurrent(bool),
     SetEqualizerEnabled(bool),
-    SetEqualizerBand(usize, f32),
-    SetEqualizerBands(Vec<f32>),
-    ResetEqualizer,
-    SetEqualizerPreamp(f32),
+    SetEqualizerCurve(EqCurve),
     /// Enable/disable and length in seconds (0.5..=30).
     SetCrossfade(bool, f32),
     SetReplayGainMode(ReplayGainMode),
@@ -336,10 +333,11 @@ pub enum AudioEvent {
         media_id: MediaId,
         error: PlayerError,
     },
-    /// EQ enabled + the gains playing now (merged).
-    EqualizerUpdated(bool, Vec<f32>),
-    /// Preamp playing now (merged).
-    EqualizerPreampUpdated(f32),
+    /// EQ on or off, and the curve playing now (merged).
+    EqualizerUpdated {
+        enabled: bool,
+        curve: EqCurve,
+    },
     /// An auto preset started (`Some`) or stopped (`None`) applying.
     EqAutoApplied(Option<MediaId>),
     /// (volume, muted) (merged).

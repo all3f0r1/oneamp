@@ -71,11 +71,8 @@ pub mod wsz;
 
 pub use atomic_write::write_atomic;
 pub use dsp::{ListeningContext, MAX_VOLUME, MediaGain, ReplayGainMode};
-pub use equalizer::{EQ_MAX_DB, Equalizer};
-pub use equalizer_presets::{
-    BuiltinPresets, EQ_FREQUENCIES, EqualizerPreset, PresetManager, follow_preamp_db,
-    preamp_db_for_gains,
-};
+pub use equalizer::{EQ_MAX_DB, EqBands, Equalizer};
+pub use equalizer_presets::{EqualizerPreset, PresetManager};
 pub use error::{ErrorCategory, PlayerError};
 #[cfg(feature = "desktop")]
 pub use playlist::{Playlist, PlaylistEntry, Problem, SortOrder};

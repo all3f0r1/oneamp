@@ -99,8 +99,7 @@ impl WszWindowCoordinator {
         skin: WszSkin,
         scale: f32,
         custom_chrome: bool,
-        eq_gains: &[f32],
-        eq_preamp_db: f32,
+        eq_curve: oneamp_core::EqCurve,
         eq_enabled: bool,
     ) -> Self {
         let skin = Arc::new(skin);
@@ -108,7 +107,7 @@ impl WszWindowCoordinator {
         Self {
             main_window: WszMainWindow::new(skin.clone(), scale, custom_chrome),
             playlist_window: PlaylistWindow::new(skin.clone(), scale),
-            equalizer_window: EqualizerWindow::new(skin, scale, eq_gains, eq_preamp_db, eq_enabled),
+            equalizer_window: EqualizerWindow::new(skin, scale, eq_curve, eq_enabled),
             scale,
             show_playlist: false,
             show_equalizer: false,
@@ -814,8 +813,8 @@ impl WszWindowCoordinator {
     /// the spectrum visualiser. The paint code reads
     /// `flash_band` and renders a glow around that slider for ~1.5 s.
     /// Idempotent — calling it again resets the timer.
-    pub fn flash_eq_band(&mut self, band: usize) {
-        self.equalizer_window.flash_band(band);
+    pub fn flash_eq_band(&mut self, hz: f32) {
+        self.equalizer_window.flash_band(hz);
     }
 
     /// Borrow the main window so the app can poke at its visualiser mode
@@ -992,7 +991,7 @@ mod tests {
         use crate::wsz_ui::main_window::VisualizerMode::Oscilloscope;
         let skin = WszSkin::synthetic_default();
         let mut w =
-            WszWindowCoordinator::with_initial(skin.clone(), 1.0, false, &[3.0; 10], -1.5, true);
+            WszWindowCoordinator::with_initial(skin.clone(), 1.0, false, Default::default(), true);
         w.set_equalizer_current_preset(Some("Mine".into()));
         w.main_window.set_visualizer_mode(Oscilloscope);
         w.set_playlist_height(290);
@@ -1010,7 +1009,7 @@ mod tests {
     fn the_mini_mode_hides_the_windows_below_until_it_is_left() {
         let ctx = egui::Context::default();
         let skin = WszSkin::synthetic_default();
-        let mut w = WszWindowCoordinator::with_initial(skin, 2.0, true, &[0.0; 10], 0.0, true);
+        let mut w = WszWindowCoordinator::with_initial(skin, 2.0, true, Default::default(), true);
         w.set_equalizer_visible(true);
         w.set_playlist_visible(true);
         assert_eq!(w.target_viewport_size(), Vec2::new(550.0, 928.0));
@@ -1038,7 +1037,7 @@ mod tests {
     fn windows_attached_below_follow_the_edge_of_the_mini_mode() {
         let ctx = egui::Context::default();
         let skin = WszSkin::synthetic_default();
-        let mut w = WszWindowCoordinator::with_initial(skin, 1.0, true, &[0.0; 10], 0.0, true);
+        let mut w = WszWindowCoordinator::with_initial(skin, 1.0, true, Default::default(), true);
         w.set_detached(true);
         w.set_equalizer_visible(true);
         w.set_playlist_visible(true);

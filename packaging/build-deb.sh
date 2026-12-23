@@ -105,9 +105,8 @@ Description: $DESCRIPTION
   - Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF,
     also in M4A, Ogg, Matroska / WebM and CAF
   - Native pixel-perfect rendering of Winamp 2.x .wsz skins, hot-swappable
-  - 10-band RBJ-biquad equalizer (ISO 266 octave centres, +/-20 dB,
-    constant-Q with coefficient ramping, .eqf preset import/export)
-  - Per-preset auto-preamp so heavy presets don't clip the brickwall limiter
+  - 10-band equalizer that plays the curve its sliders show, with presets,
+    Winamp's .eqf files and a preamp that follows so that nothing clips
   - Internet-radio + podcast streaming over HTTP/HTTPS (Ctrl+L),
     live ICY now-playing metadata bridged to the playlist row
   - Built-in tag editor on the playlist right-click menu (ID3v1/v2,

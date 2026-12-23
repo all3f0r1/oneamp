@@ -100,12 +100,9 @@ pub enum MainWindowAction {
     /// `RESUME_MIN_DURATION_SECS` and seeks back to it the next time
     /// the file loads. Persisted via `AppConfig::resume_long_files`.
     ToggleResumeLongFiles,
-    /// Shift+click on the spectrum visualiser opens the EQ window
-    /// pre-focused on the band whose centre frequency is closest to
-    /// the clicked x position. The band is in `0..10` (EQ_FREQUENCIES
-    /// order: 31.5 Hz → 16 kHz). The window's `flash_band` paints a
-    /// brief glow on that band so the user sees which one was picked.
-    OpenEqualizerAtBand(usize),
+    /// Shift+click on the spectrum: open the equalizer and show the band
+    /// closest to that frequency.
+    OpenEqualizerAt(f32),
     /// User clicked "Save as preset…" in the EQ window's PRESETS
     /// dropdown. The app opens the `PresetNameDialog`; on accept it
     /// pushes the new preset into `PresetManager` and refreshes the

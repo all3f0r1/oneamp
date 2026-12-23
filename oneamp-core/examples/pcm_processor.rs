@@ -8,14 +8,17 @@
 use oneamp_core::dsp::{
     DspParams, ListeningContext, MediaGain, Processor, ProcessorConfig, ReplayGainMode,
 };
-use oneamp_core::settings::{AudioSettings, EqCurve};
+use oneamp_core::{AudioSettings, EqBands, EqCurve};
 
 fn main() {
     // The app's stored settings document (versioned JSON), turned into
     // chain parameters.
     let settings = AudioSettings {
         eq_enabled: true,
-        eq: EqCurve::from_slice(&[4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0], -3.0),
+        eq: EqCurve::new(
+            EqBands::Iso,
+            [4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+        ),
         replaygain: ReplayGainMode::Auto,
         ..Default::default()
     };

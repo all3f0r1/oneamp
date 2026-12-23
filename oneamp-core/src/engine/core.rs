@@ -590,11 +590,10 @@ impl Core {
     }
 
     fn echo_eq(&self) {
-        self.emit(AudioEvent::EqualizerUpdated(
-            self.settings.eq_enabled,
-            self.eq_active.gains_db.to_vec(),
-        ));
-        self.emit(AudioEvent::EqualizerPreampUpdated(self.eq_active.preamp_db));
+        self.emit(AudioEvent::EqualizerUpdated {
+            enabled: self.settings.eq_enabled,
+            curve: self.eq_active,
+        });
     }
 
     /// Pick the curve for `id`: its auto preset when AUTO is on, else
@@ -618,18 +617,17 @@ impl Core {
         }
     }
 
-    /// A hand edit: while an auto preset plays, the edited curve becomes
-    /// the global one (the contract of EQ AUTO).
-    fn edit_eq(&mut self, edit: impl FnOnce(&mut EqCurve)) {
-        let mut curve = self.eq_active;
-        edit(&mut curve);
-        curve = curve.sanitized();
+    /// The curve set by hand. While an auto preset plays, it takes its
+    /// place (the contract of EQ AUTO).
+    fn set_eq(&mut self, curve: EqCurve) {
+        let curve = curve.sanitized();
         self.settings.eq = curve;
         self.eq_active = curve;
         if self.eq_auto_for.take().is_some() {
             self.emit(AudioEvent::EqAutoApplied(None));
         }
         self.apply_params();
+        self.echo_eq();
     }
 
     // ---------------------------------------------------------------
@@ -701,37 +699,7 @@ impl Core {
                 self.apply_params();
                 self.echo_eq();
             }
-            SetEqualizerBand(i, db) => {
-                if i < 10 {
-                    self.edit_eq(|c| c.gains_db[i] = db);
-                }
-                self.emit(AudioEvent::EqualizerUpdated(
-                    self.settings.eq_enabled,
-                    self.eq_active.gains_db.to_vec(),
-                ));
-            }
-            SetEqualizerBands(gains) => {
-                self.edit_eq(|c| {
-                    for (d, s) in c.gains_db.iter_mut().zip(&gains) {
-                        *d = *s;
-                    }
-                });
-                self.emit(AudioEvent::EqualizerUpdated(
-                    self.settings.eq_enabled,
-                    self.eq_active.gains_db.to_vec(),
-                ));
-            }
-            ResetEqualizer => {
-                self.edit_eq(|c| c.gains_db = [0.0; 10]);
-                self.emit(AudioEvent::EqualizerUpdated(
-                    self.settings.eq_enabled,
-                    self.eq_active.gains_db.to_vec(),
-                ));
-            }
-            SetEqualizerPreamp(db) => {
-                self.edit_eq(|c| c.preamp_db = db);
-                self.emit(AudioEvent::EqualizerPreampUpdated(self.eq_active.preamp_db));
-            }
+            SetEqualizerCurve(curve) => self.set_eq(curve),
             SetCrossfade(on, secs) => {
                 self.settings.crossfade.enabled = on;
                 self.settings.crossfade.seconds = if secs.is_finite() {

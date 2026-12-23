@@ -5,7 +5,7 @@ use super::{
 };
 use egui::{Pos2, Rect};
 use oneamp_core::eqf;
-use oneamp_core::{AudioCommand, AudioEngine};
+use oneamp_core::{AudioCommand, AudioEngine, EqualizerPreset};
 
 impl EqualizerWindow {
     /// Refresh the visual press state of the EQ/AUTO/PRESETS overlays.
@@ -186,36 +186,19 @@ impl EqualizerWindow {
         audio_engine: Option<&AudioEngine>,
     ) {
         if slider_idx == 0 {
-            self.preamp = gain.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-            if let Some(engine) = audio_engine {
-                let _ = engine.send_command(AudioCommand::SetEqualizerPreamp(self.preamp));
-            }
+            self.curve.preamp_db = gain.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
         } else {
-            let band = slider_idx - 1;
-            let old_bands = self.eq_bands;
-            self.eq_bands[band] = gain.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-            // An automatic preamp (flat curve, built-in preset) tracks
-            // the boosts so the limiter isn't left doing the EQ's job;
-            // a hand-set preamp stays put.
-            if let Some(p) = oneamp_core::follow_preamp_db(self.preamp, &old_bands, &self.eq_bands)
-            {
-                let p = p.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-                if p != self.preamp {
-                    self.preamp = p;
-                    if let Some(engine) = audio_engine {
-                        let _ = engine.send_command(AudioCommand::SetEqualizerPreamp(p));
-                    }
-                }
-            }
-            // Manual band drag invalidates the "current preset" mark
-            // — the curve no longer matches a known preset, so the
-            // dropdown shouldn't claim it does. Preamp drags don't
-            // clear the mark: preamp is an independent baseline.
+            self.curve = self.curve.with_band(slider_idx - 1, gain);
+            // The curve no longer is that of the preset. The preamp only
+            // plays it louder or softer.
             self.current_preset_name = None;
-            if let Some(engine) = audio_engine {
-                let _ =
-                    engine.send_command(AudioCommand::SetEqualizerBand(band, self.eq_bands[band]));
-            }
+        }
+        self.send_curve(audio_engine);
+    }
+
+    pub(super) fn send_curve(&self, audio_engine: Option<&AudioEngine>) {
+        if let Some(engine) = audio_engine {
+            let _ = engine.send_command(AudioCommand::SetEqualizerCurve(self.curve));
         }
     }
 
@@ -234,35 +217,27 @@ impl EqualizerWindow {
             return;
         };
         let mut reader = std::io::BufReader::new(file);
-        let preset = match eqf::read_eqf(&mut reader) {
-            Ok(p) => p,
+        let preset = match eqf::read(&mut reader) {
+            Ok(presets) => presets.into_iter().next(),
             Err(e) => {
                 eprintln!("Failed to load .eqf {}: {}", path.display(), e);
-                return;
+                None
             }
         };
-
-        for (slot, &g) in self.eq_bands.iter_mut().zip(preset.bands.iter()) {
-            *slot = g.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-        }
-        self.preamp = preset.preamp_db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+        let Some(preset) = preset else {
+            return;
+        };
+        self.curve = preset.curve.on(self.curve.bands);
         // A user-loaded .eqf isn't one of our built-in presets, but
         // we still want the dropdown to display *something* — use
         // the .eqf's embedded preset name (or the filename stem when
         // the file doesn't carry one).
-        let display_name = if preset.name.trim().is_empty() {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
+        self.current_preset_name = if preset.name.trim().is_empty() {
+            path.file_stem().map(|s| s.to_string_lossy().into_owned())
         } else {
-            Some(preset.name.clone())
+            Some(preset.name)
         };
-        self.current_preset_name = display_name;
-
-        if let Some(engine) = audio_engine {
-            let _ = engine.send_command(AudioCommand::SetEqualizerBands(self.eq_bands.to_vec()));
-            let _ = engine.send_command(AudioCommand::SetEqualizerPreamp(self.preamp));
-        }
+        self.send_curve(audio_engine);
     }
 
     /// File-dialog → write `.eqf` with the current bands + preamp under a
@@ -276,7 +251,7 @@ impl EqualizerWindow {
         else {
             return;
         };
-        let preset = eqf::EqfPreset {
+        let preset = EqualizerPreset {
             // The preset name slot is metadata Winamp surfaces in its own
             // EQ browser. Using the file stem keeps the in-archive name
             // matching the on-disk filename without forcing the user to
@@ -286,11 +261,10 @@ impl EqualizerWindow {
                 .and_then(|s| s.to_str())
                 .unwrap_or("OneAmp")
                 .to_string(),
-            preamp_db: self.preamp,
-            bands: self.eq_bands,
+            curve: self.curve,
         };
         let mut bytes = Vec::new();
-        let saved = eqf::write_eqf(&mut bytes, &preset)
+        let saved = eqf::write(&mut bytes, &preset)
             .and_then(|()| oneamp_core::write_atomic(&path, &bytes).map_err(Into::into));
         if let Err(e) = saved {
             crate::dialog_util::show_error(&format!("Failed to save preset: {e}"));

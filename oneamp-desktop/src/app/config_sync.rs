@@ -34,12 +34,6 @@ impl OneAmpApp {
     /// slightly stale settings, not a corrupt file (the atomic rename in
     /// `save` rules out a half-written config).
     pub(super) fn flush_config(&mut self) {
-        // Pull the EQ window's current_preset (the source of truth —
-        // it gets set when the user clicks a preset row, cleared on
-        // manual band drag) back into state before flushing.
-        self.state.equalizer.current_preset =
-            self.windows.equalizer_current_preset().map(String::from);
-
         self.config = self.live_config();
 
         match self.config.save() {
@@ -70,13 +64,11 @@ impl OneAmpApp {
     /// saved without being drift-checked (or the reverse). Anything not
     /// set here (crossfade, ReplayGain, …) keeps whatever the previous
     /// load produced.
-    fn live_config(&mut self) -> crate::config::AppConfig {
+    pub(super) fn live_config(&mut self) -> crate::config::AppConfig {
         let mut c = self.config.clone();
         c.equalizer.enabled = self.state.equalizer.enabled;
         // The global curve, not an auto-loaded preset that's playing.
-        let (gains, preamp_db) = self.global_eq();
-        c.equalizer.gains = gains;
-        c.equalizer.preamp_db = preamp_db;
+        c.equalizer.curve = self.global_eq();
         // The EQ window owns the preset name: set on a preset click,
         // cleared on a manual band drag.
         c.equalizer.current_preset = self.windows.equalizer_current_preset().map(String::from);

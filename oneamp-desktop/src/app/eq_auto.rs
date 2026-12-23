@@ -7,22 +7,29 @@
 //! only persists the presets and forwards changes.
 
 use super::OneAmpApp;
-use crate::config::AutoEqPreset;
-use oneamp_core::{AudioCommand, MediaId};
+use oneamp_core::{AudioCommand, EqBands, EqCurve, MediaId};
 
 impl OneAmpApp {
     /// The curve to persist: the global one, even while an auto-load
     /// preset is playing.
-    pub(super) fn global_eq(&self) -> (Vec<f32>, f32) {
+    pub(super) fn global_eq(&self) -> EqCurve {
         match self.audio.snapshot() {
-            Some(snap) if snap.eq.auto_for.is_some() => {
-                (snap.eq.global.gains_db.to_vec(), snap.eq.global.preamp_db)
-            }
-            _ => (
-                self.state.equalizer.gains.clone(),
-                self.state.equalizer.preamp_db,
-            ),
+            Some(snap) if snap.eq.auto_for.is_some() => snap.eq.global,
+            _ => self.state.equalizer.curve,
         }
+    }
+
+    /// Give the sliders other frequencies. Every curve moves with them, to
+    /// sound as before.
+    pub(super) fn set_eq_sliders(&mut self, bands: EqBands) {
+        self.config = self.live_config();
+        self.config.equalizer.sliders = bands;
+        self.config.equalizer.curve = self.config.equalizer.on_sliders();
+        self.audio
+            .send_command(AudioCommand::ApplySettings(Box::new(
+                self.config.audio_settings(),
+            )));
+        self.mark_dirty();
     }
 
     pub(super) fn toggle_eq_auto(&mut self) {
@@ -37,13 +44,10 @@ impl OneAmpApp {
             self.push_toast("Play a track first", std::time::Duration::from_millis(1800));
             return;
         };
-        let preset = AutoEqPreset {
-            gains: self.state.equalizer.gains.clone(),
-            preamp_db: self.state.equalizer.preamp_db,
-        };
+        let preset = self.state.equalizer.curve;
         self.audio.send_command(AudioCommand::SetEqAutoPreset(
             MediaId::from_path(&path),
-            Some(preset.curve()),
+            Some(preset),
         ));
         self.config
             .equalizer

@@ -261,6 +261,15 @@ JSON (`to_json` / `from_json`: unknown fields ignored, missing fields
 defaulted, newer versions refused, values sanitized). `ApplySettings`
 applies it atomically. The host chooses where it lives and how it syncs.
 
+An `EqCurve` is ten gains, the frequencies they are for (`bands`: `iso`,
+31.5 Hz to 16 kHz in octaves and the default, or `winamp`, the ones of its
+skins) and a preamp. The response passes through the gains: they are what
+an equalizer screen should show, not parameters of filters. `EqCurve::new`
+picks the preamp that keeps the curve from playing anything louder than
+the media; `with_band` moves one slider and lets that preamp follow; `on`
+puts the curve on other bands. With the equalizer off, its preamp is off
+too.
+
 `EqAutoSettings` maps media ids to curves. A preset plays while its media
 plays and never becomes the global curve; a hand edit while it plays
 makes the edited curve global.

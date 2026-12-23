@@ -3,7 +3,7 @@
 //! module only defines it, migrates it and validates it.
 
 use crate::dsp::{DspParams, MultichannelMode, ReplayGainMode};
-use crate::equalizer::EQ_MAX_DB;
+use crate::equalizer::{EQ_MAX_DB, EqBands, Equalizer};
 use std::collections::BTreeMap;
 
 /// Repeat mode. Only `One` is applied by the engine itself (the media
@@ -18,49 +18,80 @@ pub enum RepeatMode {
     All,
 }
 
-/// A 10-band curve plus its preamp.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Where the sliders of the equalizer are.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct EqCurve {
+    pub bands: EqBands,
+    /// One gain per band, ±[`EQ_MAX_DB`].
+    #[serde(alias = "gains")]
     pub gains_db: [f32; 10],
     pub preamp_db: f32,
 }
 
-impl Default for EqCurve {
-    fn default() -> Self {
-        Self {
-            gains_db: [0.0; 10],
+impl EqCurve {
+    /// With the preamp that keeps it from raising anything.
+    pub fn new(bands: EqBands, gains_db: [f32; 10]) -> Self {
+        let mut curve = Self {
+            bands,
+            gains_db,
             preamp_db: 0.0,
         }
+        .sanitized();
+        curve.preamp_db = curve.safe_preamp_db();
+        curve
     }
-}
 
-impl EqCurve {
     pub fn sanitized(mut self) -> Self {
-        for g in &mut self.gains_db {
-            *g = if g.is_finite() {
-                g.clamp(-EQ_MAX_DB, EQ_MAX_DB)
+        for db in self.gains_db.iter_mut().chain([&mut self.preamp_db]) {
+            *db = if db.is_finite() {
+                db.clamp(-EQ_MAX_DB, EQ_MAX_DB)
             } else {
                 0.0
             };
         }
-        self.preamp_db = if self.preamp_db.is_finite() {
-            self.preamp_db.clamp(-EQ_MAX_DB, EQ_MAX_DB)
-        } else {
-            0.0
-        };
         self
     }
 
-    /// Curve from a gain list of any length (missing bands are flat).
-    pub fn from_slice(gains: &[f32], preamp_db: f32) -> Self {
-        let mut c = Self {
-            preamp_db,
-            ..Default::default()
-        };
-        for (d, s) in c.gains_db.iter_mut().zip(gains) {
-            *d = *s;
+    /// The preamp at which the curve plays no frequency louder than it is in
+    /// the media: 0 dB, or as much under it as the curve goes above.
+    pub fn safe_preamp_db(&self) -> f32 {
+        let mut eq = Equalizer::new(48_000.0, self.bands);
+        eq.set(true, self.bands, &self.gains_db);
+        0.0 - eq.peak_db().min(EQ_MAX_DB)
+    }
+
+    /// `change` the bands. A preamp that is the safe one follows them, so
+    /// that the limiter isn't left to deal with a boost; one that was set by
+    /// hand stays.
+    fn change(mut self, change: impl FnOnce(&mut Self)) -> Self {
+        let follows = (self.preamp_db - self.safe_preamp_db()).abs() < 0.05;
+        change(&mut self);
+        let mut curve = self.sanitized();
+        if follows {
+            curve.preamp_db = curve.safe_preamp_db();
         }
-        c.sanitized()
+        curve
+    }
+
+    /// With one slider moved.
+    pub fn with_band(self, band: usize, db: f32) -> Self {
+        self.change(|c| {
+            if let Some(gain) = c.gains_db.get_mut(band) {
+                *gain = db;
+            }
+        })
+    }
+
+    /// The same curve, on the sliders of other bands.
+    pub fn on(self, bands: EqBands) -> Self {
+        if bands == self.bands {
+            return self;
+        }
+        self.change(|c| {
+            c.gains_db = c.bands.convert(&c.gains_db, bands);
+            c.bands = bands;
+        })
     }
 }
 
@@ -219,8 +250,14 @@ impl AudioSettings {
         let audible = if self.muted { 0.0 } else { self.volume };
         DspParams {
             eq_enabled: self.eq_enabled,
+            eq_bands: curve.bands,
             eq_gains_db: curve.gains_db,
-            preamp_db: curve.preamp_db,
+            // It belongs to the equalizer, and goes off with it.
+            preamp_db: if self.eq_enabled {
+                curve.preamp_db
+            } else {
+                0.0
+            },
             replaygain: self.replaygain,
             replaygain_prevent_clipping: self.replaygain_prevent_clipping,
             volume: if self.muted {
@@ -261,7 +298,7 @@ mod tests {
         s.eq_auto.enabled = true;
         s.eq_auto
             .presets
-            .insert("item-1".into(), EqCurve::from_slice(&[1.0; 10], -2.0));
+            .insert("item-1".into(), EqCurve::new(EqBands::Winamp, [1.0; 10]));
         let back = AudioSettings::from_json(&s.to_json()).unwrap();
         assert_eq!(back, s);
 
@@ -287,7 +324,7 @@ mod tests {
     fn eq_auto_resolves_only_when_enabled() {
         let mut a = EqAutoSettings::default();
         a.presets
-            .insert("x".into(), EqCurve::from_slice(&[3.0], 0.0));
+            .insert("x".into(), EqCurve::default().with_band(0, 3.0));
         assert_eq!(a.resolve("x"), None);
         a.enabled = true;
         assert_eq!(a.resolve("x").unwrap().gains_db[0], 3.0);

@@ -20,7 +20,7 @@ use skin::load_skin_from_config;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
-use oneamp_core::AudioCommand;
+use oneamp_core::{AudioCommand, EqualizerPreset};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -128,16 +128,17 @@ fn user_presets_path() -> Option<std::path::PathBuf> {
         .and_then(|p| p.parent().map(|d| d.join("eq_presets.json")))
 }
 
-/// Load the user's `PresetManager` from disk, falling back to an empty
-/// one when the file doesn't exist yet or is malformed. Best-effort —
-/// a corrupt JSON shouldn't block the app from launching; the user
-/// just loses any presets they'd saved previously, which they can
-/// re-create from the EQ dropdown.
-fn load_preset_manager_or_default() -> oneamp_core::PresetManager {
-    match user_presets_path() {
-        Some(path) => oneamp_core::PresetManager::load_or_new(path),
-        None => oneamp_core::PresetManager::new(),
-    }
+/// The presets the user saved. A file that can't be read is kept under
+/// another name: the next preset that is saved starts a new one.
+fn load_user_presets() -> oneamp_core::PresetManager {
+    let Some(path) = user_presets_path() else {
+        return Default::default();
+    };
+    oneamp_core::PresetManager::load(&path).unwrap_or_else(|e| {
+        eprintln!("{}: {e:#}", path.display());
+        let _ = std::fs::rename(&path, path.with_extension("json.broken"));
+        Default::default()
+    })
 }
 
 /// Build the filtered view of the playlist for the current frame.
@@ -567,9 +568,7 @@ impl OneAmpApp {
             },
             equalizer: crate::app::state::EqualizerState {
                 enabled: config.equalizer.enabled,
-                gains: config.equalizer.gains.clone(),
-                preamp_db: config.equalizer.preamp_db,
-                current_preset: config.equalizer.current_preset.clone(),
+                curve: config.equalizer.on_sliders(),
             },
             repeat_mode: config.playback.repeat_mode.into(),
         };
@@ -613,8 +612,7 @@ impl OneAmpApp {
             skin,
             render_scale / native_ppp,
             use_custom_chrome,
-            &config.equalizer.gains,
-            config.equalizer.preamp_db,
+            config.equalizer.on_sliders(),
             config.equalizer.enabled,
         );
         // Restore last session's docked layout. The coordinator's resize
@@ -639,9 +637,7 @@ impl OneAmpApp {
             .main_window_mut()
             .set_show_remaining(config.show_remaining);
         // Restore last session's picked preset name so the EQ
-        // dropdown remembers the selection. The gains themselves
-        // were already applied through the engine's
-        // SetEqualizerBands; this is just the name marker.
+        // dropdown remembers the selection.
         windows.set_equalizer_current_preset(config.equalizer.current_preset.clone());
 
         // Apply persisted audio state to the audio thread so playback starts
@@ -745,7 +741,7 @@ impl OneAmpApp {
             playlist_filter: String::new(),
             playlist_filter_open: false,
             playlist_filter_focus_pending: false,
-            preset_manager: load_preset_manager_or_default(),
+            preset_manager: load_user_presets(),
             preset_name_dialog: None,
             resume: crate::resume_store::default_path()
                 .map(|p| crate::resume_store::ResumeStore::load(&p))
@@ -822,26 +818,17 @@ impl OneAmpApp {
         if name.is_empty() {
             return;
         }
-        if oneamp_core::BuiltinPresets::get_by_name(&name).is_some() {
+        if EqualizerPreset::built_in().iter().any(|p| p.name == name) {
             self.push_toast(
                 format!("\"{}\" is a built-in preset — pick another name.", name),
                 std::time::Duration::from_millis(2400),
             );
             return;
         }
-        let preset = oneamp_core::EqualizerPreset {
+        self.preset_manager.add(EqualizerPreset {
             name: name.clone(),
-            gains: self.state.equalizer.gains.clone(),
-            description: None,
-            preamp_db: self.state.equalizer.preamp_db,
-        };
-        if let Err(e) = self.preset_manager.add_preset(preset) {
-            self.push_toast(
-                format!("Couldn't save preset: {}", e),
-                std::time::Duration::from_millis(2400),
-            );
-            return;
-        }
+            curve: self.state.equalizer.curve,
+        });
         self.save_preset_store();
         self.push_toast(
             format!("Saved preset \"{}\"", name),
@@ -1424,11 +1411,7 @@ impl eframe::App for OneAmpApp {
             selected_view,
             &queued_view,
             menu,
-            self.preset_manager
-                .custom_presets()
-                .into_iter()
-                .cloned()
-                .collect(),
+            self.preset_manager.iter().cloned().collect(),
             &self.config.playlist_display_format,
         );
 

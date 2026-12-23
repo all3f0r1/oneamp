@@ -21,10 +21,11 @@
 //! the gain stages and the limiter apply — EQ, loudness, balance and
 //! mono are stereo-only and [`ActiveProcessing`] reports them inactive.
 
+pub(crate) mod biquad;
 pub mod channels;
 pub mod stages;
 
-use crate::equalizer::{EQ_MAX_DB, Equalizer};
+use crate::equalizer::{EQ_MAX_DB, EqBands, Equalizer};
 use channels::{ChannelLayout, MAX_CHANNELS, StereoDownmix};
 use stages::{Balance, GainRamp, Limiter, Loudness, mono_downmix};
 
@@ -123,7 +124,8 @@ pub enum MultichannelMode {
 #[serde(default)]
 pub struct DspParams {
     pub eq_enabled: bool,
-    /// One gain per [`crate::EQ_FREQUENCIES`] band, ±[`EQ_MAX_DB`].
+    pub eq_bands: EqBands,
+    /// One gain per band of `eq_bands`, ±[`EQ_MAX_DB`].
     pub eq_gains_db: [f32; 10],
     /// Applied after the EQ, ±[`EQ_MAX_DB`].
     pub preamp_db: f32,
@@ -151,6 +153,7 @@ impl Default for DspParams {
     fn default() -> Self {
         Self {
             eq_enabled: false,
+            eq_bands: EqBands::Iso,
             eq_gains_db: [0.0; 10],
             preamp_db: 0.0,
             replaygain: ReplayGainMode::Off,
@@ -323,7 +326,7 @@ impl Chain {
             layout,
             mode: params.multichannel,
             fold: None,
-            eq: Equalizer::new(rate),
+            eq: Equalizer::new(rate, params.eq_bands),
             loudness: Loudness::new(rate),
             gain: GainRamp::new(rate),
             balance: Balance::new(rate),
@@ -332,7 +335,7 @@ impl Chain {
         };
         c.apply_layout();
         c.apply(&params, true);
-        c.eq.snap_to_targets();
+        c.eq.reset();
         Ok(c)
     }
 
@@ -395,12 +398,7 @@ impl Chain {
     }
 
     fn apply(&mut self, p: &DspParams, snap: bool) {
-        if self.eq.is_enabled() != p.eq_enabled {
-            self.eq.set_enabled(p.eq_enabled);
-        }
-        if self.eq.get_all_gains() != p.eq_gains_db {
-            self.eq.set_all_gains(&p.eq_gains_db);
-        }
+        self.eq.set(p.eq_enabled, p.eq_bands, &p.eq_gains_db);
         self.loudness.configure(p.loudness, p.loudness_volume);
         let gain = 10_f32.powf(p.preamp_db / 20.0) * p.volume;
         let gain = if p.preamp_db.abs() < 1e-3 && p.volume == 1.0 {
@@ -427,8 +425,7 @@ impl Chain {
     /// Drop all filter history and the limiter's delay line (seek, new
     /// media). Ramps jump to their targets.
     pub fn reset(&mut self) {
-        self.eq.reset_state();
-        self.eq.snap_to_targets();
+        self.eq.reset();
         self.loudness.reset();
         self.limiter.reset();
         self.gain.snap(self.gain.target());
@@ -487,10 +484,7 @@ impl Chain {
         let out = &mut buf[..n];
         let ch = usize::from(self.output_channels());
         if ch <= 2 {
-            match ch {
-                1 => self.eq.process_mono_in_place(out),
-                _ => self.eq.process_stereo_in_place(out),
-            }
+            self.eq.process(out, ch);
             self.loudness.process(out, ch);
             if self.params.mono {
                 mono_downmix(out, ch);

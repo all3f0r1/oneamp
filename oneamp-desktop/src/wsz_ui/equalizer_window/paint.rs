@@ -5,9 +5,8 @@ use super::{
     spline_color,
 };
 use egui::{Pos2, Rect, Sense, Vec2};
-use oneamp_core::equalizer_presets::BuiltinPresets;
 use oneamp_core::wsz::skin::SkinComponent;
-use oneamp_core::{AudioCommand, AudioEngine};
+use oneamp_core::{AudioEngine, EqualizerPreset};
 
 impl EqualizerWindow {
     pub(super) fn render_background(&mut self, ui: &mut egui::Ui, offset: Pos2) {
@@ -241,7 +240,7 @@ impl EqualizerWindow {
         if let Some(stripe) = stripe {
             for px in 0..SPLINE_W {
                 let t = px as f32 / (SPLINE_W - 1) as f32;
-                let gain = sample_spline(&self.eq_bands, t);
+                let gain = sample_spline(&self.curve.gains_db, t);
                 let normalized =
                     ((gain - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB)).clamp(0.0, 1.0);
                 let stripe_offset = ((1.0 - normalized) * (SPLINE_H - 1) as f32).round() as i32;
@@ -265,9 +264,10 @@ impl EqualizerWindow {
 
         // Preamp baseline: a horizontal line at the preamp's normalized
         // position — drawn whenever the preamp is non-zero.
-        if self.preamp.abs() > 0.01 {
-            let normalized = ((self.preamp - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB))
-                .clamp(0.0, 1.0);
+        let preamp_db = self.curve.preamp_db;
+        if preamp_db.abs() > 0.01 {
+            let normalized =
+                ((preamp_db - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB)).clamp(0.0, 1.0);
             let line_skin_y = SPLINE_Y + ((1.0 - normalized) * (SPLINE_H - 1) as f32) as u32;
             if let Some(line) = atlas.extract_region(0, 314, SPLINE_W, 1) {
                 let pos = self.renderer.skin_to_screen(SPLINE_X, line_skin_y, offset);
@@ -348,7 +348,7 @@ impl EqualizerWindow {
         let name = if slider == 0 {
             "Preamp".to_string()
         } else {
-            let hz = oneamp_core::EQ_FREQUENCIES[slider - 1];
+            let hz = self.curve.bands.frequencies()[slider - 1];
             if hz >= 1000.0 {
                 format!("{} kHz", hz / 1000.0)
             } else {
@@ -401,7 +401,7 @@ impl EqualizerWindow {
         // user-defined presets at the bottom. User presets render in a
         // softer cyan so they're visually distinct from the green
         // built-ins without breaking the dark skin palette.
-        let presets = BuiltinPresets::cached();
+        let presets = EqualizerPreset::built_in();
         let user_presets = self.user_presets.clone();
         let mut rows: Vec<PresetRow> = Vec::with_capacity(presets.len() + user_presets.len() + 3);
         rows.push(PresetRow::LoadEqf);
@@ -515,31 +515,11 @@ impl EqualizerWindow {
 
         if let Some(i) = click_action {
             let row = &rows[i];
-            // `apply_preset` runs the same band+preamp swap for both
-            // built-in and user-defined presets. Defined inline because
-            // it captures `audio_engine` and `self.eq_bands` /
-            // `self.preamp` / `self.current_preset_name` mutably.
-            let apply_preset =
-                |this: &mut Self, preset: &oneamp_core::equalizer_presets::EqualizerPreset| {
-                    let mut padded = [0.0; 10];
-                    for (j, slot) in padded.iter_mut().enumerate() {
-                        *slot = preset
-                            .gains
-                            .get(j)
-                            .copied()
-                            .unwrap_or(0.0)
-                            .clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-                    }
-                    this.eq_bands = padded;
-                    let new_preamp = preset.preamp_db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
-                    this.preamp = new_preamp;
-                    this.current_preset_name = Some(preset.name.clone());
-                    if let Some(engine) = audio_engine {
-                        let _ =
-                            engine.send_command(AudioCommand::SetEqualizerBands(padded.to_vec()));
-                        let _ = engine.send_command(AudioCommand::SetEqualizerPreamp(new_preamp));
-                    }
-                };
+            let apply_preset = |this: &mut Self, preset: &EqualizerPreset| {
+                this.curve = preset.curve.on(this.curve.bands);
+                this.current_preset_name = Some(preset.name.clone());
+                this.send_curve(audio_engine);
+            };
             match row {
                 PresetRow::LoadEqf => {
                     self.handle_load_eqf(audio_engine);

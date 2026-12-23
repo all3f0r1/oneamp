@@ -27,8 +27,7 @@
     <ul>
       <li>Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF, also in M4A, Ogg, Matroska / WebM and CAF</li>
       <li>Native pixel-perfect Winamp 2.x .wsz skin rendering, hot-swappable via Alt+S</li>
-      <li>10-band RBJ-biquad equalizer at ISO 266 octave centres (±20 dB, constant-Q, click-free coefficient ramping) with 16 built-in presets and .eqf import / export</li>
-      <li>Per-preset auto-preamp so heavy presets (Bass Boost, Hip-Hop, Club, Metal) never trip the brickwall limiter</li>
+      <li>10-band equalizer that plays the curve its sliders show, with 16 presets, Winamp's .eqf files and a preamp that follows so that nothing clips</li>
       <li>Internet radio and podcasts over HTTP / HTTPS (Ctrl+L or playlist → Add URL…), with live ICY now-playing metadata bridged to the playlist row and desktop notifications</li>
       <li>Built-in tag editor on the playlist right-click menu: ID3v1/v2, Vorbis Comments, MP4 atoms, RIFF, APE — preserves cover art, ReplayGain, MusicBrainz IDs on every edit</li>
       <li>Customisable playlist row template ({artist}, {title}, {album}, {tracknumber}, {year}, {duration}, {filename}) with automatic separator collapse on missing tags</li>

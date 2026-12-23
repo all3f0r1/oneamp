@@ -4,16 +4,7 @@ use crate::audio::Transport;
 use crate::wsz_ui::components::{MenuKind, TitleScroller};
 use crate::wsz_ui::cursor::HotArea;
 use egui::{PointerButton, Pos2, Rect, Ui};
-
-/// The band of the equalizer closest to what the spectrum shows at `across`
-/// of its width.
-fn nearest_eq_band(across: f32) -> usize {
-    let shown = oneamp_core::visualization::spectrum_hz(across.clamp(0.0, 1.0));
-    let away = |band: usize| (oneamp_core::EQ_FREQUENCIES[band] / shown).ln().abs();
-    (0..oneamp_core::EQ_FREQUENCIES.len())
-        .min_by(|a, b| away(*a).total_cmp(&away(*b)))
-        .unwrap_or(0)
-}
+use oneamp_core::visualization::spectrum_hz;
 
 impl WszMainWindow {
     fn to_skin(&self, at: Pos2, offset: Pos2) -> Pos2 {
@@ -228,7 +219,7 @@ impl WszMainWindow {
             Spot::Time => self.clock.show_remaining = !self.clock.show_remaining,
             Spot::Visualizer if ui.input(|i| i.modifiers.shift) => {
                 let across = (at.x - min.x) / place.width();
-                return Some(A::OpenEqualizerAtBand(nearest_eq_band(across)));
+                return Some(A::OpenEqualizerAt(spectrum_hz(across)));
             }
             Spot::Visualizer => self.visualizer_mode = self.visualizer_mode.next(),
             Spot::Mini => return Some(A::ToggleMini),
@@ -334,16 +325,5 @@ impl WszMainWindow {
     /// none, and shows no seek bar.
     pub(super) fn can_seek(&self) -> bool {
         self.play_state != PlayState::Stopped && self.clock.total > 0.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_click_on_the_spectrum_finds_the_band_under_it() {
-        let bands: Vec<usize> = (0..=9)
-            .map(|x| super::nearest_eq_band(x as f32 / 9.0))
-            .collect();
-        assert_eq!(bands, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }

@@ -277,10 +277,10 @@ pub fn event_json(e: &AudioEvent) -> Value {
         NextFailed { media_id, error } => json!({
             "type": "nextFailed", "mediaId": media_id.as_str(), "error": error_json(error),
         }),
-        EqualizerUpdated(on, gains) => {
-            json!({"type": "equalizer", "enabled": on, "gainsDb": gains})
-        }
-        EqualizerPreampUpdated(db) => json!({"type": "preamp", "db": db}),
+        EqualizerUpdated { enabled, curve } => json!({
+            "type": "equalizer", "enabled": enabled, "bands": curve.bands,
+            "gainsDb": curve.gains_db, "preampDb": curve.preamp_db,
+        }),
         EqAutoApplied(id) => json!({"type": "eqAuto", "mediaId": id.as_ref().map(|i| i.as_str())}),
         VolumeUpdated(v, muted) => json!({"type": "volume", "value": v, "muted": muted}),
         BalanceUpdated(b) => json!({"type": "balance", "value": b}),

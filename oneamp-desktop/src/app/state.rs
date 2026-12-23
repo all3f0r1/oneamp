@@ -32,30 +32,11 @@ impl Default for VolumeState {
 }
 
 /// Equalizer state
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EqualizerState {
     pub enabled: bool,
-    pub gains: Vec<f32>, // 10 bands
-    /// Master pre-amp gain in dB applied after the band processing.
-    /// Persisted via `EqualizerConfig::preamp_db`.
-    pub preamp_db: f32,
-    /// Name of the last preset the user applied. `None` when the EQ
-    /// has been edited manually since the last preset pick (or has
-    /// never had one applied). Persisted via
-    /// `EqualizerConfig::current_preset` so the dropdown remembers
-    /// the selection across sessions.
-    pub current_preset: Option<String>,
-}
-
-impl Default for EqualizerState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            gains: vec![0.0; 10],
-            preamp_db: 0.0,
-            current_preset: None,
-        }
-    }
+    /// Where the sliders are.
+    pub curve: oneamp_core::EqCurve,
 }
 
 /// Centralized application state
@@ -125,12 +106,8 @@ impl AppState {
             oneamp_core::AudioEvent::BalanceUpdated(balance) => {
                 self.volume.balance = balance;
             }
-            oneamp_core::AudioEvent::EqualizerUpdated(enabled, gains) => {
-                self.equalizer.enabled = enabled;
-                self.equalizer.gains = gains;
-            }
-            oneamp_core::AudioEvent::EqualizerPreampUpdated(db) => {
-                self.equalizer.preamp_db = db;
+            oneamp_core::AudioEvent::EqualizerUpdated { enabled, curve } => {
+                self.equalizer = EqualizerState { enabled, curve };
             }
             oneamp_core::AudioEvent::RepeatModeUpdated(mode) => {
                 self.repeat_mode = mode;
