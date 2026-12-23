@@ -11,6 +11,8 @@ resolver = "3"
 [workspace.package]
 version = "1.4.2"
 edition = "2024"
+# What the Flatpak is built with: the last one of Freedesktop 24.08.
+rust-version = "1.89"
 authors = ["all3f0r1"]
 license = "MIT OR Apache-2.0"
 

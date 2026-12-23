@@ -125,6 +125,40 @@ jobs:
           PKG_CONFIG_PATH: /usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig
         run: cargo test --doc --all --verbose
 
+  # The Flatpak and the RPM are built with the Rust of their distribution, older
+  # than the one of the other jobs. `rust-version` in Cargo.toml is the oldest.
+  oldest-rust:
+    name: Oldest Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          RUST="$(awk -F'"' '/^rust-version/{print $2; exit}' Cargo.toml)"
+          rustup toolchain install "$RUST" --profile minimal
+          rustup default "$RUST"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libayatana-appindicator3-dev
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check
+        run: cargo check --locked --workspace
+
   # The embeddable surfaces: feature subsets of oneamp-core, the
   # WebAssembly processor (built for wasm32 and run in Node through the
   # AudioWorklet glue), and the Kotlin/JNI bridge (cross-compiled for

@@ -39,7 +39,9 @@ fn to_place(db: f32) -> u8 {
 pub fn write(w: &mut impl Write, preset: &EqualizerPreset) -> Result<()> {
     let mut bytes = [0; PRESET_LEN];
     // A zero has to follow the name.
-    let name = &preset.name[..preset.name.floor_char_boundary(NAME_LEN - 1)];
+    let mut ends = (0..NAME_LEN).rev();
+    let end = ends.find(|&at| preset.name.is_char_boundary(at));
+    let name = &preset.name[..end.unwrap_or(0)];
     bytes[..name.len()].copy_from_slice(name.as_bytes());
     let curve = preset.curve.on(EqBands::Winamp);
     let sliders = curve.gains_db.iter().chain([&curve.preamp_db]);
