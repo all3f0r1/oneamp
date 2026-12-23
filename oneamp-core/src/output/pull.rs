@@ -187,10 +187,14 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..3 {
+                // At least once: it may start after the last block.
                 s.spawn(|| {
-                    while !done.load(Ordering::Relaxed) {
+                    loop {
                         assert_eq!(handle.format(), Some((48_000, 1)));
                         handle.set_latency(Duration::from_secs(20));
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                 });
             }
