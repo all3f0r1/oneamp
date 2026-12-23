@@ -19,19 +19,18 @@ description: |
       16 presets, Winamp's `.eqf` files and a preamp that follows so
       that nothing clips.
     * Internet radio + podcasts over HTTP / HTTPS (Ctrl+L), with
-      live ICY now-playing metadata bridged to the playlist row.
+      the song a station is playing shown in the playlist.
     * Built-in tag editor on the playlist right-click menu
       (ID3v1/v2, Vorbis Comments, MP4 atoms, RIFF, APE) — preserves
       cover art, ReplayGain, MusicBrainz IDs.
     * Customisable playlist row template: `{artist}`, `{title}`,
       `{album}`, `{tracknumber}`, `{year}`, `{duration}`,
       `{filename}` — separators collapse on missing tags.
-    * Gapless transitions, equal-power crossfade, ReplayGain track
-      gain, Fletcher-Munson loudness compensation, constant-power
-      stereo balance, pre-buffer brickwall limiter (-1 dBFS).
-    * Spectrum analyzer (2048-point Hann FFT, dB-correct),
-      oscilloscope (zero-crossing trigger, min/max decimation),
-      peak / RMS meter visualizers.
+    * Gapless transitions, equal-power crossfade, ReplayGain by track
+      or album, loudness compensation at low volume, look-ahead
+      limiter.
+    * Spectrum analyzer, oscilloscope and level meter, in time with
+      the sound that leaves the speakers.
     * M3U / PLS playlist load / save, drag-and-drop ingest of files
       and folders (recursive walk).
     * Track-change notifications, MPRIS2 media-bus integration,

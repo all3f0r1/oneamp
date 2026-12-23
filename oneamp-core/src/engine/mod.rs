@@ -408,7 +408,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// The desktop engine: cpal output, default configuration.
+    /// The desktop engine: the output of the system, default configuration.
     #[cfg(feature = "system-output")]
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self::with_backend(

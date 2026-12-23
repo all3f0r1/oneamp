@@ -26,15 +26,15 @@
     <p>What's in the box:</p>
     <ul>
       <li>Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF, also in M4A, Ogg, Matroska / WebM and CAF</li>
+      <li>Bit-perfect at the track's own sample rate while the controls are at neutral, with a look-ahead limiter for what gets too loud</li>
       <li>Native pixel-perfect Winamp 2.x .wsz skin rendering, hot-swappable via Alt+S</li>
       <li>10-band equalizer that plays the curve its sliders show, with 16 presets, Winamp's .eqf files and a preamp that follows so that nothing clips</li>
-      <li>Internet radio and podcasts over HTTP / HTTPS (Ctrl+L or playlist → Add URL…), with live ICY now-playing metadata bridged to the playlist row and desktop notifications</li>
+      <li>Internet radio and podcasts over HTTP / HTTPS (Ctrl+L or playlist → Add URL…), with the song a station is playing shown in the playlist and in desktop notifications</li>
       <li>Built-in tag editor on the playlist right-click menu: ID3v1/v2, Vorbis Comments, MP4 atoms, RIFF, APE — preserves cover art, ReplayGain, MusicBrainz IDs on every edit</li>
       <li>Customisable playlist row template ({artist}, {title}, {album}, {tracknumber}, {year}, {duration}, {filename}) with automatic separator collapse on missing tags</li>
-      <li>Gapless transitions and equal-power crossfade between same-format tracks (preloaded decoder swapped in-place)</li>
-      <li>ReplayGain track-level gain normalization and Fletcher-Munson loudness compensation, both opt-in via the Options menu</li>
-      <li>Pre-buffer brickwall limiter (-1 dBFS) and constant-power stereo balance</li>
-      <li>Spectrum analyzer (2048-point Hann FFT, dB-correct), oscilloscope (zero-crossing trigger, min/max decimation), and peak/RMS meter visualizers</li>
+      <li>Gapless transitions, and an equal-power crossfade between tracks of the same format</li>
+      <li>ReplayGain by track or by album, for files without tags too, and loudness compensation at low volume; both are off until you ask for them</li>
+      <li>Spectrum analyzer, oscilloscope and level meter, in time with the sound that leaves the speakers</li>
       <li>M3U / PLS playlist load/save, drag-and-drop ingest of files and folders, recursive folder walk</li>
       <li>MPRIS2 D-Bus integration (works with playerctl, GNOME / KDE media widgets, the lock screen, physical multimedia keys)</li>
       <li>Per-track desktop notifications, sleep timer, always-on-top, single-instance handoff</li>
@@ -63,11 +63,17 @@
   <screenshots>
     <screenshot type="default">
       <caption>Main player with equalizer and playlist</caption>
-      <image>https://raw.githubusercontent.com/all3f0r1/oneamp/master/docs/screenshot-main.png</image>
+      <image>https://raw.githubusercontent.com/all3f0r1/oneamp/main/assets/screenshot.png</image>
     </screenshot>
   </screenshots>
 
   <releases>
+    <release version="2.0.0" date="2026-12-23">
+      <description>
+        <p>Every part of the player has been gone over, the sound first. Opus, HE-AAC and WebM files play, and no format loses its beginning, its end or its place after a seek any more. On Linux the sound goes straight to PipeWire or PulseAudio, at the track's own sample rate when the device can follow.</p>
+        <p>The equalizer plays the curve its sliders show, at the frequencies printed on the skin, and has a menu for its presets. What you change is heard after a tenth of a second, and pauses, seeks and stops no longer click. The mini mode and the visualizer are new, titles show in any script, Shuffle changes the playing order, and a file that can't be played is passed over. ReplayGain is off until you choose a mode again.</p>
+      </description>
+    </release>
     <release version="1.4.2" date="2026-11-05">
       <description>
         <p>The Linux packages start again on Ubuntu 24.04, Linux Mint 22 and other distributions with glibc older than 2.43. In the web build, settings changes now apply in browsers, and mono and 5.1 sources play on the right speakers.</p>

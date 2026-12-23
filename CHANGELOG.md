@@ -6,6 +6,259 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-23
+
+Every part of the player has been gone over, from the decoders to the title
+bar, with the sound first: every common format plays whole and from any
+place, the equalizer plays the curve its sliders show, and a setting is
+heard as soon as you change it. A 1.4 profile opens as you left it, with
+its playlist, position, equalizer, presets and skin.
+
+### Highlights
+
+- **More formats, and all of each file.** Opus, HE-AAC and WebM are new.
+  No format loses its beginning, its end or its place after a seek any
+  more, and tracks join without a gap wherever the file says where its
+  music starts and ends.
+- **Linux: straight to PipeWire or PulseAudio.** A track plays at its own
+  sample rate, bit for bit, when the device can follow. When it can't,
+  OneAmp's own resampler does the work, flat to 20 kHz. Through ALSA, as
+  before, a 44.1 kHz track could lose 13 dB up there.
+- **An equalizer that plays what it shows**, at the frequencies printed on
+  the skin. Ten sliders at +6 dB used to play at +12.3 dB, and the one
+  marked "1K" acted on 500 Hz.
+- **Controls that answer at once.** Equalizer, preamp, balance, loudness
+  and mono are heard after a tenth of a second instead of about one.
+- **No more clicks** at a pause, a seek, a stop or a track change.
+- **A new equalizer window, mini mode and visualizer**, drawn from the
+  skin pixel by pixel and in time with the sound.
+- **A playlist that keeps going.** Shuffle really shuffles, and a file that
+  can't be played is marked and passed over instead of stopping the music.
+
+### Upgrading from 1.4
+
+- **ReplayGain is off until you choose a mode again** (*Audio ›
+  ReplayGain*). 1.4 applied the track gain while its preferences said
+  "Off", so its setting doesn't tell what you wanted and isn't carried
+  over.
+- **The equalizer's sliders move.** They used to act on other frequencies
+  than the ones printed under them. A saved curve keeps its sound, and its
+  sliders go where that sound is. If you had set it by the labels, set it
+  again. The frequencies of 1.4 (ISO octaves) are still there, in
+  *Preferences › Equalizer*.
+- **A saved curve may play softer than it has to.** 1.4 lowered the preamp
+  further than needed. Double-click the preamp to get the level back.
+- **The preamp goes off with the equalizer**, as in Winamp. It used to stay
+  on.
+
+### Added
+
+- **Formats:** Opus (in Ogg, WebM and MP4, up to 7.1 channels), HE-AAC v1
+  and v2 over their full band (they played at half of it), WebM, MP2, MP1
+  and ADPCM. APE and ID3v1 tags are read, and R128 gains where a file has
+  those instead of ReplayGain.
+- **Linux output** through the sound server itself. It follows the default
+  device, sleeps while paused, and takes a longer buffer after a dropout.
+  Without a server, ALSA is used as before.
+- **A menu for the equalizer's presets**, behind PRESETS: load one of the
+  built-in ones, one of yours or a file; save as a preset, to a file or for
+  this track only; delete. The preset that plays is ticked. Winamp's `.q1`
+  libraries are read too, with all their presets.
+- **A choice of frequencies** for the equalizer: Winamp's, or ISO octaves.
+- **Mouse wheel:** the volume from anywhere on the player, the balance over
+  its slider, 1 dB at a time over a slider of the equalizer. Touchpads
+  work too.
+- **Mute** in both keyboard profiles (`M`) and in the Audio menu.
+- **Docked windows** move the whole player by their title bars.
+- **Stations from their links:** of the `.pls` or `.m3u` file a station hands
+  out, the first stream that works is played. The name, genre and bitrate the
+  station gives are used.
+- **Taskbar:** the title of the window names the current track.
+- **Equalizer marks:** +12, 0 and −12 dB, beside the preamp, set all ten
+  sliders at once.
+
+### Changed
+
+- **Equalizer:** the gains of its filters are worked out from all the
+  sliders together, so that the response goes through every one of them, at
+  every sample rate. Each change glides over 10 ms, on and off included.
+  The small display draws what the filters do, not a line through the
+  thumbs.
+- **ReplayGain** is one setting, off by default. It never raises a track
+  beyond its own peak: a quiet track with full peaks used to be pushed into
+  the limiter.
+- **Visualizer:** it follows the sound that leaves the speakers, where it
+  ran half a second ahead. 19 half-octave bars go from 30 Hz to 18 kHz at
+  every sample rate, show real levels and fall slowly. The oscilloscope
+  draws a line by default.
+- **Mini mode** is the player in another shape, on the strip that skins have
+  for it, with visualizer, time, buttons and seek bar. Equalizer and
+  playlist fold away with it, can be opened below it, and come back
+  afterwards.
+- **Title display:** number, artist and title of the current track, as in
+  the playlist, stopped or not. A long title waits two seconds before it
+  scrolls. While a control moves, it tells what it is being set to.
+- **Buttons act when they are let go**, so that a click can be taken back.
+  Those that switch something on stay lit while it is.
+- **Sliders** stay where they are taken, and stop easily at 100 % volume and
+  at the centre of the balance, the only settings that leave the sound
+  untouched.
+- **Next and Previous** start the new track at once: the output stays open.
+- **Command line:** `oneamp-cli` goes on with the next file after one that
+  can't be played, and no longer refuses a file by its name.
+
+### Fixed
+
+#### Sound output
+
+- The first samples after a seek or a track change were sometimes lost.
+- Every new output opened with a burst near full level, whatever the volume
+  was set to.
+- Pauses, seeks, stops and track changes cut the wave where it stood, which
+  clicks. They fade over 20 ms, and so do dropouts.
+- The end of the last track was cut on devices with a long buffer, such as
+  Bluetooth headsets.
+- Headphones unplugged in the last second of a track ended the playlist
+  there.
+- An output device chosen in the menu was only used after a stop.
+- A mono track plays on both sides like any other: the balance works on it,
+  and it joins stereo tracks without a gap.
+- Stereo on a mono device lost its right side, and surround the channels the
+  device didn't have. They are folded in.
+- A paused player sent dither noise to the device; now it sends silence.
+- Files under 8 kHz and above 384 kHz play too.
+
+#### Formats and seeking
+
+- M4A, CAF, Matroska and WebM files join without a gap.
+- Seeks landed in the wrong place, or on nothing, in small FLAC files,
+  ADPCM, CAF, Matroska, WebM, and MP4 files with chapters.
+- MP3 files of varying bitrate without an index were cut short, and so were
+  files joined end to end.
+- A stream that changes its sample rate or channels between two songs played
+  on at the wrong pitch.
+- A damaged packet costs its own length and nothing after it moves. A file
+  that breaks a decoder no longer takes the player with it.
+
+#### Equalizer
+
+- `.eqf` files were read and written with the preamp in the place of the
+  first band, and every band one place off.
+- While a track played with a curve of its own, the first touch of a slider
+  wrote that curve over your usual one.
+- Switching the equalizer on or off clicked.
+- The colour behind a slider was upside down below 0 dB.
+
+#### Playback and playlist
+
+- **Shuffle** only lit its button, and turned gapless playback and crossfade
+  off. Each pass now plays every track once, in an order of its own, without
+  gaps.
+- A missing or unreadable file stopped playback. It is dimmed in the
+  playlist, with the reason in its hint, and passed over until it comes
+  back.
+- After a dropped stream or a lost output, Play goes on from the same place.
+- Seeking back in the last second of a track jumped into the next one.
+- The sleep timer moved the volume setting to fade out, and the music came
+  back for a moment under the pause.
+- Removing the track that plays skipped the one after it, a single track on
+  Repeat All had a gap, and Play did nothing in a list without a current
+  track.
+- Playlist files from other players load: other text encodings, Windows
+  paths, `file:` addresses, relative paths in PLS. Their tracks get their
+  tags, which ReplayGain's Auto mode needs.
+- Adding files while others were being added cancelled the first batch.
+- One file name that isn't valid Unicode kept the whole session from being
+  saved.
+
+#### Internet radio
+
+- Song titles in Latin-1 lost their accents.
+- A song title replaced the station's name in the playlist for good. It is
+  shown beside it while the song plays.
+- Every hiccup of the network was heard in a live stream. It now starts with
+  two seconds in hand.
+- `oneamp http://…` did nothing.
+
+#### Windows and display
+
+- **Wayland:** minimised or on another workspace, the player stopped after
+  the next track and no longer answered to media keys.
+- Titles in Japanese, Chinese, Korean, Thai, Hebrew and other scripts were
+  rows of squares.
+- Changing the skin blanked the time and title, and reset the equalizer and
+  the sliders on screen.
+- The remaining time lost its tens of minutes (`-2:30` for 12 minutes), and
+  a bitrate of 1411 kbps read `141`.
+- Double size did nothing on HiDPI screens.
+- Menus could open past the edge of the screen, and the one on `O` swallowed
+  the next click. A click beside a menu closes it.
+- Fast clicks were lost, or taken for the place the pointer had moved to.
+
+#### Skins
+
+- What a skin lacks comes from Winamp's base skin, as in Winamp. It was
+  filled in with flat colours, on which buttons and figures can't be seen.
+- Skins zipped with their folder were refused, as were those with a single
+  unreadable file. Sheets in PNG are read.
+- Titles lost most of their letters with some skins, *Winamp5 Classified*
+  among them.
+- A skin with a font that can't be read ended the player, and did so again
+  at every start.
+
+### Removed
+
+- The second options menu and the equalizer's mini mode, which had been out
+  of reach for several versions.
+
+### For applications that embed OneAmp
+
+See the [integration guide](docs/embedding/README.md), and the
+[list of what is tested](docs/embedding/matrix.md).
+
+- **Outputs:** the `OutputStream` trait is gone. A backend opens an `Output`,
+  and a host with a device of its own uses the pull output. The processing
+  chain runs behind the buffer, on the thread that takes the sound out, and
+  neither waits nor allocates there. The feature `cpal-output` is now
+  `system-output`.
+- **Equalizer:** `EqCurve` (bands, gains, preamp) is what everything hands
+  around, with one command, `SetEqualizerCurve`, and one event,
+  `EqualizerUpdated { enabled, curve }`.
+- **ReplayGain:** `AudioSettings::replaygain` replaces the flag and the mode,
+  and clipping is prevented by default, in `DspParams` and `oneamp.js` too.
+- **Queue:** `Next`, `Previous`, `SetShuffle` and the events `RequestNext`,
+  `RequestPrevious` and `ShuffleUpdated` are gone. The order is the host's:
+  `Finished` says that nothing was set to follow.
+- **Errors** name the media and say whether it stopped (`fatal`).
+- **Position** comes at once when a media starts or a seek moves it, playing
+  or not.
+- **Visualizer:** `AudioEngine::visuals` replaces the three snapshots, and
+  costs nothing until it is called.
+- **New:** `FadeOut` (`fadeOut` on Android), `AUDIO_EXTENSIONS`, playlist
+  files behind a media's address. `untouched_to_output` takes the volume
+  into account.
+- **Android:** the JSON of the events `equalizer`, `replayGain` and `error`
+  has changed accordingly; `preamp`, `shuffle`, `requestNext` and
+  `requestPrevious` are gone.
+
+### Known limits
+
+- Wayland without Vulkan (the OpenGL fallback): the player still hangs while
+  its window is hidden.
+- X11 without a compositor: the area around an open menu is black.
+- A few HE-AAC streams lose the top of their band in some passages.
+- A seek in a remote MP3 of varying bitrate without an index can land a
+  third of a second off.
+
+### Dependencies
+
+- Building takes Rust 1.89 or newer.
+- New: `pulseaudio`, `aac-decoder` and `aac-decoder-symphonia` (MIT),
+  `symphonia-opus` (MPL-2.0, like Symphonia itself).
+- Security: serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659), url 2.5.9 (RUSTSEC-2026-0592), rustix 1.1.7
+  (RUSTSEC-2026-0486).
+
 ## [1.4.2] — 2026-11-05
 
 ### Fixed
@@ -430,4 +683,5 @@ in Rust — native on Linux, macOS, and Windows.
 - Windows: per-machine MSI (WiX 3) + portable ZIP.
 - macOS: universal DMG (Intel + Apple Silicon).
 
+[2.0.0]: https://github.com/all3f0r1/oneamp/releases/tag/v2.0.0
 [1.0.0]: https://github.com/all3f0r1/oneamp/releases/tag/v1.0.0

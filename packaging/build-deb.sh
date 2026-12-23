@@ -108,14 +108,14 @@ Description: $DESCRIPTION
   - 10-band equalizer that plays the curve its sliders show, with presets,
     Winamp's .eqf files and a preamp that follows so that nothing clips
   - Internet-radio + podcast streaming over HTTP/HTTPS (Ctrl+L),
-    live ICY now-playing metadata bridged to the playlist row
+    the song a station is playing shown in the playlist
   - Built-in tag editor on the playlist right-click menu (ID3v1/v2,
     Vorbis, MP4 atoms, RIFF, APE) - preserves cover art and ReplayGain
   - Customisable playlist row format with {artist}/{title}/{album}/
     {tracknumber}/{year}/{duration}/{filename} tokens
-  - Gapless transitions, equal-power crossfade, ReplayGain track gain,
-    Fletcher-Munson loudness compensation, constant-power stereo balance
-  - Spectrum analyzer, oscilloscope, peak/RMS meter visualizers
+  - Bit-perfect at the track's own sample rate, gapless, crossfade,
+    ReplayGain by track or album, loudness compensation
+  - Spectrum analyzer, oscilloscope and level meter
   - M3U / PLS playlist load/save, drag-and-drop ingest (files + folders)
   - MPRIS2 media bus, multimedia keys, track-change notifications,
     sleep timer, always-on-top

@@ -9,7 +9,7 @@
 # below + updating `sha256sums` is the only release step.
 
 pkgname=oneamp
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Pixel-perfect Winamp 2.x in Rust — native .wsz skins, 10-band EQ, internet radio, tag editor, gapless playback"
 arch=('x86_64')
@@ -21,6 +21,11 @@ depends=(
     'wayland'
     'mesa'
     'dbus'
+    'gtk3'
+)
+optdepends=(
+    'libayatana-appindicator: tray icon'
+    'pipewire-pulse: playback at the rate of the track'
 )
 makedepends=(
     'cargo'

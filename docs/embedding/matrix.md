@@ -29,7 +29,8 @@ local HTTP server, not a real device or network.
 | an auto preset starts with the first sample of its media | T `an_auto_preset_starts_with_the_first_sample_of_its_media` |
 | the thread of the device never allocates | T `realtime::an_output_never_allocates`, `realtime::a_processor_never_allocates` |
 | threads released (local, connect, stalled read, preparation) | T `threads::every_scenario_releases_its_threads` |
-| cpal output, real ALSA device | R `remote_playback --device "Discard all samples…"` (null device: open, callbacks, gapless remote transition, 0 underruns) |
+| Linux: the sound server's rate follows the media, or our resampler steps in; pause, move to another device, server gone | T `output::pulse::tests::*` (a server made for the tests); R on PipeWire: 24-bit files come out bit for bit at 44.1, 48 and 96 kHz |
+| Linux without a server: cpal on a real ALSA device | R `remote_playback --device "Discard all samples…"` (null device: open, callbacks, gapless remote transition, 0 underruns) |
 | cpal device loss → reopen | — (code path shared with the simulated route change; no hardware unplug test) |
 
 ## Remote (`http`)
@@ -84,8 +85,8 @@ T `formats::each_format_comes_out_whole_and_in_its_place`.
 |---|---|---|
 | `dsp::Processor` (bypass exactness, ramps, flush, reset, fold-down, sanitizing) | T `dsp::tests::*`, `dsp::stages::tests::*` | stereo stages need ≤ 2 channels (fold or passthrough) |
 | settings JSON (versioning, migration, sanitizing) | T `settings::tests::*` | — |
-| desktop app on the new API | C + T (78 desktop unit tests); R launched in Xephyr, played a file | GUI flows not re-tested by hand beyond launch + play |
-| CLI on the new API (no skins/tags/desktop deps) | C; R `remote_playback` example (same engine) | CLI itself not run against a device |
+| desktop app | C + T (its unit tests); R in a nested X server: playback, equalizer, playlist, skins, mini mode, a profile of 1.4.2 taken over | file dialogs and Windows / macOS not run by hand |
+| CLI (no skins/tags/desktop deps) | C; R `remote_playback` example (same engine) | CLI itself not run against a device |
 | WebAssembly module | C `embedding` (wasm32 build, zero imports); T `test-worklet.mjs` in Node; T `browser-test/test-browser.mjs` in Chromium + Firefox (`OfflineAudioContext`) | not run in Safari/WebKit or on a live `AudioContext`; `setParams` allocates in wasm |
 | Android bridge | C `embedding` (aarch64 + x86_64 Android, JNI export count); T `wire` unit tests; R+CI Kotlin example on a desktop JVM (processor, player, file, HTTP via `AccessCallback`) | **not run on ART, emulator or device** |
 | macOS / Windows | C `cross-platform-check` (`cargo check --all --all-targets`, lib tests) | engine integration tests run on Linux only |

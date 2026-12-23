@@ -223,7 +223,7 @@ fn remap_filtered_playlist_action(
     }
 }
 
-/// How long the cached cpal output-device list stays fresh before we
+/// How long the cached output-device list stays fresh before we
 /// re-enumerate. `output_devices()` on the ALSA host prints diagnostic
 /// chatter to stderr (JACK probes, OSS probes, dmix slave open
 /// failures, …) every call — capping enumeration at one per 30 seconds
@@ -315,7 +315,7 @@ pub struct OneAmpApp {
     /// Playlist states before destructive edits, most recent last.
     undo: Vec<Playlist>,
 
-    /// Cached cpal output device list, refreshed at most once per
+    /// Cached output device list, refreshed at most once per
     /// `OUTPUT_DEVICE_REFRESH_INTERVAL`. Enumerating devices is cheap
     /// but not free (one syscall per device for the name); we'd rather
     /// not pay that on every frame just so the Options menu has a

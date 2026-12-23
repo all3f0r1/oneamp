@@ -3,12 +3,24 @@
 > *It really whips the penguin's ass.*
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="OneAmp running the classic Winamp skin with the playlist open" width="275">
+  <img src="assets/screenshot.png" alt="OneAmp 2.0 with the classic Winamp skin: player, equalizer and playlist" width="550">
 </p>
 
 A **cross-platform**, **retro-modern** Winamp-faithful audio player, written in Rust. Native on Linux, macOS, and Windows — no Wine, no compatibility shim, just a real native binary that loads your old `.wsz` skins and plays your music.
 
 Retro-modern in the same spirit as Rust itself: a modernisation built on the lessons of the past. The interface is 25 years old by design; the audio stack underneath it is 2026.
+
+## OneAmp 2.0 is here
+
+Version **2.0.0** goes over every part of the player again, starting with the sound.
+
+- **Every common format, all of it.** Opus, HE-AAC and WebM join the list. Nothing is missing at either end of a track, a seek lands on the sample, and albums play without gaps.
+- **Straight to PipeWire or PulseAudio on Linux**, at the track's own sample rate, and bit for bit when the device can follow.
+- **An equalizer that plays what it shows**, at the frequencies printed under its sliders, with a proper menu for its presets.
+- **Settings you hear at once** — the equalizer, the balance or the loudness answer in a tenth of a second where it took about one. And nothing clicks any more.
+- **A new mini mode**, a visualizer in time with the sound, titles in any script, and a Shuffle button that actually shuffles.
+
+Coming from 1.4? Playlist, position, equalizer, presets and skin come along, and there are [four things worth knowing](CHANGELOG.md#upgrading-from-14). The whole story is in the [changelog](CHANGELOG.md), the downloads are on the [release page](https://github.com/all3f0r1/oneamp/releases/tag/v2.0.0).
 
 ---
 
@@ -36,9 +48,9 @@ So: build the thing.
     - *Seeking* lands on the sample, and gives what playing up to there would have given. A damaged packet costs its own length and no more: what follows stays in its place.
     - *Native rate* — the output opens at the rate of the track. On Linux OneAmp speaks to the sound server (PipeWire or PulseAudio) itself; elsewhere, and on bare ALSA, it goes through cpal in the most precise format the device has. Where the track's rate is refused, a band-limited FFT resampler (rubato) takes over, flat to 20 kHz, instead of the one of the server, which loses 13 dB there.
     - *Bit-perfect* — with the EQ flat, no preamp or ReplayGain, balance centred and volume at 100 %, every stage is skipped, and integer samples up to 24 bits leave as they are in the file. TPDF dither comes in only when something is rounded. The guarantee stops at the system: its mixer is shared, and may still convert.
-    - *Volume* up to 100 % works at the very output: it answers at once and glides over 5 ms. The boost above it and everything else that raises the level go ahead of a 0 dBFS limiter that looks 2 ms ahead and is a pure delay until something passes full scale. Pauses, seeks and stops fade over 20 ms: nothing clicks.
+    - *Controls* work at the very output, behind everything that was decoded ahead: a move of the volume, the balance or the equalizer is heard about a tenth of a second later, and glides over 10 ms. What gets too loud, volume above 100 % included, meets a 0 dBFS limiter that looks 2 ms ahead and is a pure delay until something passes full scale. Pauses, seeks and stops fade over 20 ms: nothing clicks.
     - *Surround* is folded down to stereo, centre and surrounds included, where there are only two channels.
-- **Internet radio + podcasts** — `Ctrl+L` or the playlist's right-click *Add URL…* takes an `http://` / `https://` URL and streams it through a custom symphonia `MediaSource` (`ureq 3` + rustls + webpki-roots; no system OpenSSL). ICY metadata (`Icy-MetaData: 1` request, `icy-metaint` response) is parsed inline — metadata blocks are stripped from the byte stream so the decoder never sees them, and the latest `StreamTitle='Artist - Title'` is published wait-free into an `ArcSwap<String>` snapshot the audio thread polls each tick. The currently-playing playlist row's title is rewritten to the live "now playing" string and (when track notifications are on) a toast fires on each change.
+- **Internet radio + podcasts** — `Ctrl+L` or the playlist's right-click *Add URL…* takes an `http://` / `https://` URL, of the stream itself or of the `.pls` / `.m3u` file a station hands out: the first stream in it that works is played. The connection is `ureq 3` + rustls + webpki-roots, no system OpenSSL. What the station says it is playing (ICY metadata) is shown beside its name in the playlist, and announced when track notifications are on. Two seconds are received before a station starts, so that a hiccup of the network isn't heard, and a dropped connection is taken up again. Podcast files are fetched piece by piece and can be entered anywhere.
 - **Tag editor** — right-click any playlist row → *Edit tags…* opens a modal that reads the file's tags via `lofty`, lets you edit Title / Artist / Album / Album artist / Genre / Year / Track # / Comment, and writes them back in place. Format support tracks lofty: ID3v1 / ID3v2.3 / ID3v2.4 (MP3), Vorbis Comments (FLAC, OGG), MP4 atoms (M4A / MP4), RIFF (WAV), APE. Non-edited tags (cover art, ReplayGain, MusicBrainz IDs) are preserved on save. After a successful write the playlist row's cached metadata refreshes in place — no restart.
 - **Customisable playlist row format** — default `{artist} - {title}` (Winamp / iTunes convention), editable in-app via the playlist right-click *Edit display format…* dialog. Tokens: `{artist}`, `{title}`, `{album}`, `{genre}`, `{tracknumber}` (zero-padded to 2 digits), `{year}`, `{duration}` (`M:SS`), `{filename}`. Missing tags collapse separators automatically — an untagged file under `"{artist} - {title}"` falls back to the filename instead of rendering as `" - "`.
 - **10-band equalizer** — what the sliders show is what is heard: at the frequency of a slider the gain is its own, to a tenth of a dB, whatever the ones beside it do and at every sample rate. (The filters of a graphic equalizer overlap: taken straight from the sliders, ten of them at +6 dB play at +12. Here their gains are worked out from all the sliders together.) The sliders act on Winamp's frequencies, 60 Hz to 16 kHz, the ones printed on the skins, or on ISO octaves (*Preferences › Equalizer*). Every change glides over 10 ms, on and off included; with the curve flat the samples are left alone. The preamp follows the curve so that nothing plays louder than in the file, until it is set by hand. The little display draws the response of the filters themselves, not a line through the thumbs. 16 presets, those you save, and Winamp's `.eqf` files and `.q1` libraries.
@@ -47,10 +59,10 @@ So: build the thing.
 - **Stereo balance** — Winamp-style: unity at centre (a bit-exact no-op), panning attenuates only the opposite channel linearly to silence.
 - **Playlist** — drag-drop files and folders (added in the background, `Esc` cancels), M3U / M3U8 / PLS load and save, double-click to play, play-next queue, undo (`Ctrl+Z`), native-skinned frame, resizable. *Jump to file* (`J` / `F3`) finds a track by typing a few words and plays or queues it without touching the playlist view.
 - **Session restore** — the playlist, current track, queue and playhead come back at launch, along with window layout and audio settings. Nothing plays until you press Play; files that went missing stay in the list, dimmed.
-- **Detached windows** — equalizer and playlist can live in their own windows (*View › Detached windows*). Windows docked to the player move with it, and a moved window snaps to nearby edges. X11, Windows and macOS; Wayland can't position windows, so it keeps the docked stack.
+- **Detached windows** — equalizer and playlist can live in their own windows (*View › Detached windows*). Windows docked to the player move with it, and a moved window snaps to nearby edges. X11, Windows and macOS; Wayland can't position windows, so it keeps the docked stack, which moves by any of its title bars.
 - **EQ AUTO** — a track can have a curve of its own: *PRESETS › Save › For this track only*. While it plays with AUTO on, the sliders show and change that one, and your usual curve comes back with the next track. The mouse wheel moves the slider under it by 1 dB, a double click puts it back, and the marks +12, 0 and −12 dB beside the preamp set all ten at once.
 - **Preferences** — `Ctrl+P`: General, Playback, Playlist, Equalizer (rename / delete presets), Appearance, Shortcuts.
-- **Native `.wsz` skins** — drop any classic Winamp skin onto OneAmp via `Alt+S`. A bundled default skin ships embedded in the binary, so first launch is never naked egui.
+- **Native `.wsz` skins** — drop any classic Winamp skin onto OneAmp via `Alt+S`. Winamp's own base skin ships embedded in the binary, so first launch is never naked egui, and what another skin lacks is taken from it.
 - **Visualizer** — spectrum, oscilloscope or level meter, one click after the other, pixel by pixel in the skin's own colours. It follows the sound that leaves the speakers, not the half second and more that is decoded ahead of it:
     - *Spectrum* — 19 half-octave bars from 30 Hz to 18 kHz, whatever the sample rate. Each shows the power in its band, both channels together, over 60 dB: a tone reads its real level, and music, close to pink noise, fills the display evenly. Bars rise at once and fall slowly, with a mark hanging above them.
     - *Oscilloscope* — 13 ms, starting where the wave rises through zero so that a steady tone stands still, with the highest and lowest value of every column so that nothing fast is lost. Lines, dots or solid.
@@ -103,7 +115,7 @@ cargo build --release -p oneamp-desktop
 ./target/release/oneamp
 ```
 
-Toolchain: stable Rust 1.85+ (edition 2024). System
+Toolchain: stable Rust 1.89+ (edition 2024). System
 dependencies vary by OS:
 
 - **Linux (Debian / Ubuntu / Mint)** —
@@ -164,11 +176,13 @@ Equalizer window: `1`–`0` raise and `Q`–`P` lower the ten bands, `` ` ``
 
 ## Architecture
 
-Three threads, three transports picked to fit the load:
+Three kinds of threads, arranged so that none waits for another:
 
-1. **GUI** (`egui` + `wgpu`) — input, skin rendering, UI state.
-2. **Audio** (`symphonia` + `cpal` + `rubato`) — decoding, EQ, loudness, balance, preamp, limiter, output. Commands arrive over a `crossbeam_channel` (`recv_timeout(5 ms)` — the thread parks in the kernel when idle instead of busy-spinning), PCM exits via a lock-free `ringbuf` SPSC split to the cpal real-time callback (wait-free `try_pop`, drain-on-seek via an `AtomicBool` flag picked up consumer-side).
-3. **Visualization** — `AudioEngine::visuals` hands over the latest spectrum, waveform and levels of the sound being heard, as one `Arc`, wait-free. The engine works them out only while somebody looks.
+1. **GUI** (`egui` + `wgpu`) — input, skin rendering, UI state. It sends commands through a bounded queue, and reads events and a snapshot of the player's state.
+2. **Engine** (`symphonia` + `rubato`) — each media is decoded by a worker of its own, so that a slow server holds nothing up. The engine brings them to the format of the output, applies ReplayGain and crossfades, and keeps a lock-free ring (`ringbuf`) filled up to a second ahead. With nothing to do, it sleeps.
+3. **Output** — the thread of the audio device, which runs in real time. It empties the ring through the processing chain: equalizer, loudness, mono, preamp and volume, balance, limiter, then fades and dither. As it comes last, a setting is heard with the device's next block. This thread never waits and never allocates, which a test checks. On Linux it talks to the sound server in PulseAudio's protocol; elsewhere, and on bare ALSA, it belongs to `cpal`.
+
+The visualizer follows the sound being heard, not what is decoded ahead of it: the engine hands over spectrum, waveform and levels wait-free, and works them out only while somebody looks.
 
 The cross-platform desktop integrations (single-instance IPC, media bus, notifications) live behind `oneamp-desktop/src/platform/` and route to per-OS backends via `interprocess`, `souvlaki`, and `notify-rust`.
 
@@ -177,6 +191,7 @@ Workspace layout:
 - `oneamp-core` — audio engine + WSZ skin loader, no GUI deps.
 - `oneamp-desktop` — egui app, window coordination, skin renderer, platform abstraction layer.
 - `oneamp-cli` — minimal CLI player, mostly for smoke-testing the engine.
+- `oneamp-android`, `oneamp-wasm` — the engine for Kotlin, and its processing chain for the browser. To put OneAmp into another application, start with [`docs/embedding`](docs/embedding/README.md).
 
 ## Status
 
