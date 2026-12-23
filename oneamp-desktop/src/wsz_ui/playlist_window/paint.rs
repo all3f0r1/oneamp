@@ -15,7 +15,7 @@ impl PlaylistWindow {
         let atlas = match self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         {
             Some(a) => a,
@@ -483,7 +483,7 @@ impl PlaylistWindow {
         let atlas = match self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         {
             Some(a) => a,
@@ -618,7 +618,7 @@ impl PlaylistWindow {
         let Some(atlas) = self
             .renderer
             .get_skin()
-            .get_bitmap(&SkinComponent::Pledit)
+            .get_bitmap(SkinComponent::Pledit)
             .cloned()
         else {
             return;

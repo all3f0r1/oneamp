@@ -900,7 +900,7 @@ mod tests {
     #[test]
     fn another_skin_changes_nothing_else() {
         use crate::wsz_ui::main_window::VisualizerMode::Oscilloscope;
-        let skin = WszSkin::synthetic_default();
+        let skin = WszSkin::base().clone();
         let mut w = WszWindowCoordinator::new(skin.clone(), 1.0, false);
         w.main_window.set_visualizer_mode(Oscilloscope);
         w.set_playlist_height(290);
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn the_mini_mode_hides_the_windows_below_until_it_is_left() {
         let ctx = egui::Context::default();
-        let skin = WszSkin::synthetic_default();
+        let skin = WszSkin::base().clone();
         let mut w = WszWindowCoordinator::new(skin, 2.0, true);
         w.set_equalizer_visible(true);
         w.set_playlist_visible(true);
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn windows_attached_below_follow_the_edge_of_the_mini_mode() {
         let ctx = egui::Context::default();
-        let skin = WszSkin::synthetic_default();
+        let skin = WszSkin::base().clone();
         let mut w = WszWindowCoordinator::new(skin, 1.0, true);
         w.set_detached(true);
         w.set_equalizer_visible(true);

@@ -192,7 +192,7 @@ impl SkinnedFrame {
     /// but fall back to a procedural close X if just that sprite was
     /// missing).
     pub fn load(ctx: &Context, skin: &WszSkin) -> Self {
-        let atlas = skin.get_bitmap(&SkinComponent::TitleBar);
+        let atlas = skin.get_bitmap(SkinComponent::TitleBar);
         let key_prefix = skin.metadata.name.as_str();
 
         let strip = atlas

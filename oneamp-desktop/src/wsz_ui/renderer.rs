@@ -75,7 +75,7 @@ impl WszRenderer {
     pub fn sheet(
         &mut self,
         ctx: &egui::Context,
-        component: &SkinComponent,
+        component: SkinComponent,
     ) -> Option<(egui::TextureId, Vec2)> {
         let atlas = self.skin.get_bitmap(component)?;
         let key = format!("{component:?}");
@@ -93,7 +93,7 @@ impl WszRenderer {
         &mut self,
         ui: &Ui,
         offset: Pos2,
-        sheet: &SkinComponent,
+        sheet: SkinComponent,
         parts: &[(Part, (u32, u32))],
     ) {
         let Some((texture, size)) = self.sheet(ui.ctx(), sheet) else {

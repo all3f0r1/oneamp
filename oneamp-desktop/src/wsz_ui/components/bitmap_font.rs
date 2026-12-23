@@ -113,7 +113,7 @@ pub enum Line {
 
 impl Line {
     pub fn new(renderer: &WszRenderer, ui: &Ui, text: &str) -> Self {
-        let sheet = renderer.get_skin().get_bitmap(&SkinComponent::Text);
+        let sheet = renderer.get_skin().get_bitmap(SkinComponent::Text);
         let sheet = sheet.filter(|s| s.width >= 31 * GLYPH_W && s.height >= 2 * GLYPH_H);
         if sheet.is_some()
             && let Some(cells) = cells(text)
@@ -139,7 +139,7 @@ impl Line {
         let scale = renderer.get_scale();
         match self {
             Line::Sheet(cells) => {
-                let Some((texture, size)) = renderer.sheet(ui.ctx(), &SkinComponent::Text) else {
+                let Some((texture, size)) = renderer.sheet(ui.ctx(), SkinComponent::Text) else {
                     return;
                 };
                 let glyph = vec2(GLYPH_W as f32, GLYPH_H as f32);

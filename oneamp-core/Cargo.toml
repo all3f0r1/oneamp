@@ -67,10 +67,6 @@ pulseaudio = { workspace = true, optional = true }
 audio_thread_priority = { workspace = true, optional = true }
 
 [[example]]
-name = "wsz_loader_example"
-required-features = ["skins"]
-
-[[example]]
 name = "remote_playback"
 required-features = ["player", "http", "system-output"]
 
@@ -93,11 +89,3 @@ required-features = ["player", "http"]
 [[test]]
 name = "formats"
 required-features = ["player"]
-
-[[test]]
-name = "wsz_integration_test"
-required-features = ["skins"]
-
-[[test]]
-name = "cursor_smoke"
-required-features = ["skins"]

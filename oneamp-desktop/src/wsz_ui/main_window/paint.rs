@@ -55,7 +55,7 @@ impl WszMainWindow {
         sheet: Sheet,
         parts: &[(Part, (u32, u32))],
     ) {
-        self.renderer.draw(ui, offset, &sheet, parts);
+        self.renderer.draw(ui, offset, sheet, parts);
     }
 
     /// Nothing while stopped: the background shows through.
@@ -98,11 +98,7 @@ impl WszMainWindow {
     /// both sides of the colon of the background.
     fn paint_time(&mut self, ui: &mut Ui, offset: Pos2) {
         let time = self.clock.reading();
-        let extended = self
-            .renderer
-            .get_skin()
-            .get_bitmap(&Sheet::NumsEx)
-            .is_some();
+        let extended = self.renderer.get_skin().get_bitmap(Sheet::NumsEx).is_some();
         let figure = |n: u32, x: u32| ((n % 10 * 9, 0, 9, 13), (x, 26));
         let mut parts = vec![
             figure(time.minutes / 10, 48),

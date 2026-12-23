@@ -31,12 +31,12 @@ impl EqualizerWindow {
 
         let iso = SkinComponent::EqMainIso;
         let sheet =
-            if view.curve.bands == EqBands::Iso && self.renderer.get_skin().has_component(&iso) {
+            if view.curve.bands == EqBands::Iso && self.renderer.get_skin().has_component(iso) {
                 iso
             } else {
                 SkinComponent::EqMain
             };
-        self.renderer.draw(ui, offset, &sheet, &parts);
+        self.renderer.draw(ui, offset, sheet, &parts);
         self.paint_flash(ui, offset);
     }
 

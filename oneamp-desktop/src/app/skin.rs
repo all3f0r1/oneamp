@@ -7,22 +7,6 @@ use oneamp_core::wsz::loader::WszLoader;
 use oneamp_core::wsz::skin::WszSkin;
 use std::path::{Path, PathBuf};
 
-/// Bytes for the bundled default Winamp skin. Embedded so a fresh
-/// install can always render *some* skin without depending on an
-/// install path. Loaded when `config.skin_path` is `None` or when
-/// loading the user-selected skin fails.
-const DEFAULT_SKIN_BYTES: &[u8] = include_bytes!("../../../skins/base-2.91.wsz");
-
-pub(super) fn load_bundled_default_skin() -> WszSkin {
-    match WszLoader::load_from_bytes(DEFAULT_SKIN_BYTES) {
-        Ok(skin) => skin,
-        Err(e) => {
-            eprintln!("Failed to load bundled default skin: {}", e);
-            WszSkin::synthetic_default()
-        }
-    }
-}
-
 /// Resolve the persisted "active skin" choice to a live `WszSkin`. The
 /// bundled-name override wins over the file path so the user can pick a
 /// non-default bundled skin (e.g. `Winamp5_Classified_v5.5`) on the
@@ -51,7 +35,7 @@ pub(super) fn load_skin_from_config(
             Err(e) => eprintln!("Failed to load skin {}: {}", path.display(), e),
         }
     }
-    load_bundled_default_skin()
+    WszSkin::base().clone()
 }
 
 impl OneAmpApp {
