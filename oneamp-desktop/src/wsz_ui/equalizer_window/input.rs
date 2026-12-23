@@ -1,273 +1,190 @@
-use super::{
-    AUTO_BUTTON, EQ_BUTTON, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqualizerAction, EqualizerWindow,
-    PRESETS_BUTTON, SLIDER_TOP_Y, SkinRect, THUMB_HEIGHT, TRACK_HEIGHT, TRACK_X,
-    db_to_thumb_offset, thumb_offset_to_db,
-};
-use egui::{Pos2, Rect};
-use oneamp_core::eqf;
-use oneamp_core::{AudioCommand, AudioEngine, EqualizerPreset};
+use super::parts::{EqSlider, Spot};
+use super::{EqualizerAction as E, EqualizerView, EqualizerWindow};
+use crate::wsz_ui::cursor::HotArea;
+use crate::wsz_ui::main_window::MainWindowAction;
+use egui::{PointerButton, Pos2, Rect, Ui};
+use std::time::{Duration, Instant};
+
+/// Two presses within this many seconds are a double click.
+const DOUBLE_CLICK: f64 = 0.35;
+/// How long to say where the wheel put a slider.
+const STEPPED: Duration = Duration::from_millis(1200);
 
 impl EqualizerWindow {
-    /// Refresh the visual press state of the EQ/AUTO/PRESETS overlays.
-    /// Runs at the top of `show()` so the rendered sprite matches the
-    /// current pointer state in the SAME frame; without this, the press
-    /// feedback would lag by one repaint.
-    ///
-    /// PRESETS gets a special case: while the dropdown is open, keep the
-    /// button visually pressed regardless of where the pointer is — this
-    /// matches Winamp, where the PRESETS button stays "down" for the
-    /// entire lifetime of its menu.
-    pub(super) fn update_button_press_visuals(&mut self, ui: &mut egui::Ui, offset: Pos2) {
-        let menu_open_pressed = if self.presets_menu_open {
-            Some(super::EqButton::Presets)
-        } else {
-            None
-        };
-        let Some(mouse_pos) = ui.ctx().pointer_latest_pos() else {
-            self.pressed_button = menu_open_pressed;
-            return;
-        };
-        let is_pressed = ui.ctx().input(|i| i.pointer.primary_down());
-        if !is_pressed {
-            self.pressed_button = menu_open_pressed;
-            return;
+    fn to_skin(&self, at: Pos2, offset: Pos2) -> Pos2 {
+        ((at - offset) / self.renderer.get_scale()).to_pos2()
+    }
+
+    /// Where the pointer is, in skin pixels.
+    pub(super) fn pointer(&self, ui: &Ui, offset: Pos2) -> Option<Pos2> {
+        let at = ui.input(|i| i.pointer.latest_pos())?;
+        Some(self.to_skin(at, offset))
+    }
+
+    /// The button drawn as pressed: that of the menu as long as it is open.
+    pub(super) fn held_spot(&self, ui: &Ui, offset: Pos2) -> Option<Spot> {
+        if self.menu.is_open() {
+            return Some(Spot::Presets);
         }
-        let eq_rect = EQ_BUTTON.screen_rect(&self.renderer, offset);
-        let auto_rect = AUTO_BUTTON.screen_rect(&self.renderer, offset);
-        let presets_rect = PRESETS_BUTTON.screen_rect(&self.renderer, offset);
-        self.pressed_button = if eq_rect.contains(mouse_pos) {
-            Some(super::EqButton::Eq)
-        } else if auto_rect.contains(mouse_pos) {
-            Some(super::EqButton::Auto)
-        } else if presets_rect.contains(mouse_pos) {
-            Some(super::EqButton::Presets)
-        } else {
-            menu_open_pressed
-        };
+        let under = Spot::at(self.pointer(ui, offset)?);
+        self.pressed.filter(|pressed| under == Some(*pressed))
     }
 
     pub(super) fn handle_input(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &Ui,
         offset: Pos2,
-        audio_engine: Option<&AudioEngine>,
-    ) -> Option<EqualizerAction> {
-        let mut action = None;
-
-        let Some(mouse_pos) = ui.ctx().pointer_latest_pos() else {
-            self.dragging = None;
-            self.pressed_button = None;
-            self.mouse_was_pressed = false;
-            return None;
-        };
-
-        let is_pressed = ui.ctx().input(|i| i.pointer.primary_down());
-        let click_just_started = is_pressed && !self.mouse_was_pressed;
-        let click_released = !is_pressed && self.mouse_was_pressed;
-
-        // The EQ window is docked inside the main viewport — it shares the
-        // OS window with the main player, so no per-window drag handler.
-        // Dragging the title strip would just no-op or fight the main
-        // window's drag handler.
-
-        // Close button — Winamp paints it inside the title strip itself
-        // (already in the bg). Hot area: top-left close icon (top-right area
-        // of the title strip ≈ x=264..273, y=3..12 in skin space — reusing
-        // the same offset Winamp uses for the main window).
-        let close_rect = SkinRect {
-            x: 264,
-            y: 3,
-            w: 9,
-            h: 9,
-        }
-        .screen_rect(&self.renderer, offset);
-        if click_just_started && close_rect.contains(mouse_pos) {
-            action = Some(EqualizerAction::Close);
-            self.mouse_was_pressed = is_pressed;
-            return action;
-        }
-
-        // EQ / AUTO / PRESETS hot areas. Visual press state has already
-        // been refreshed by `update_button_press_visuals` at the top of
-        // `show()`; we just need the rects here for the click logic
-        // below.
-        let eq_rect = EQ_BUTTON.screen_rect(&self.renderer, offset);
-        let auto_rect = AUTO_BUTTON.screen_rect(&self.renderer, offset);
-        let presets_rect = PRESETS_BUTTON.screen_rect(&self.renderer, offset);
-
-        if click_just_started {
-            if eq_rect.contains(mouse_pos) {
-                self.enabled = !self.enabled;
-                if let Some(engine) = audio_engine {
-                    let _ = engine.send_command(AudioCommand::SetEqualizerEnabled(self.enabled));
+        view: &EqualizerView,
+        actions: &mut Vec<MainWindowAction>,
+    ) {
+        let inside = |at| Rect::from_min_size(Pos2::ZERO, Self::SIZE).contains(at);
+        for (at, button, pressed) in crate::wsz_ui::mouse_buttons(ui) {
+            let at = self.to_skin(at, offset);
+            match (button, pressed) {
+                (PointerButton::Primary, true) => {
+                    let menu_was_open = self.menu.dismiss();
+                    self.pressed =
+                        Spot::at(at).filter(|spot| !(menu_was_open && *spot == Spot::Presets));
+                    let now = ui.input(|i| i.time);
+                    actions.extend(self.press_slider(at, now, view));
                 }
-            } else if auto_rect.contains(mouse_pos) {
-                action = Some(EqualizerAction::ToggleAuto);
-            } else if presets_rect.contains(mouse_pos) {
-                self.presets_menu_open = !self.presets_menu_open;
-            } else if !self.presets_menu_open {
-                for (slider_idx, &track_x) in TRACK_X.iter().enumerate() {
-                    if self.slider_hit_rect(slider_idx, offset).contains(mouse_pos) {
-                        // Double-click resets the slider to 0 dB.
-                        let now = ui.input(|i| i.time);
-                        let double = self
-                            .last_slider_press
-                            .is_some_and(|(s, t)| s == slider_idx && now - t < 0.35);
-                        self.last_slider_press = Some((slider_idx, now));
-                        if double {
-                            self.set_slider(slider_idx, 0.0, audio_engine);
-                            break;
-                        }
-                        self.dragging = Some(slider_idx);
-                        // Grabbing the thumb keeps the grab point; a click
-                        // elsewhere on the track centers the thumb there.
-                        let scale = self.renderer.get_scale();
-                        let track_top = self
-                            .renderer
-                            .skin_to_screen(track_x, SLIDER_TOP_Y, offset)
-                            .y;
-                        let thumb_top = db_to_thumb_offset(self.value_for(slider_idx)) as f32;
-                        let in_thumb = (mouse_pos.y - track_top) / scale - thumb_top;
-                        self.drag_grab_y = if (0.0..=THUMB_HEIGHT as f32).contains(&in_thumb) {
-                            in_thumb
-                        } else {
-                            THUMB_HEIGHT as f32 / 2.0
-                        };
-                        self.apply_drag(slider_idx, mouse_pos, offset, audio_engine);
-                        break;
+                (PointerButton::Primary, false) => {
+                    actions.extend(self.drag(at, view));
+                    self.held = None;
+                    if let Some(spot) = self.pressed.take()
+                        && Spot::at(at) == Some(spot)
+                    {
+                        actions.extend(self.click(spot, offset));
                     }
                 }
+                (PointerButton::Secondary, true) => {
+                    self.menu.dismiss();
+                    self.right_pressed = Some(at);
+                }
+                (PointerButton::Secondary, false) => {
+                    let from = self.right_pressed.take();
+                    if from.is_some_and(|from| from.distance(at) < 4.0) && inside(at) {
+                        self.open_menu(at, offset);
+                    }
+                }
+                _ => {}
             }
         }
 
-        if is_pressed {
-            if let Some(idx) = self.dragging {
-                self.apply_drag(idx, mouse_pos, offset, audio_engine);
-            }
-        } else if click_released {
-            self.dragging = None;
+        let Some(at) = self.pointer(ui, offset) else {
+            return;
+        };
+        actions.extend(self.drag(at, view));
+        // Let go outside of the window, or while the system moved it.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            (self.pressed, self.held) = (None, None);
         }
-
-        self.mouse_was_pressed = is_pressed;
-        action
+        if inside(at)
+            && let Some(notches) = self.wheel.turned(ui.ctx())
+        {
+            actions.push(if let Some(slider) = EqSlider::at(at) {
+                self.stepped = Some((slider, Instant::now() + STEPPED));
+                MainWindowAction::Equalizer(E::StepSlider(slider, notches))
+            } else {
+                MainWindowAction::StepVolume(notches * 5.0)
+            });
+        }
     }
 
-    fn slider_hit_rect(&self, slider_idx: usize, offset: Pos2) -> Rect {
-        SkinRect {
-            x: TRACK_X[slider_idx],
-            y: SLIDER_TOP_Y,
-            w: 14,
-            h: TRACK_HEIGHT,
-        }
-        .screen_rect(&self.renderer, offset)
-    }
-
-    fn apply_drag(
+    fn press_slider(
         &mut self,
-        slider_idx: usize,
-        mouse_pos: Pos2,
-        offset: Pos2,
-        audio_engine: Option<&AudioEngine>,
-    ) {
+        at: Pos2,
+        now: f64,
+        view: &EqualizerView,
+    ) -> Option<MainWindowAction> {
+        let before = self.last_press.take();
+        let slider = EqSlider::at(at)?;
+        if before.is_some_and(|(last, then)| last == slider && now - then < DOUBLE_CLICK) {
+            return Some(MainWindowAction::Equalizer(E::ResetSlider(slider)));
+        }
+        self.last_press = Some((slider, now));
+        self.held = Some((slider, slider.grip(slider.of(&view.curve), at)));
+        None
+    }
+
+    fn drag(&self, at: Pos2, view: &EqualizerView) -> Option<MainWindowAction> {
+        let (slider, grip) = self.held?;
+        let (is, to) = (slider.of(&view.curve), slider.drag(grip, at));
+        // One that is between two tenths stays there until it is moved.
+        ((is - to).abs() > 0.05).then_some(MainWindowAction::Equalizer(E::SetSlider(slider, to)))
+    }
+
+    fn open_menu(&mut self, at: Pos2, offset: Pos2) {
+        let at = at.to_vec2() * self.renderer.get_scale();
+        self.menu.open(offset + at);
+    }
+
+    fn click(&mut self, spot: Spot, offset: Pos2) -> Option<MainWindowAction> {
+        Some(MainWindowAction::Equalizer(match spot {
+            Spot::Close => return Some(MainWindowAction::ToggleEqualizer),
+            Spot::Presets => {
+                self.open_menu(spot.rect().left_bottom(), offset);
+                return None;
+            }
+            Spot::Enabled => E::ToggleEnabled,
+            Spot::Auto => E::ToggleAuto,
+            Spot::Highest => E::SetAllBands(oneamp_core::EQ_MAX_DB),
+            Spot::Flat => E::SetAllBands(0.0),
+            Spot::Lowest => E::SetAllBands(-oneamp_core::EQ_MAX_DB),
+        }))
+    }
+
+    /// Hover hints; and where a slider is, as long as it is moved.
+    pub(super) fn render_tips(&self, ui: &Ui, offset: Pos2, view: &EqualizerView) {
         let scale = self.renderer.get_scale();
-        let track_top_screen =
-            self.renderer
-                .skin_to_screen(TRACK_X[slider_idx], SLIDER_TOP_Y, offset);
-        let thumb_top = (mouse_pos.y - track_top_screen.y) / scale - self.drag_grab_y;
-        self.set_slider(slider_idx, thumb_offset_to_db(thumb_top), audio_engine);
+        let tip = |place: Rect, text: &str| {
+            let rect =
+                Rect::from_min_size(offset + place.min.to_vec2() * scale, place.size() * scale);
+            crate::wsz_ui::tip(ui, rect, text);
+        };
+        for spot in Spot::all() {
+            tip(spot.rect(), spot.tip());
+        }
+        let under = self.pointer(ui, offset).and_then(EqSlider::at);
+        let stepped = self
+            .stepped
+            .filter(|(slider, until)| Instant::now() < *until && under == Some(*slider));
+        let moved = self.held.map(|(slider, _)| slider);
+        if let Some(slider) = moved.or(stepped.map(|(slider, _)| slider)) {
+            let id = egui::Id::new("moved slider");
+            egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), id, |ui| {
+                ui.add(egui::Label::new(describe(slider, view)).extend());
+            });
+            return;
+        }
+        if let Some(slider) = under {
+            let reset = match slider {
+                EqSlider::Band(_) => "0 dB".to_owned(),
+                EqSlider::Preamp => {
+                    let safe = view.curve.safe_preamp_db();
+                    format!("{safe:+.1} dB, as low as the curve needs")
+                }
+            };
+            let text = format!("{}\nDouble click: {reset}", describe(slider, view));
+            tip(slider.rect(), &text);
+        }
     }
 
-    /// Set slider `slider_idx` (0 = preamp, 1..=10 = bands) and push it
-    /// to the engine.
-    pub(super) fn set_slider(
-        &mut self,
-        slider_idx: usize,
-        gain: f32,
-        audio_engine: Option<&AudioEngine>,
-    ) {
-        if slider_idx == 0 {
-            self.curve.preamp_db = gain.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+    /// The cursor of the skin for this place, in skin pixels.
+    pub fn hot_area(&self, at: Pos2) -> HotArea {
+        if Spot::at(at) == Some(Spot::Close) {
+            HotArea::EqClose
+        } else if at.y < 14.0 {
+            HotArea::EqTitle
+        } else if EqSlider::at(at).is_some() {
+            HotArea::EqSlid
         } else {
-            self.curve = self.curve.with_band(slider_idx - 1, gain);
-            // The curve no longer is that of the preset. The preamp only
-            // plays it louder or softer.
-            self.current_preset_name = None;
-        }
-        self.send_curve(audio_engine);
-    }
-
-    pub(super) fn send_curve(&self, audio_engine: Option<&AudioEngine>) {
-        if let Some(engine) = audio_engine {
-            let _ = engine.send_command(AudioCommand::SetEqualizerCurve(self.curve));
+            HotArea::EqNormal
         }
     }
+}
 
-    /// File-dialog → parse `.eqf` → push bands + preamp through to the
-    /// engine. Errors are swallowed silently for now — wiring an error
-    /// surface for the EQ window would require a new `EqualizerAction`
-    /// variant; deferred until the user actually reports a bad file.
-    pub(super) fn handle_load_eqf(&mut self, audio_engine: Option<&AudioEngine>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Winamp EQ preset", &["eqf", "EQF"])
-            .pick_file()
-        else {
-            return;
-        };
-        let Ok(file) = std::fs::File::open(&path) else {
-            return;
-        };
-        let mut reader = std::io::BufReader::new(file);
-        let preset = match eqf::read(&mut reader) {
-            Ok(presets) => presets.into_iter().next(),
-            Err(e) => {
-                eprintln!("Failed to load .eqf {}: {}", path.display(), e);
-                None
-            }
-        };
-        let Some(preset) = preset else {
-            return;
-        };
-        self.curve = preset.curve.on(self.curve.bands);
-        // A user-loaded .eqf isn't one of our built-in presets, but
-        // we still want the dropdown to display *something* — use
-        // the .eqf's embedded preset name (or the filename stem when
-        // the file doesn't carry one).
-        self.current_preset_name = if preset.name.trim().is_empty() {
-            path.file_stem().map(|s| s.to_string_lossy().into_owned())
-        } else {
-            Some(preset.name)
-        };
-        self.send_curve(audio_engine);
-    }
-
-    /// File-dialog → write `.eqf` with the current bands + preamp under a
-    /// stock preset name. The user can rename the file from the save
-    /// dialog itself.
-    pub(super) fn handle_save_eqf(&self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Winamp EQ preset", &["eqf"])
-            .set_file_name("OneAmp.eqf")
-            .save_file()
-        else {
-            return;
-        };
-        let preset = EqualizerPreset {
-            // The preset name slot is metadata Winamp surfaces in its own
-            // EQ browser. Using the file stem keeps the in-archive name
-            // matching the on-disk filename without forcing the user to
-            // type it twice.
-            name: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("OneAmp")
-                .to_string(),
-            curve: self.curve,
-        };
-        let mut bytes = Vec::new();
-        let saved = eqf::write(&mut bytes, &preset)
-            .and_then(|()| oneamp_core::write_atomic(&path, &bytes).map_err(Into::into));
-        if let Err(e) = saved {
-            crate::dialog_util::show_error(&format!("Failed to save preset: {e}"));
-        }
-    }
+fn describe(slider: EqSlider, view: &EqualizerView) -> String {
+    let (name, db) = (slider.name(view.curve.bands), slider.of(&view.curve));
+    format!("{name}: {db:+.1} dB")
 }

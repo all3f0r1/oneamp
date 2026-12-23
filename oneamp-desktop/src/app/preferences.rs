@@ -4,7 +4,7 @@
 //! `MainWindowAction`s so both stay in sync.
 
 use super::{OneAmpApp, keymap};
-use crate::windows::MainWindowAction as A;
+use crate::windows::{EqualizerAction, MainWindowAction as A};
 use eframe::egui;
 use oneamp_core::EqBands;
 
@@ -160,24 +160,24 @@ impl OneAmpApp {
                             ui.add_space(8.0);
                             let mut auto = self.config.equalizer.auto;
                             if ui
-                                .checkbox(&mut auto, "AUTO: load each track's auto-load preset")
+                                .checkbox(&mut auto, "AUTO: some tracks have a curve of their own")
                                 .changed()
                             {
-                                actions.push(A::ToggleEqAuto);
+                                actions.push(A::Equalizer(EqualizerAction::ToggleAuto));
                             }
                             ui.label(format!(
-                                "{} track(s) have an auto-load preset (PRESETS > Auto-load for this track).",
+                                "{} track(s) so far: PRESETS > Save > For this track only.",
                                 self.config.equalizer.auto_presets.len()
                             ));
                             ui.add_space(8.0);
                             ui.strong("Your presets");
                             let names: Vec<String> = self
-                                .preset_manager
+                                .presets
                                 .iter()
                                 .map(|p| p.name.clone())
                                 .collect();
                             if names.is_empty() {
-                                ui.label("None yet — PRESETS > Save as preset…");
+                                ui.label("None yet: PRESETS > Save > As a preset…");
                             }
                             for name in names {
                                 ui.horizontal(|ui| {
@@ -260,32 +260,14 @@ impl OneAmpApp {
             self.set_eq_sliders(sliders);
         }
         if let Some((old, new)) = rename {
-            self.rename_user_preset(&old, new.trim());
+            self.rename_preset(&old, new.trim());
         }
         if let Some(name) = delete {
-            self.preset_manager.remove(&name);
-            self.save_preset_store();
+            self.presets.remove(&name);
+            self.save_presets();
         }
         for a in actions {
             self.handle_main_window_action(a, ctx);
-        }
-    }
-
-    fn rename_user_preset(&mut self, old: &str, new: &str) {
-        if new.is_empty() || new == old {
-            return;
-        }
-        if self.preset_manager.contains(new) {
-            self.push_toast(
-                format!("\"{new}\" already exists"),
-                std::time::Duration::from_millis(2000),
-            );
-            return;
-        }
-        if let Some(mut p) = self.preset_manager.remove(old) {
-            p.name = new.to_string();
-            self.preset_manager.add(p);
-            self.save_preset_store();
         }
     }
 }

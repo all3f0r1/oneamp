@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::wsz_ui::cursor::{CursorOverlay, HotArea};
-use super::wsz_ui::equalizer_window::EqualizerAction;
+pub use super::wsz_ui::equalizer_window::{EqSlider, EqualizerAction, EqualizerView};
 pub use super::wsz_ui::main_window::MainWindowAction;
 pub use super::wsz_ui::playlist_window::PlaylistAction;
 pub use super::wsz_ui::{EqualizerWindow, PlaylistWindow, WszMainWindow};
@@ -93,21 +93,13 @@ pub struct WszWindowCoordinator {
 }
 
 impl WszWindowCoordinator {
-    /// Build a coordinator with an initial equalizer state (used so the EQ
-    /// window can render the persisted curve from `AppConfig` immediately).
-    pub fn with_initial(
-        skin: WszSkin,
-        scale: f32,
-        custom_chrome: bool,
-        eq_curve: oneamp_core::EqCurve,
-        eq_enabled: bool,
-    ) -> Self {
+    pub fn new(skin: WszSkin, scale: f32, custom_chrome: bool) -> Self {
         let skin = Arc::new(skin);
 
         Self {
             main_window: WszMainWindow::new(skin.clone(), scale, custom_chrome),
             playlist_window: PlaylistWindow::new(skin.clone(), scale),
-            equalizer_window: EqualizerWindow::new(skin, scale, eq_curve, eq_enabled),
+            equalizer_window: EqualizerWindow::new(skin, scale),
             scale,
             show_playlist: false,
             show_equalizer: false,
@@ -140,13 +132,12 @@ impl WszWindowCoordinator {
         playlist_selected: &std::collections::BTreeSet<usize>,
         playlist_queued: &[Option<usize>],
         menu: crate::wsz_ui::components::MenuContext,
-        user_eq_presets: Vec<oneamp_core::equalizer_presets::EqualizerPreset>,
+        equalizer: &EqualizerView,
         playlist_display_format: &str,
     ) -> WindowActions {
         let always_on_top = menu.always_on_top;
         if !events.is_empty() {
             self.main_window.update(events);
-            self.equalizer_window.update(events);
             self.playlist_window.update(events);
         }
 
@@ -164,39 +155,36 @@ impl WszWindowCoordinator {
             .set_focused(self.active == Win::Equalizer);
         self.playlist_window
             .set_focused(self.active == Win::Playlist);
-        self.equalizer_window.set_user_presets(user_eq_presets);
         self.main_window.set_menu_context(menu);
 
         let mut main_actions = self.main_window.show(ctx, audio_engine);
         let mut playlist_action = PlaylistAction::None;
         if self.detached {
             self.track_main_window(ctx);
-            let (eq_action, pl_action) = self.show_detached(
+            let (eq_actions, pl_action) = self.show_detached(
                 ctx,
-                audio_engine,
                 always_on_top,
+                equalizer,
                 playlist_entries,
                 playlist_current,
                 playlist_selected,
                 playlist_queued,
                 playlist_display_format,
             );
-            main_actions.extend(eq_action);
+            main_actions.extend(eq_actions);
             playlist_action = pl_action;
         } else {
             for (win, rows) in self.stack() {
-                let top = rows.start as u32;
                 match win {
                     Win::Main => {}
-                    Win::Equalizer => match self.equalizer_window.show(ctx, audio_engine, top) {
-                        Some(EqualizerAction::Close) => self.toggle_equalizer(),
-                        Some(other) => main_actions.push(eq_action_to_main(other)),
-                        None => {}
-                    },
+                    Win::Equalizer => {
+                        let actions = self.equalizer_window.show(ctx, equalizer, rows.start);
+                        main_actions.extend(actions);
+                    }
                     Win::Playlist => {
                         playlist_action = self.playlist_window.show(
                             ctx,
-                            top,
+                            rows.start as u32,
                             playlist_entries,
                             playlist_current,
                             playlist_selected,
@@ -275,33 +263,24 @@ impl WszWindowCoordinator {
 
     /// The size the window of the player needs, in points.
     fn target_viewport_size(&self) -> egui::Vec2 {
-        let mut height = 0.0_f32;
-        for (win, rows) in self.stack() {
-            height = height.max(rows.end);
-            if win == Win::Equalizer {
-                // The open list of presets hangs below it.
-                let list = self.equalizer_window.preset_menu_overlay_extra_skin();
-                height = height.max(rows.end + list as f32);
-            }
-        }
+        let height = self.stack().last().map_or(0.0, |(_, rows)| rows.end);
         Vec2::new(275.0, height) * self.scale
     }
 
-    /// Render EQ and playlist as their own OS viewports. Returns the EQ's
-    /// main-window-level action (save-preset dialog) and the playlist
-    /// action, mirroring the docked path.
+    /// Render EQ and playlist as their own OS viewports, and return what is
+    /// asked for in them.
     #[allow(clippy::too_many_arguments)]
     fn show_detached(
         &mut self,
         ctx: &egui::Context,
-        audio_engine: Option<&oneamp_core::AudioEngine>,
         always_on_top: bool,
+        equalizer: &EqualizerView,
         entries: &[oneamp_core::PlaylistEntry],
         current: Option<usize>,
         selected: &std::collections::BTreeSet<usize>,
         queued: &[Option<usize>],
         display_format: &str,
-    ) -> (Option<MainWindowAction>, PlaylistAction) {
+    ) -> (Vec<MainWindowAction>, PlaylistAction) {
         let ppp = ctx.pixels_per_point();
         let scale = self.scale;
         // Viewport rect in points for a sub-window.
@@ -330,34 +309,26 @@ impl WszWindowCoordinator {
                 .with_taskbar(false)
                 .with_window_type(egui::X11WindowType::Utility)
         };
-        let mut main_action = None;
+        let mut main_actions = Vec::new();
         let mut playlist_action = PlaylistAction::None;
 
         if self.show_equalizer
-            && let Some(mut rect) = viewport_rect(self, Win::Equalizer)
+            && let Some(rect) = viewport_rect(self, Win::Equalizer)
         {
-            // The preset dropdown paints below the EQ floor; grow the OS
-            // window so it isn't clipped.
-            let overflow = self.equalizer_window.preset_menu_overlay_extra_skin();
-            rect.max.y += overflow as f32 * self.scale;
             if self.spawned_at[0].is_none() {
                 self.enforce_until[0] = ctx.input(|i| i.time) + 0.5;
             }
             let spawn = *self.spawned_at[0].get_or_insert(rect.min);
-            let (action, closed) = ctx.show_viewport_immediate(
+            let (actions, closed) = ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(EQ_VIEWPORT),
                 builder("OneAmp Equalizer", spawn, rect),
                 |cctx, _| {
                     self.sub_viewport_frame(cctx, Win::Equalizer, rect.size());
-                    let action = self.equalizer_window.show(cctx, audio_engine, 0);
-                    (action, cctx.input(|i| i.viewport().close_requested()))
+                    let actions = self.equalizer_window.show(cctx, equalizer, 0.0);
+                    (actions, cctx.input(|i| i.viewport().close_requested()))
                 },
             );
-            match action {
-                Some(EqualizerAction::Close) => self.show_equalizer = false,
-                Some(other) => main_action = Some(eq_action_to_main(other)),
-                None => {}
-            }
+            main_actions = actions;
             if closed {
                 self.show_equalizer = false;
             }
@@ -400,7 +371,7 @@ impl WszWindowCoordinator {
             self.spawned_at[1] = None;
         }
         self.snap_settled_windows(ctx);
-        (main_action, playlist_action)
+        (main_actions, playlist_action)
     }
 
     /// Per-frame bookkeeping inside a detached sub-window: keep its
@@ -469,7 +440,7 @@ impl WszWindowCoordinator {
     fn window_size(&self, win: Win) -> Vec2 {
         match win {
             Win::Main => self.main_window.size(),
-            Win::Equalizer => Vec2::new(275.0, EqualizerWindow::HEIGHT as f32),
+            Win::Equalizer => EqualizerWindow::SIZE,
             Win::Playlist => Vec2::new(275.0, self.playlist_window.height_skin() as f32),
         }
     }
@@ -492,7 +463,7 @@ impl WszWindowCoordinator {
             Win::Equalizer => self.offsets[0].unwrap_or(Vec2::new(0.0, below_main)),
             Win::Playlist => self.offsets[1].unwrap_or_else(|| {
                 let below_eq = if self.show_equalizer {
-                    EqualizerWindow::HEIGHT as f32
+                    EqualizerWindow::SIZE.y
                 } else {
                     0.0
                 };
@@ -809,12 +780,9 @@ impl WszWindowCoordinator {
         self.show_playlist |= playlist;
     }
 
-    /// Briefly highlight the EQ band the user picked by Shift+clicking
-    /// the spectrum visualiser. The paint code reads
-    /// `flash_band` and renders a glow around that slider for ~1.5 s.
-    /// Idempotent — calling it again resets the timer.
-    pub fn flash_eq_band(&mut self, hz: f32) {
-        self.equalizer_window.flash_band(hz);
+    /// Point out a band of the equalizer for a moment.
+    pub fn flash_eq_band(&mut self, band: usize) {
+        self.equalizer_window.flash_band(band);
     }
 
     /// Borrow the main window so the app can poke at its visualiser mode
@@ -831,31 +799,9 @@ impl WszWindowCoordinator {
         self.main_window.skin()
     }
 
-    /// Snapshot of the EQ window's currently-applied preset name, if
-    /// any. Returns `None` when the EQ has been edited manually since
-    /// the last preset apply, when no EQ window exists (shouldn't
-    /// happen post-init), or when the user hasn't picked a preset
-    /// this session. Polled by the app each frame so the persisted
-    /// `EqualizerConfig::current_preset` field stays in sync.
-    pub fn equalizer_current_preset(&self) -> Option<&str> {
-        self.equalizer_window.current_preset()
-    }
-
-    /// Push the persisted preset name back into the EQ window at
-    /// boot. Mirrors what was saved last session so the dropdown's
-    /// "currently selected" indicator survives a relaunch.
-    pub fn set_equalizer_current_preset(&mut self, name: Option<String>) {
-        self.equalizer_window.set_current_preset(name);
-    }
-
     /// What the title display of the main window shows.
     pub fn set_title(&mut self, title: String) {
         self.main_window.set_title(title);
-    }
-
-    /// Mirror the app-owned EQ AUTO state onto the AUTO button.
-    pub fn set_eq_auto(&mut self, on: bool) {
-        self.equalizer_window.set_auto(on);
     }
 
     /// Which window's key bindings apply: the soft-focused visible one.
@@ -890,7 +836,7 @@ impl WszWindowCoordinator {
         let (x, y) = (at.x as i32, at.y as i32);
         match win {
             Win::Main => self.main_window.hot_area(at),
-            Win::Equalizer => eq_window_hot_area(x, y),
+            Win::Equalizer => self.equalizer_window.hot_area(at),
             Win::Playlist => playlist_window_hot_area(x, y, self.playlist_window.height_skin()),
         }
     }
@@ -914,41 +860,6 @@ impl WszWindowCoordinator {
         let skin = self.main_window.skin();
         self.cursor_overlay.paint(ctx, skin, area);
     }
-}
-
-/// EQ-window actions the app handles, in the shared action vocabulary.
-fn eq_action_to_main(a: EqualizerAction) -> MainWindowAction {
-    use EqualizerAction as E;
-    match a {
-        E::SaveAsUserPreset => MainWindowAction::OpenSavePresetDialog,
-        E::ToggleAuto => MainWindowAction::ToggleEqAuto,
-        E::SaveAutoPreset => MainWindowAction::SaveEqAutoPreset,
-        E::RemoveAutoPreset => MainWindowAction::RemoveEqAutoPreset,
-        // Close is handled by the coordinator itself.
-        E::Close => MainWindowAction::ToggleEqualizer,
-    }
-}
-
-/// Pick a `HotArea` for a pointer at sub-window-local `(x, y)` inside the
-/// equalizer window.
-fn eq_window_hot_area(x: i32, y: i32) -> HotArea {
-    if hit(x, y, 264, 3, 9, 9) {
-        return HotArea::EqClose;
-    }
-    // Title bar drag area.
-    if (0..14).contains(&y) {
-        return HotArea::EqTitle;
-    }
-    // 11 vertical sliders (preamp + 10 bands) at y=38..101, 14×63 each.
-    let track_x: [u32; 11] = [21, 78, 96, 114, 132, 150, 168, 186, 204, 222, 240];
-    if (38..101).contains(&y) {
-        for &tx in track_x.iter() {
-            if hit(x, y, tx, 38, 14, 63) {
-                return HotArea::EqSlid;
-            }
-        }
-    }
-    HotArea::EqNormal
 }
 
 /// Pick a `HotArea` for a pointer at sub-window-local `(x, y)` inside the
@@ -990,9 +901,7 @@ mod tests {
     fn another_skin_changes_nothing_else() {
         use crate::wsz_ui::main_window::VisualizerMode::Oscilloscope;
         let skin = WszSkin::synthetic_default();
-        let mut w =
-            WszWindowCoordinator::with_initial(skin.clone(), 1.0, false, Default::default(), true);
-        w.set_equalizer_current_preset(Some("Mine".into()));
+        let mut w = WszWindowCoordinator::new(skin.clone(), 1.0, false);
         w.main_window.set_visualizer_mode(Oscilloscope);
         w.set_playlist_height(290);
 
@@ -1000,7 +909,6 @@ mod tests {
         other.metadata.name = "Other".into();
         w.set_skin(other);
         assert_eq!(w.active_skin().metadata.name, "Other");
-        assert_eq!(w.equalizer_current_preset(), Some("Mine"));
         assert_eq!(w.main_window.visualizer_mode(), Oscilloscope);
         assert_eq!(w.playlist_height(), 290);
     }
@@ -1009,7 +917,7 @@ mod tests {
     fn the_mini_mode_hides_the_windows_below_until_it_is_left() {
         let ctx = egui::Context::default();
         let skin = WszSkin::synthetic_default();
-        let mut w = WszWindowCoordinator::with_initial(skin, 2.0, true, Default::default(), true);
+        let mut w = WszWindowCoordinator::new(skin, 2.0, true);
         w.set_equalizer_visible(true);
         w.set_playlist_visible(true);
         assert_eq!(w.target_viewport_size(), Vec2::new(550.0, 928.0));
@@ -1037,7 +945,7 @@ mod tests {
     fn windows_attached_below_follow_the_edge_of_the_mini_mode() {
         let ctx = egui::Context::default();
         let skin = WszSkin::synthetic_default();
-        let mut w = WszWindowCoordinator::with_initial(skin, 1.0, true, Default::default(), true);
+        let mut w = WszWindowCoordinator::new(skin, 1.0, true);
         w.set_detached(true);
         w.set_equalizer_visible(true);
         w.set_playlist_visible(true);

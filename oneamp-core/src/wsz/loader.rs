@@ -260,7 +260,7 @@ impl WszLoader {
     /// Sections per Winamp spec:
     /// - `[Normal]` → main.bmp (full atlas)
     /// - `[WindowShade]` → titlebar.bmp shade strip (y=0..14)
-    /// - `[Equalizer]` → eqmain.bmp window (y=0..116)
+    /// - `[Equalizer]` → window of eqmain.bmp and eqmain_iso.bmp (y=0..116)
     /// - `[EqualizerWS]` → eq_ex.bmp window (y=0..14)
     fn apply_region_masks(skin: &mut WszSkin) {
         if let Some(region) = skin.region_by_name("Normal").cloned()
@@ -268,13 +268,15 @@ impl WszLoader {
         {
             main.apply_region_mask(&region);
         }
-        if let Some(region) = skin.region_by_name("Equalizer").cloned()
-            && let Some(eq) = skin.bitmaps.get_mut(&SkinComponent::EqMain)
-        {
-            // eqmain.bmp is 275×~313 — only the top 116 rows are the
-            // visible window, the rest holds sprite frames that must
-            // remain opaque.
-            eq.apply_region_mask_in_rect(&region, 0, 0, 275, 116);
+        if let Some(region) = skin.region_by_name("Equalizer").cloned() {
+            for sheet in [SkinComponent::EqMain, SkinComponent::EqMainIso] {
+                // eqmain.bmp is 275×~313 — only the top 116 rows are the
+                // visible window, the rest holds sprite frames that must
+                // remain opaque.
+                if let Some(eq) = skin.bitmaps.get_mut(&sheet) {
+                    eq.apply_region_mask_in_rect(&region, 0, 0, 275, 116);
+                }
+            }
         }
         if let Some(region) = skin.region_by_name("WindowShade").cloned()
             && let Some(tb) = skin.bitmaps.get_mut(&SkinComponent::TitleBar)

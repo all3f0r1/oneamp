@@ -1,16 +1,5 @@
-//! Modal "Save EQ preset as…" dialog.
-//!
-//! Triggered from the EQ window's PRESETS dropdown when the user
-//! picks the "Save as preset…" row. Asks for a free-form name and
-//! returns it to the app, which then writes the current band curve +
-//! preamp into the `PresetManager` and flushes the JSON store.
-//!
-//! Why a dedicated dialog and not the file-save path that "Save as
-//! .eqf…" already uses: .eqf is a single-preset binary format meant
-//! for cross-application exchange (Winamp / Audacious / DeaDBeeF).
-//! User presets live alongside the built-ins in one JSON store so
-//! they appear in the dropdown without a per-file pick — quicker
-//! recall, fewer files to manage.
+//! Asks for the name under which a curve of the equalizer is kept: PRESETS,
+//! Save, As a preset.
 
 use crate::dialog_util::{ConfirmChoice, DialogOutcome, DialogView, confirm_buttons};
 use egui::Key;
@@ -18,16 +7,17 @@ use egui::Key;
 pub type Outcome = DialogOutcome<String>;
 
 pub struct PresetNameDialog {
-    pub name: String,
-    pub error: Option<String>,
+    name: String,
+    /// Those of the presets there are already.
+    taken: Vec<String>,
     last_size_sent: Option<egui::Vec2>,
 }
 
 impl PresetNameDialog {
-    pub fn new() -> Self {
+    pub fn new(taken: Vec<String>) -> Self {
         Self {
             name: String::new(),
-            error: None,
+            taken,
             last_size_sent: None,
         }
     }
@@ -64,24 +54,18 @@ impl DialogView for PresetNameDialog {
                 .desired_width(avail)
                 .hint_text("e.g. Bedroom Bass"),
         );
-        let enter_pressed = edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-
-        if let Some(err) = &self.error {
-            ui.add_space(4.0);
-            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), err);
-        }
+        let enter = edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
+        let name = self.name.trim();
+        let taken = self.taken.iter().any(|other| other == name);
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            match confirm_buttons(ui, "Save") {
-                ConfirmChoice::Accept if !self.name.trim().is_empty() => {
-                    *outcome = DialogOutcome::Accepted(self.name.trim().to_string());
-                }
-                ConfirmChoice::Cancel => *outcome = DialogOutcome::Cancelled,
-                _ => {}
-            }
-            if enter_pressed && !self.name.trim().is_empty() {
-                *outcome = DialogOutcome::Accepted(self.name.trim().to_string());
+            // One slip of the finger more to lose the one of that name.
+            let choice = confirm_buttons(ui, if taken { "Replace" } else { "Save" });
+            if choice == ConfirmChoice::Cancel {
+                *outcome = DialogOutcome::Cancelled;
+            } else if !name.is_empty() && (choice == ConfirmChoice::Accept || enter && !taken) {
+                *outcome = DialogOutcome::Accepted(name.to_owned());
             }
         });
     }

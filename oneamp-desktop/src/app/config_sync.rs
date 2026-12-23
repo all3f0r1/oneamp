@@ -69,9 +69,6 @@ impl OneAmpApp {
         c.equalizer.enabled = self.state.equalizer.enabled;
         // The global curve, not an auto-loaded preset that's playing.
         c.equalizer.curve = self.global_eq();
-        // The EQ window owns the preset name: set on a preset click,
-        // cleared on a manual band drag.
-        c.equalizer.current_preset = self.windows.equalizer_current_preset().map(String::from);
         c.playback.volume = self.state.volume.level;
         c.playback.muted = self.state.volume.muted;
         c.playback.balance = self.state.volume.balance;

@@ -5,7 +5,7 @@
 //! cheat-sheet is generated from this table.
 
 use crate::audio::Transport as T;
-use crate::windows::MainWindowAction as A;
+use crate::windows::{EqSlider, EqualizerAction as E, MainWindowAction as A};
 use egui::Key;
 use serde::{Deserialize, Serialize};
 
@@ -44,11 +44,6 @@ pub enum Command {
     RemoveSelected,
     SelectAll,
     QueueSelected,
-    // Equalizer window
-    EqBand { band: usize, up: bool },
-    EqPreamp { up: bool },
-    EqToggle,
-    EqAuto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,29 +341,40 @@ fn common() -> Vec<Binding> {
         b(
             k(Key::Backtick),
             Equalizer,
-            C::EqPreamp { up: true },
+            C::Action(A::Equalizer(E::StepSlider(EqSlider::Preamp, 1.0))),
             "Preamp up / down",
         ),
         b(
             k(Key::Tab),
             Equalizer,
-            C::EqPreamp { up: false },
+            C::Action(A::Equalizer(E::StepSlider(EqSlider::Preamp, -1.0))),
             "Preamp up / down",
         ),
-        b(k(Key::N), Equalizer, C::EqToggle, "Equalizer on / off"),
-        b(k(Key::A), Equalizer, C::EqAuto, "EQ AUTO on / off"),
+        b(
+            k(Key::N),
+            Equalizer,
+            C::Action(A::Equalizer(E::ToggleEnabled)),
+            "Equalizer on / off",
+        ),
+        b(
+            k(Key::A),
+            Equalizer,
+            C::Action(A::Equalizer(E::ToggleAuto)),
+            "EQ AUTO on / off",
+        ),
     ];
     for band in 0..10 {
+        let step = |by| C::Action(A::Equalizer(E::StepSlider(EqSlider::Band(band), by)));
         v.push(b(
             k(EQ_UP_KEYS[band]),
             Equalizer,
-            C::EqBand { band, up: true },
+            step(1.0),
             "EQ band up: 1-0",
         ));
         v.push(b(
             k(EQ_DOWN_KEYS[band]),
             Equalizer,
-            C::EqBand { band, up: false },
+            step(-1.0),
             "EQ band down: Q-P",
         ));
     }
@@ -478,7 +484,11 @@ pub fn help_rows(profile: KeyProfile) -> Vec<(Scope, String, &'static str)> {
     let mut rows: Vec<(Scope, String, &'static str)> = Vec::new();
     for bnd in bindings(profile) {
         // EQ band rows already name their keys in the label.
-        let keys = if matches!(bnd.command, Command::EqBand { .. }) {
+        let is_band = matches!(
+            bnd.command,
+            Command::Action(A::Equalizer(E::StepSlider(EqSlider::Band(_), _)))
+        );
+        let keys = if is_band {
             String::new()
         } else {
             chord_label(bnd.chord)
@@ -542,7 +552,10 @@ mod tests {
         ));
         assert!(matches!(
             r(k(Key::R), Scope::Equalizer),
-            Some(Command::EqBand { band: 3, up: false })
+            Some(Command::Action(A::Equalizer(E::StepSlider(
+                EqSlider::Band(3),
+                -1.0
+            ))))
         ));
         // J and F3 both open Jump to file.
         assert!(matches!(

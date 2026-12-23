@@ -56,7 +56,7 @@ pub(crate) fn tip(ui: &egui::Ui, rect: egui::Rect, text: &str) {
     let small = ui.ctx().screen_rect().height() < 60.0;
     if !(small && floating_tip(ui, text)) {
         egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), r.id, |ui| {
-            ui.label(text);
+            ui.add(egui::Label::new(text).extend());
         });
     }
 }
@@ -64,10 +64,9 @@ pub(crate) fn tip(ui: &egui::Ui, rect: egui::Rect, text: &str) {
 /// `text` below the pointer, in a window of its own. False when the system
 /// doesn't tell where the player is, as on Wayland.
 fn floating_tip(ui: &egui::Ui, text: &str) -> bool {
-    let (window, pointer, screen) = ui.ctx().input(|i| {
-        let v = i.viewport();
-        (v.inner_rect, i.pointer.latest_pos(), v.monitor_size)
-    });
+    let (window, pointer) = ui
+        .ctx()
+        .input(|i| (i.viewport().inner_rect, i.pointer.latest_pos()));
     let (Some(window), Some(pointer)) = (window, pointer) else {
         return false;
     };
@@ -77,7 +76,7 @@ fn floating_tip(ui: &egui::Ui, text: &str) -> bool {
     let size = size.size() + frame.total_margin().sum() + egui::Vec2::splat(2.0);
 
     let pointer = window.min + pointer.to_vec2();
-    let room = components::main_menu::around(pointer, screen.unwrap_or(egui::Vec2::INFINITY));
+    let room = components::menu::around(pointer, components::menu::screen_size(ui.ctx()));
     // From the pointer: below it, or above at the bottom of the screen.
     let below = 20.0;
     let corner = egui::vec2(
@@ -113,6 +112,24 @@ fn floating_tip(ui: &egui::Ui, text: &str) -> bool {
         },
     );
     true
+}
+
+/// The buttons of the mouse that went down (`true`) or up since the last
+/// frame. One after the other, each where it happened: when the computer is
+/// busy several come at once, and the pointer is somewhere else by then.
+pub(crate) fn mouse_buttons(ui: &egui::Ui) -> Vec<(egui::Pos2, egui::PointerButton, bool)> {
+    ui.input(|i| {
+        let events = i.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => Some((*pos, *button, *pressed)),
+            _ => None,
+        });
+        events.collect()
+    })
 }
 
 /// The mouse wheel in whole notches. A touchpad gives fractions of them,

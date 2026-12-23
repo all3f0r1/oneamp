@@ -14,7 +14,7 @@ use eframe::egui;
 use oneamp_core::{AudioCommand, RepeatMode};
 
 /// The next multiple of `step` from `value` on, downwards if it is negative.
-fn next_multiple(value: f32, step: f32) -> f32 {
+pub(super) fn next_multiple(value: f32, step: f32) -> f32 {
     // Percents don't come out whole of a fraction: 0.55 is 55.000004 %.
     ((value / step + 0.001).floor() + 1.0) * step
 }
@@ -133,11 +133,9 @@ impl OneAmpApp {
             MainWindowAction::TogglePlaylist => {
                 self.windows.toggle_playlist();
             }
-            MainWindowAction::ToggleEqAuto => self.toggle_eq_auto(),
+            MainWindowAction::Equalizer(action) => self.equalizer(action),
             MainWindowAction::ShowPreferences => self.preferences_open = true,
             MainWindowAction::JumpToFile => self.open_jump_dialog(),
-            MainWindowAction::SaveEqAutoPreset => self.save_eq_auto_preset(),
-            MainWindowAction::RemoveEqAutoPreset => self.remove_eq_auto_preset(),
             MainWindowAction::ToggleDetachedWindows => {
                 if super::detached_windows_supported() {
                     let on = !self.windows.is_detached();
@@ -183,16 +181,9 @@ impl OneAmpApp {
             }
             MainWindowAction::OpenEqualizerAt(hz) => {
                 self.windows.set_equalizer_visible(true);
-                self.windows.flash_eq_band(hz);
+                let bands = self.state.equalizer.curve.bands;
+                self.windows.flash_eq_band(bands.nearest(hz));
                 self.mark_dirty();
-            }
-            MainWindowAction::OpenSavePresetDialog => {
-                // Idempotent: re-clicking "Save as preset…" while the
-                // modal is already up shouldn't stack a second one.
-                if self.preset_name_dialog.is_none() {
-                    self.preset_name_dialog =
-                        Some(crate::preset_name_dialog::PresetNameDialog::new());
-                }
             }
             MainWindowAction::SetReplayGainMode(mode) => {
                 self.config.replaygain = mode;
@@ -502,26 +493,6 @@ impl OneAmpApp {
                     self.playlist.toggle_queued(idx);
                 }
             }
-            C::EqBand { band, up } => {
-                let curve = self.state.equalizer.curve;
-                let step = if up { 1.0 } else { -1.0 };
-                let curve = curve.with_band(band, curve.gains_db[band] + step);
-                self.audio
-                    .send_command(AudioCommand::SetEqualizerCurve(curve));
-                self.windows.set_equalizer_current_preset(None);
-            }
-            C::EqPreamp { up } => {
-                let mut curve = self.state.equalizer.curve;
-                curve.preamp_db += if up { 1.0 } else { -1.0 };
-                self.audio
-                    .send_command(AudioCommand::SetEqualizerCurve(curve.sanitized()));
-            }
-            C::EqToggle => {
-                self.audio.send_command(AudioCommand::SetEqualizerEnabled(
-                    !self.state.equalizer.enabled,
-                ));
-            }
-            C::EqAuto => self.toggle_eq_auto(),
         }
     }
 

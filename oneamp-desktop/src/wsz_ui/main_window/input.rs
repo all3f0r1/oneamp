@@ -48,22 +48,7 @@ impl WszMainWindow {
     ) {
         self.move_window(ui, offset, actions);
 
-        // One after the other, each where it happened: when the computer is
-        // busy several come at once, and the pointer is somewhere else by
-        // then.
-        let buttons: Vec<(Pos2, PointerButton, bool)> = ui.input(|i| {
-            let events = i.events.iter().filter_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } => Some((*pos, *button, *pressed)),
-                _ => None,
-            });
-            events.collect()
-        });
-        for (at, button, pressed) in buttons {
+        for (at, button, pressed) in crate::wsz_ui::mouse_buttons(ui) {
             let at = self.to_skin(at, offset);
             match (button, pressed) {
                 (_, true) => self.press(at, button),
@@ -72,14 +57,20 @@ impl WszMainWindow {
                     if let Some(spot) = self.pressed.take()
                         && self.spot_at(at) == Some(spot)
                     {
-                        actions.extend(self.click(ui, spot, at));
+                        actions.extend(self.click(ui, spot, at, offset));
                     }
                     self.release_sliders(actions);
                 }
                 (PointerButton::Secondary, false) => {
                     let still = self.right_pressed.take();
-                    if still.is_some_and(|from| from.distance(at) < 4.0) {
-                        self.open_menu(at);
+                    if still.is_some_and(|from| from.distance(at) < 4.0)
+                        && Rect::from_min_size(Pos2::ZERO, self.size()).contains(at)
+                    {
+                        let kind = match self.spot_at(at) {
+                            Some(Spot::Visualizer | Spot::VisualizerMenu) => MenuKind::Visualizer,
+                            _ => MenuKind::Main,
+                        };
+                        self.open_menu(kind, at, offset);
                     }
                 }
                 _ => {}
@@ -118,7 +109,7 @@ impl WszMainWindow {
     }
 
     fn press(&mut self, at: Pos2, button: PointerButton) {
-        let menu_was_open = self.main_menu.dismiss();
+        let menu_was_open = self.menu.dismiss();
         match button {
             PointerButton::Primary => {
                 self.pressed = self
@@ -137,14 +128,10 @@ impl WszMainWindow {
         }
     }
 
-    fn open_menu(&mut self, at: Pos2) {
-        if Rect::from_min_size(Pos2::ZERO, self.size()).contains(at) {
-            let kind = match self.spot_at(at) {
-                Some(Spot::Visualizer | Spot::VisualizerMenu) => MenuKind::Visualizer,
-                _ => MenuKind::Main,
-            };
-            self.main_menu.open(kind, at);
-        }
+    fn open_menu(&mut self, kind: MenuKind, at: Pos2, offset: Pos2) {
+        self.menu_kind = kind;
+        self.menu
+            .open(offset + at.to_vec2() * self.renderer.get_scale());
     }
 
     /// The volume and the balance follow the thumb; the track only goes
@@ -199,19 +186,19 @@ impl WszMainWindow {
         }
     }
 
-    fn click(&mut self, ui: &Ui, spot: Spot, at: Pos2) -> Option<MainWindowAction> {
+    fn click(&mut self, ui: &Ui, spot: Spot, at: Pos2, offset: Pos2) -> Option<MainWindowAction> {
         use MainWindowAction as A;
         // Menus open next to what opens them.
         let place = self.spots().find(|(other, _)| *other == spot)?.1;
         let Rect { min, max } = place;
         match spot {
-            Spot::Menu => self
-                .main_menu
-                .open(MenuKind::Main, Pos2::new(min.x, max.y + 1.0)),
-            Spot::Options => self.main_menu.open(MenuKind::Main, Pos2::new(max.x, min.y)),
-            Spot::VisualizerMenu => self
-                .main_menu
-                .open(MenuKind::Visualizer, Pos2::new(max.x, min.y)),
+            Spot::Menu => {
+                self.open_menu(MenuKind::Main, Pos2::new(min.x, max.y + 1.0), offset);
+            }
+            Spot::Options => self.open_menu(MenuKind::Main, Pos2::new(max.x, min.y), offset),
+            Spot::VisualizerMenu => {
+                self.open_menu(MenuKind::Visualizer, Pos2::new(max.x, min.y), offset);
+            }
             Spot::Minimize => ui
                 .ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),

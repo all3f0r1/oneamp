@@ -33,6 +33,9 @@ pub enum SkinComponent {
     Text,
     Pledit,
     EqMain,
+    /// `eqmain_iso.bmp` — Winamp 5.5+: `eqmain.bmp` for the bands of ISO,
+    /// whose frequencies it has under the sliders.
+    EqMainIso,
     EqEx,
     /// `mb.bmp` — minibrowser frame (pre-2.9, almost never used).
     Mb,
@@ -67,6 +70,7 @@ impl SkinComponent {
             "text.bmp" => Some(Self::Text),
             "pledit.bmp" => Some(Self::Pledit),
             "eqmain.bmp" => Some(Self::EqMain),
+            "eqmain_iso.bmp" => Some(Self::EqMainIso),
             "eq_ex.bmp" => Some(Self::EqEx),
             "mb.bmp" => Some(Self::Mb),
             "avs.bmp" => Some(Self::Avs),

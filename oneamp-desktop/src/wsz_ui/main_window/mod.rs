@@ -4,8 +4,9 @@ mod paint;
 mod spots;
 
 use super::components::{
-    Clock, MainMenu, MenuContext, Slider, TitleScroller, Visualizer, menu_items,
+    Clock, Menu, MenuContext, MenuKind, Slider, TitleScroller, Visualizer, menu_items,
 };
+use super::equalizer_window::EqualizerAction;
 use super::renderer::WszRenderer;
 use crate::audio::Transport;
 use egui::{Context, Pos2, Vec2};
@@ -103,18 +104,7 @@ pub enum MainWindowAction {
     /// Shift+click on the spectrum: open the equalizer and show the band
     /// closest to that frequency.
     OpenEqualizerAt(f32),
-    /// User clicked "Save as preset…" in the EQ window's PRESETS
-    /// dropdown. The app opens the `PresetNameDialog`; on accept it
-    /// pushes the new preset into `PresetManager` and refreshes the
-    /// EQ window's user-preset list.
-    OpenSavePresetDialog,
-    /// Flip EQ AUTO: apply the playing track's auto-load preset, or go
-    /// back to the global curve.
-    ToggleEqAuto,
-    /// Tie the current EQ curve to the playing track (auto-load).
-    SaveEqAutoPreset,
-    /// Forget the playing track's auto-load preset.
-    RemoveEqAutoPreset,
+    Equalizer(EqualizerAction),
     /// Pick the ReplayGain reference (Off / Track / Album / Auto).
     SetReplayGainMode(oneamp_core::ReplayGainMode),
     /// Audio → ReplayGain → "Analyze untagged files": measure playlist
@@ -250,7 +240,9 @@ pub struct WszMainWindow {
     balance: Option<f32>,
     /// Changed with a click on it, as in Winamp.
     visualizer_mode: VisualizerMode,
-    main_menu: MainMenu,
+    menu: Menu,
+    /// Which one it is, once open.
+    menu_kind: MenuKind,
     menu_context: Option<MenuContext>,
     /// Soft-focus flag pushed in by the coordinator: the OS only knows about
     /// the shared viewport, so this is how main goes "inactive" when the user
@@ -292,7 +284,8 @@ impl WszMainWindow {
             volume: None,
             balance: None,
             visualizer_mode: VisualizerMode::Spectrum,
-            main_menu: MainMenu::default(),
+            menu: Menu::new("oneamp_main_menu"),
+            menu_kind: MenuKind::Main,
             menu_context: None,
             // Start focused — fresh launch should show the active titlebar
             // until the user clicks into a docked sub-window.
@@ -365,6 +358,13 @@ impl WszMainWindow {
         self.title_scroller.set_text(title);
     }
 
+    /// Show `message` for a moment, in place of the title; or `short`, in
+    /// that of the time, in mini mode.
+    pub fn show_message(&mut self, message: String, short: String) {
+        self.title_scroller.show_message(message);
+        self.notice = Some((short, Instant::now() + NOTICE));
+    }
+
     /// Soft-focus setter pushed in by the coordinator, see `soft_focused`.
     pub fn set_soft_focused(&mut self, focused: bool) {
         self.soft_focused = focused;
@@ -415,10 +415,11 @@ impl WszMainWindow {
 
     /// What was picked in the open menu.
     fn show_menu(&mut self, ctx: &Context) -> Option<MainWindowAction> {
-        let kind = self.main_menu.is_open()?;
-        let items = menu_items(kind, self.menu_context.as_ref()?);
-        self.main_menu
-            .render(ctx, self.renderer.get_scale(), &items)
+        if !self.menu.is_open() {
+            return None;
+        }
+        let items = menu_items(self.menu_kind, self.menu_context.as_ref()?);
+        self.menu.show(ctx, self.renderer.get_scale(), &items)
     }
 
     pub fn update(&mut self, events: &[AudioEvent]) {
@@ -451,8 +452,7 @@ impl WszMainWindow {
                         } else {
                             (format!("Volume: {percent}"), percent)
                         };
-                        self.title_scroller.show_message(message);
-                        self.notice = Some((notice, Instant::now() + NOTICE));
+                        self.show_message(message, notice);
                     }
                 }
                 AudioEvent::BalanceUpdated(balance) => {

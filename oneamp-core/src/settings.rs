@@ -74,13 +74,25 @@ impl EqCurve {
         curve
     }
 
+    pub fn with_gains(self, gains_db: [f32; 10]) -> Self {
+        self.change(|c| c.gains_db = gains_db)
+    }
+
     /// With one slider moved.
     pub fn with_band(self, band: usize, db: f32) -> Self {
-        self.change(|c| {
-            if let Some(gain) = c.gains_db.get_mut(band) {
-                *gain = db;
-            }
-        })
+        let mut gains_db = self.gains_db;
+        if let Some(gain) = gains_db.get_mut(band) {
+            *gain = db;
+        }
+        self.with_gains(gains_db)
+    }
+
+    /// Whether the sliders are where `other` puts them. The preamp only makes
+    /// it louder or softer.
+    pub fn is_like(&self, other: &Self) -> bool {
+        let wanted = other.on(self.bands).gains_db;
+        let mut gains = self.gains_db.iter().zip(wanted);
+        gains.all(|(is, wanted)| (is - wanted).abs() < 0.05)
     }
 
     /// The same curve, on the sliders of other bands.
@@ -318,6 +330,24 @@ mod tests {
         let s = AudioSettings::from_json(r#"{"mono":true}"#).unwrap();
         assert!(s.mono);
         assert_eq!(s.version, AudioSettings::VERSION);
+    }
+
+    #[test]
+    fn one_preset_is_heard_until_a_slider_is_moved() {
+        use crate::EqualizerPreset;
+        for bands in [EqBands::Iso, EqBands::Winamp] {
+            for preset in EqualizerPreset::built_in() {
+                let mut curve = preset.curve.on(bands);
+                curve.preamp_db = 1.0;
+                let like: Vec<_> = EqualizerPreset::built_in()
+                    .iter()
+                    .filter(|other| curve.is_like(&other.curve))
+                    .collect();
+                assert_eq!(like, [preset]);
+                let moved = curve.with_band(3, curve.gains_db[3] + 0.1);
+                assert!(!moved.is_like(&preset.curve));
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 mod audio_loop;
 mod config_sync;
-mod eq_auto;
+mod equalizer;
 mod import;
 mod input;
 pub(crate) mod keymap;
@@ -20,7 +20,7 @@ use skin::load_skin_from_config;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
-use oneamp_core::{AudioCommand, EqualizerPreset};
+use oneamp_core::AudioCommand;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -117,28 +117,6 @@ fn visualizer_to_config(v: VisualizerMode) -> VisualizerModeConfig {
 /// outcome any integer-snap strategy would produce.
 pub fn pick_render_scale(native_ppp: f32) -> f32 {
     native_ppp.ceil().max(1.0)
-}
-
-/// File path of the user-preset JSON. Sits alongside `config.json` and
-/// `resume.json` in the OS config dir so the per-user state lives in
-/// one predictable place.
-fn user_presets_path() -> Option<std::path::PathBuf> {
-    crate::config::AppConfig::config_path()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("eq_presets.json")))
-}
-
-/// The presets the user saved. A file that can't be read is kept under
-/// another name: the next preset that is saved starts a new one.
-fn load_user_presets() -> oneamp_core::PresetManager {
-    let Some(path) = user_presets_path() else {
-        return Default::default();
-    };
-    oneamp_core::PresetManager::load(&path).unwrap_or_else(|e| {
-        eprintln!("{}: {e:#}", path.display());
-        let _ = std::fs::rename(&path, path.with_extension("json.broken"));
-        Default::default()
-    })
 }
 
 /// Build the filtered view of the playlist for the current frame.
@@ -494,12 +472,8 @@ pub struct OneAmpApp {
     /// initial focus has been delivered.
     playlist_filter_focus_pending: bool,
 
-    /// User-defined EQ presets, persisted at
-    /// `<config_dir>/oneamp/eq_presets.json`. Loaded at boot and
-    /// pushed into the EQ window each frame so the PRESETS dropdown
-    /// renders them after the built-ins. Saving a new one through the
-    /// modal name dialog appends here and re-flushes the JSON.
-    preset_manager: oneamp_core::PresetManager,
+    /// The curves of the equalizer that the user saved.
+    presets: oneamp_core::PresetManager,
 
     /// Modal "Save EQ preset…" name-prompt dialog. `Some` while the
     /// user is typing; drained when they hit Save or Cancel.
@@ -608,13 +582,8 @@ impl OneAmpApp {
             cc.egui_ctx.clone(),
             skin.font_data.as_ref().map(|font| &font[..]),
         );
-        let mut windows = WszWindowCoordinator::with_initial(
-            skin,
-            render_scale / native_ppp,
-            use_custom_chrome,
-            config.equalizer.on_sliders(),
-            config.equalizer.enabled,
-        );
+        let mut windows =
+            WszWindowCoordinator::new(skin, render_scale / native_ppp, use_custom_chrome);
         // Restore last session's docked layout. The coordinator's resize
         // pass on the first frame folds these into `target_viewport_size`,
         // so the OS viewport comes up sized for both the player and any
@@ -636,9 +605,6 @@ impl OneAmpApp {
         windows
             .main_window_mut()
             .set_show_remaining(config.show_remaining);
-        // Restore last session's picked preset name so the EQ
-        // dropdown remembers the selection.
-        windows.set_equalizer_current_preset(config.equalizer.current_preset.clone());
 
         // Apply persisted audio state to the audio thread so playback starts
         // with the user's saved equalizer curve, volume, balance, … — one
@@ -741,7 +707,7 @@ impl OneAmpApp {
             playlist_filter: String::new(),
             playlist_filter_open: false,
             playlist_filter_focus_pending: false,
-            preset_manager: load_user_presets(),
+            presets: equalizer::load_presets(),
             preset_name_dialog: None,
             resume: crate::resume_store::default_path()
                 .map(|p| crate::resume_store::ResumeStore::load(&p))
@@ -803,44 +769,6 @@ impl OneAmpApp {
                 Ok(()) => self.saved_session = live,
                 Err(e) => eprintln!("Failed to save session: {}", e),
             }
-        }
-    }
-
-    /// Snapshot the live EQ curve under `name` as a new user preset
-    /// and persist the store. Rejects empty names and built-in name
-    /// collisions; on either case we surface an in-app toast and
-    /// leave the dialog re-openable so the user can pick a different
-    /// name without losing their typing. On success the EQ window
-    /// renders the new entry on the next frame via the per-frame
-    /// `user_eq_presets` push in `collect_actions`.
-    fn commit_user_preset(&mut self, name: String) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        if EqualizerPreset::built_in().iter().any(|p| p.name == name) {
-            self.push_toast(
-                format!("\"{}\" is a built-in preset — pick another name.", name),
-                std::time::Duration::from_millis(2400),
-            );
-            return;
-        }
-        self.preset_manager.add(EqualizerPreset {
-            name: name.clone(),
-            curve: self.state.equalizer.curve,
-        });
-        self.save_preset_store();
-        self.push_toast(
-            format!("Saved preset \"{}\"", name),
-            std::time::Duration::from_millis(1800),
-        );
-    }
-
-    fn save_preset_store(&self) {
-        if let Some(path) = user_presets_path()
-            && let Err(e) = self.preset_manager.save(&path)
-        {
-            eprintln!("Failed to save preset store: {}", e);
         }
     }
 
@@ -1401,7 +1329,6 @@ impl eframe::App for OneAmpApp {
             None => queued_all,
         };
 
-        self.windows.set_eq_auto(self.config.equalizer.auto);
         let actions = self.windows.collect_actions(
             ctx,
             self.audio.engine(),
@@ -1411,7 +1338,7 @@ impl eframe::App for OneAmpApp {
             selected_view,
             &queued_view,
             menu,
-            self.preset_manager.iter().cloned().collect(),
+            &equalizer::view(&self.state, &self.config.equalizer, &self.presets),
             &self.config.playlist_display_format,
         );
 
@@ -1586,12 +1513,7 @@ impl eframe::App for OneAmpApp {
             }
         }
 
-        // Preset name dialog: drains on Save / Cancel. On Save we
-        // snapshot the live EQ band curve + preamp into a new
-        // `EqualizerPreset`, push it through `PresetManager`, and
-        // flush the JSON. The EQ window picks it up on the next
-        // frame via the per-frame `user_eq_presets` arg into
-        // `collect_actions`.
+        // A name for the curve of the equalizer.
         if let Some(mut dlg) = self.preset_name_dialog.take() {
             match dlg.show(ctx, self.windows.active_skin()) {
                 crate::preset_name_dialog::Outcome::None => {
@@ -1599,7 +1521,7 @@ impl eframe::App for OneAmpApp {
                 }
                 crate::preset_name_dialog::Outcome::Cancelled => {}
                 crate::preset_name_dialog::Outcome::Accepted(name) => {
-                    self.commit_user_preset(name);
+                    self.save_preset(name);
                 }
             }
         }

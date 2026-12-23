@@ -14,10 +14,9 @@ pub struct EqualizerConfig {
     /// On the bands it was made for.
     #[serde(flatten)]
     pub curve: EqCurve,
-    pub current_preset: Option<String>,
-    /// EQ AUTO: load the track's auto-load preset when it plays.
+    /// Whether the tracks with a curve of their own play with it.
     pub auto: bool,
-    /// Auto-load presets keyed by track path.
+    /// These curves, by the id of the track: its path.
     pub auto_presets: std::collections::BTreeMap<String, EqCurve>,
 }
 
@@ -30,7 +29,6 @@ impl Default for EqualizerConfig {
                 bands: EqBands::Winamp,
                 ..Default::default()
             },
-            current_preset: None,
             auto: false,
             auto_presets: Default::default(),
         }
@@ -632,7 +630,6 @@ mod tests {
                 EqBands::Iso,
                 [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
             ),
-            current_preset: Some("Mine".into()),
             ..Default::default()
         };
         let json = serde_json::to_string(&config).unwrap();

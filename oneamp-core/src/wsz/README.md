@@ -110,6 +110,7 @@ Enum representing standard Winamp skin components:
 - `Balance` - Balance slider
 - `Pledit` - Playlist editor window
 - `EqMain` - Equalizer window
+- `EqMainIso` - The same for the ISO frequencies, in some skins
 
 #### `BitmapAtlas`
 

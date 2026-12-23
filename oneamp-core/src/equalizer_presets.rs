@@ -118,15 +118,34 @@ impl PresetManager {
         crate::write_atomic(path, &json).context("cannot write the presets")
     }
 
-    /// Whether a preset is called this, one of OneAmp's included.
+    /// Whether the user has a preset of that name.
     pub fn contains(&self, name: &str) -> bool {
         self.custom_presets.contains_key(name)
-            || EqualizerPreset::built_in().iter().any(|p| p.name == name)
     }
 
-    /// Replaces the user's preset of that name.
+    /// Replaces the one of that name.
     pub fn add(&mut self, preset: EqualizerPreset) {
         self.custom_presets.insert(preset.name.clone(), preset);
+    }
+
+    /// Next to one of the same name, as `Rock (2)`, unless that has the same
+    /// curve.
+    pub fn add_beside(&mut self, mut preset: EqualizerPreset) {
+        let name = match preset.name.trim() {
+            "" => "Preset",
+            name => name,
+        }
+        .to_owned();
+        preset.name = name.clone();
+        let mut number = 1;
+        while let Some(other) = self.custom_presets.get(&preset.name) {
+            if other.curve == preset.curve {
+                return;
+            }
+            number += 1;
+            preset.name = format!("{name} ({number})");
+        }
+        self.add(preset);
     }
 
     pub fn remove(&mut self, name: &str) -> Option<EqualizerPreset> {
@@ -174,13 +193,44 @@ mod tests {
         assert_eq!(back, presets);
         let names: Vec<_> = back.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
-        assert!(back.contains("a") && back.contains("Rock") && !back.contains("c"));
+        assert!(back.contains("a") && !back.contains("c"));
         assert_eq!(back.remove("a").unwrap().name, "a");
         assert!(!back.contains("a"));
 
         std::fs::write(&path, "{").unwrap();
         assert!(PresetManager::load(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_preset_of_the_same_name_is_kept_beside() {
+        let preset = |name: &str, db| EqualizerPreset {
+            name: name.into(),
+            curve: EqCurve::new(EqBands::Winamp, [db; 10]),
+        };
+        let mut presets = PresetManager::default();
+        for (name, db) in [
+            ("Rock", 1.0),
+            ("Rock", 2.0),
+            ("Rock", 2.0),
+            (" Rock ", 3.0),
+            ("Rock", 1.0),
+            ("", 1.0),
+            ("", 1.0),
+        ] {
+            presets.add_beside(preset(name, db));
+        }
+        let all: Vec<_> = presets
+            .iter()
+            .map(|p| (p.name.as_str(), p.curve.gains_db[0]))
+            .collect();
+        let wanted = [
+            ("Preset", 1.0),
+            ("Rock", 1.0),
+            ("Rock (2)", 2.0),
+            ("Rock (3)", 3.0),
+        ];
+        assert_eq!(all, wanted);
     }
 
     /// OneAmp 1.4 didn't say which bands: there was one kind.
