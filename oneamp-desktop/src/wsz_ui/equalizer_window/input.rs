@@ -170,6 +170,11 @@ impl EqualizerWindow {
         }
     }
 
+    /// Whether nothing is there that takes a click, in skin pixels.
+    pub fn is_empty_at(&self, at: Pos2) -> bool {
+        Spot::at(at).is_none() && EqSlider::at(at).is_none()
+    }
+
     /// The cursor of the skin for this place, in skin pixels.
     pub fn hot_area(&self, at: Pos2) -> HotArea {
         if Spot::at(at) == Some(Spot::Close) {

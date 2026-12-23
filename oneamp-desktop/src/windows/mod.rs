@@ -81,8 +81,12 @@ pub struct WszWindowCoordinator {
     /// Last time each window (main, EQ, playlist) was moved by the user.
     /// Once it has been still for `SNAP_SETTLE`, it snaps magnetically.
     moved_at: [Option<f64>; 3],
-    /// Press on a sub-window title bar that may turn into a move.
-    title_press: Option<(Win, Pos2)>,
+    /// Whether the windows are moved by themselves: the system gave them no
+    /// border.
+    custom_chrome: bool,
+    /// Where the mouse went down on a handle of a sub-window, in points of the
+    /// viewport that shows it: it may turn into a move.
+    handle_press: Option<(egui::ViewportId, Pos2)>,
     /// Key events received by a detached sub-window, replayed into the
     /// root viewport next frame so global shortcuts keep working
     /// whichever OS window has keyboard focus.
@@ -113,7 +117,8 @@ impl WszWindowCoordinator {
             spawned_at: [None, None],
             enforce_until: [0.0; 2],
             moved_at: [None; 3],
-            title_press: None,
+            custom_chrome,
+            handle_press: None,
             forwarded_keys: Vec::new(),
             forwarded_modifiers: egui::Modifiers::NONE,
             forwarded_drops: Vec::new(),
@@ -174,6 +179,9 @@ impl WszWindowCoordinator {
             main_actions.extend(eq_actions);
             playlist_action = pl_action;
         } else {
+            if self.custom_chrome {
+                self.move_by_handles(ctx, |this, at| this.window_at(at));
+            }
             for (win, rows) in self.stack() {
                 match win {
                     Win::Main => {}
@@ -494,15 +502,48 @@ impl WszWindowCoordinator {
         Some((main + self.offset(win) * ppp * self.scale) / ppp)
     }
 
-    /// True when `local` (window-local points) is on a draggable part of
-    /// a sub-window's title bar, i.e. not on its close button.
-    fn in_drag_strip(&self, win: Win, local: Pos2) -> bool {
-        let s = self.scale;
-        let (x, y) = (local.x / s, local.y / s);
+    /// Whether a sub-window is moved by what is at `at`, in skin pixels.
+    fn is_handle(&self, win: Win, at: Pos2) -> bool {
         match win {
+            // It sees to that itself.
             Win::Main => false,
-            Win::Equalizer => y < 14.0 && x < 264.0,
-            Win::Playlist => y < 20.0 && x < 254.0,
+            Win::Equalizer => self.equalizer_window.is_empty_at(at),
+            Win::Playlist => at.y < 20.0 && at.x < 254.0,
+        }
+    }
+
+    /// Have the system move the window of `ctx` when a sub-window in it is
+    /// dragged by a handle. `find` tells which one is at a place, and where in
+    /// it.
+    fn move_by_handles(
+        &mut self,
+        ctx: &egui::Context,
+        find: impl Fn(&Self, Pos2) -> Option<(Win, Pos2)>,
+    ) {
+        let id = ctx.viewport_id();
+        let (pressed, down, pointer) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.latest_pos(),
+            )
+        });
+        let Some(pointer) = pointer else {
+            return;
+        };
+        if pressed {
+            let on_handle = find(self, pointer).is_some_and(|(win, at)| self.is_handle(win, at));
+            self.handle_press = on_handle.then_some((id, pointer));
+        }
+        let Some((_, from)) = self.handle_press.filter(|(of, _)| *of == id) else {
+            return;
+        };
+        if !down {
+            self.handle_press = None;
+        } else if from.distance(pointer) > 2.0 {
+            // Once: more would lock the pointer in a move that never ends.
+            self.handle_press = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
 
@@ -551,31 +592,8 @@ impl WszWindowCoordinator {
     /// Inside a sub-window's viewport: start a WM move from its title
     /// bar, and pick up where the user left it.
     fn track_sub_window(&mut self, cctx: &egui::Context, win: Win) {
-        let (pressed, down, pointer, outer, now) = cctx.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.latest_pos(),
-                i.viewport().outer_rect.map(|r| r.min),
-                i.time,
-            )
-        });
-        if pressed
-            && let Some(p) = pointer
-            && self.in_drag_strip(win, p)
-        {
-            self.title_press = Some((win, p));
-        }
-        if let Some((w, start)) = self.title_press
-            && w == win
-        {
-            if !down {
-                self.title_press = None;
-            } else if pointer.is_some_and(|p| (p - start).length() > 2.0) {
-                self.title_press = None;
-                cctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-        }
+        self.move_by_handles(cctx, |this, at| Some((win, at / this.scale)));
+        let (outer, now) = cctx.input(|i| (i.viewport().outer_rect.map(|r| r.min), i.time));
         let k = win as usize - 1;
         let ppp = cctx.pixels_per_point();
         let px_per_skin = ppp * self.scale;
