@@ -45,9 +45,10 @@ Delivery URL families (from the web transport design):
 * HLS (`master.m3u8` …): needs a segmented adapter as
   `MediaLocation::Custom` — not provided by OneAmp.
 
-Prefer direct stream for music the device can decode (symphonia: MP3,
-AAC/ALAC in MP4, FLAC, Vorbis, WAV, AIFF, CAF, MKA); ask the server for a
-progressive (non-HLS) transcode otherwise.
+Prefer direct stream for music the engine can decode (MP3, AAC, HE-AAC,
+ALAC, FLAC, Opus, Vorbis and PCM; bare or in MP4, Ogg, Matroska, WebM, WAV,
+AIFF and CAF); ask the server for a progressive (non-HLS) transcode
+otherwise.
 
 ## Access: implementing `AccessProvider` on playback capabilities
 

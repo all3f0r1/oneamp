@@ -25,7 +25,7 @@
     </p>
     <p>What's in the box:</p>
     <ul>
-      <li>Symphonia decoding: MP3, FLAC, OGG Vorbis, WAV, AAC, M4A / MP4, ALAC</li>
+      <li>Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF, also in M4A, Ogg, Matroska / WebM and CAF</li>
       <li>Native pixel-perfect Winamp 2.x .wsz skin rendering, hot-swappable via Alt+S</li>
       <li>10-band RBJ-biquad equalizer at ISO 266 octave centres (±20 dB, constant-Q, click-free coefficient ramping) with 16 built-in presets and .eqf import / export</li>
       <li>Per-preset auto-preamp so heavy presets (Bass Boost, Hip-Hop, Club, Metal) never trip the brickwall limiter</li>

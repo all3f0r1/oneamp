@@ -183,10 +183,6 @@ impl Media {
         self.desc.timeline_offset.as_secs_f64()
     }
 
-    fn rate(&self) -> u32 {
-        self.info.as_ref().map_or(44100, |i| i.rate)
-    }
-
     fn seekable(&self) -> bool {
         self.info.as_ref().is_some_and(|i| i.seekable)
     }
@@ -217,8 +213,7 @@ impl Media {
             let epoch = self.worker.epoch();
             match msg {
                 WorkerMsg::Ready(info) => {
-                    let rate = f64::from(info.rate);
-                    let start = self.offset() + info.start_frame as f64 / rate;
+                    let start = self.offset() + info.start.as_secs_f64();
                     self.carry_secs = start;
                     self.decoded_secs = start;
                     self.info = Some(info);
@@ -231,8 +226,8 @@ impl Media {
                     self.queued.push_back(block);
                 }
                 WorkerMsg::Block { .. } => {}
-                WorkerMsg::Seeked { epoch: e, frame } if e == epoch => {
-                    let t = self.offset() + frame as f64 / f64::from(self.rate());
+                WorkerMsg::Seeked { epoch: e, at } if e == epoch => {
+                    let t = self.offset() + at.as_secs_f64();
                     self.carry_secs = t;
                     self.decoded_secs = t;
                     notices.push(Notice::Seeked);
@@ -1061,9 +1056,8 @@ impl Core {
         if cur.failed.is_some() {
             return self.retry_current(pos, Some(id));
         }
-        let frame =
-            ((pos - cur.desc.timeline_offset).as_secs_f64() * f64::from(cur.rate())).round() as u64;
-        let epoch = cur.worker.seek(frame);
+        let to = pos - cur.desc.timeline_offset;
+        let epoch = cur.worker.seek(to);
         cur.seeking = Some((epoch, Some(id)));
         cur.queued.clear();
         cur.carry.clear();
@@ -1083,7 +1077,7 @@ impl Core {
         }
         self.end_action = None;
         if let Some(p) = self.pipeline.as_mut() {
-            p.restart(if frame == 0 {
+            p.restart(if to.is_zero() {
                 Entry::TrackStart
             } else {
                 Entry::MidTrack
@@ -1355,8 +1349,8 @@ impl Core {
             && cur.failed.is_none()
         {
             let off = cur.offset();
-            let frame = ((pos - off).max(0.0) * f64::from(info.rate)).round() as u64;
-            let epoch = cur.worker.seek(frame);
+            let to = Duration::from_secs_f64((pos - off).max(0.0));
+            let epoch = cur.worker.seek(to);
             cur.seeking = Some((epoch, None));
             cur.queued.clear();
             cur.carry.clear();

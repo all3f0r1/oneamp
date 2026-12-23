@@ -156,6 +156,12 @@ impl ChannelLayout {
         Self::from_speakers(list)
     }
 
+    /// 7.1 with five speakers in front, as in cinemas.
+    #[cfg(feature = "player")]
+    pub(crate) fn has_center_pair(&self) -> bool {
+        Self::from_mask(0xff).is_some_and(|wide| *self == wide)
+    }
+
     pub fn channels(&self) -> u16 {
         u16::from(self.count)
     }

@@ -17,6 +17,8 @@
 //! split, the capability matrix and the Tesserafin integration guide.
 
 pub mod atomic_write;
+#[cfg(feature = "player")]
+mod demux;
 pub mod dsp;
 pub mod eqf;
 pub mod equalizer;
@@ -95,7 +97,8 @@ pub use http_client::HttpConfig;
 pub use http_stream::is_stream_url;
 #[cfg(feature = "player")]
 pub use media::{
-    CancelToken, Delivery, MediaDescriptor, MediaId, MediaLocation, MediaMetadata, SourceFactory,
+    AUDIO_EXTENSIONS, CancelToken, Delivery, MediaDescriptor, MediaId, MediaLocation,
+    MediaMetadata, SourceFactory,
 };
 #[cfg(feature = "system-output")]
 pub use output::cpal::list_output_devices;

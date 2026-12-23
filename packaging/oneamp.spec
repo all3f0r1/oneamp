@@ -51,8 +51,9 @@ and the whole thing stays out of your way.
 Deliberately not a media library, not a CD ripper, not an iPod sync tool,
 not a podcast subscription manager. It's a music player. It plays music.
 
-Decodes MP3, FLAC, OGG Vorbis, WAV, AAC, M4A/MP4, and ALAC via Symphonia +
-rodio. Ships a 10-band RBJ-biquad equalizer at ISO 266 octave centres
+Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF, also in
+M4A, Ogg, Matroska / WebM and CAF.
+Ships a 10-band RBJ-biquad equalizer at ISO 266 octave centres
 (constant-Q, click-free, 16 built-in presets, .eqf import/export) with
 per-preset auto-preamp so heavy curves don't trip the brickwall limiter.
 HTTP/HTTPS internet-radio + podcast streaming with live ICY metadata.

@@ -49,7 +49,8 @@ pub(crate) fn open(
         MediaLocation::Custom(factory) => {
             let source = factory.open(cancel)?;
             let len = source.byte_len();
-            let mut player = SymphoniaPlayer::open(source, &desc.format)?;
+            let mut player =
+                SymphoniaPlayer::open_source(source, &desc.format, factory.is_local())?;
             let track = TrackInfo::assemble(desc, &mut player, len);
             Ok(plain(player, track, false))
         }

@@ -12,6 +12,7 @@ use crate::track::TrackInfo;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 #[cfg(feature = "http")]
 use crate::http_stream::{IcySnapshot, ReconnectSnapshot};
@@ -25,8 +26,8 @@ pub(crate) struct SourceInfo {
     pub live: bool,
     pub source_bits: Option<u32>,
     pub total_frames: Option<u64>,
-    /// Frame playback actually starts at (after the initial seek).
-    pub start_frame: u64,
+    /// Where playback actually starts (after the initial seek).
+    pub start: Duration,
     #[cfg(feature = "http")]
     pub icy: Option<IcySnapshot>,
     #[cfg(feature = "http")]
@@ -36,14 +37,14 @@ pub(crate) struct SourceInfo {
 pub(crate) enum WorkerMsg {
     Ready(Box<SourceInfo>),
     Block { epoch: u32, block: Block },
-    Seeked { epoch: u32, frame: u64 },
+    Seeked { epoch: u32, at: Duration },
     SeekFailed { epoch: u32, error: PlayerError },
     End { epoch: u32 },
     Failed { epoch: u32, error: PlayerError },
 }
 
 enum Ctrl {
-    Seek { frame: u64, epoch: u32 },
+    Seek { to: Duration, epoch: u32 },
 }
 
 /// Counters the worker updates for diagnostics.
@@ -67,10 +68,6 @@ impl Drop for DecoderWorker {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
-}
-
-fn to_frames(d: std::time::Duration, rate: u32) -> u64 {
-    (d.as_secs_f64() * f64::from(rate)).round() as u64
 }
 
 impl DecoderWorker {
@@ -136,10 +133,10 @@ impl DecoderWorker {
 
     /// Ask for a seek; returns the epoch blocks of the new position
     /// carry. Blocks from older epochs are stale.
-    pub fn seek(&mut self, frame: u64) -> u32 {
+    pub fn seek(&mut self, to: Duration) -> u32 {
         self.epoch += 1;
         let _ = self.ctrl.send(Ctrl::Seek {
-            frame,
+            to,
             epoch: self.epoch,
         });
         self.epoch
@@ -175,7 +172,6 @@ fn run(
         reconnect,
         reconnects,
     } = opened;
-    let rate = player.sample_rate();
     let seekable = player.is_seekable() && !live && desc.seekable != Some(false);
 
     // Start position: reached before anything is decoded for output.
@@ -185,8 +181,7 @@ fn run(
             PlayerError::invalid("start position is before the delivered part of the media"),
         );
     }
-    let start = desc.start_position - desc.timeline_offset;
-    let mut start_frame = 0;
+    let mut start = desc.start_position - desc.timeline_offset;
     if !start.is_zero() {
         if !seekable {
             return fail(
@@ -194,20 +189,20 @@ fn run(
                 PlayerError::unsupported("cannot start mid-media on a source that cannot seek"),
             );
         }
-        match player.seek_to_frame(to_frames(start, rate)) {
-            Ok(f) => start_frame = f,
+        match player.seek(start) {
+            Ok(at) => start = at,
             Err(e) => return fail(0, e),
         }
     }
 
     let info = SourceInfo {
-        rate,
+        rate: player.sample_rate(),
         layout: player.layout(),
         seekable,
         live,
         source_bits: player.source_bits(),
         total_frames: player.total_frames(),
-        start_frame,
+        start,
         track,
         #[cfg(feature = "http")]
         icy,
@@ -238,11 +233,11 @@ fn run(
         } else {
             ctrl.try_recv().ok()
         };
-        if let Some(Ctrl::Seek { frame, epoch: e }) = cmd {
+        if let Some(Ctrl::Seek { to, epoch: e }) = cmd {
             epoch = e;
             idle = false;
-            let msg = match player.seek_to_frame(frame) {
-                Ok(f) => WorkerMsg::Seeked { epoch, frame: f },
+            let msg = match player.seek(to) {
+                Ok(at) => WorkerMsg::Seeked { epoch, at },
                 Err(error) => WorkerMsg::SeekFailed { epoch, error },
             };
             if tx.send(msg).is_err() {
@@ -262,10 +257,10 @@ fn run(
                 select! {
                     send(tx, msg) -> r => if r.is_err() { return },
                     recv(ctrl) -> c => match c {
-                        Ok(Ctrl::Seek { frame, epoch: e }) => {
+                        Ok(Ctrl::Seek { to, epoch: e }) => {
                             epoch = e;
-                            let msg = match player.seek_to_frame(frame) {
-                                Ok(f) => WorkerMsg::Seeked { epoch, frame: f },
+                            let msg = match player.seek(to) {
+                                Ok(at) => WorkerMsg::Seeked { epoch, at },
                                 Err(error) => WorkerMsg::SeekFailed { epoch, error },
                             };
                             if tx.send(msg).is_err() {

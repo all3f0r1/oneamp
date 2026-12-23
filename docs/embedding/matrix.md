@@ -54,13 +54,26 @@ local HTTP server, not a real device or network.
 
 ## Formats (gapless claims)
 
-| format | exact length after decoding | evidence |
-|---|---|---|
-| WAV / FLAC | yes | T `codec_gapless`, engine tests |
-| MP3 (LAME/Xing) | yes | T `codec_gapless` |
-| Ogg Vorbis | yes | T `codec_gapless` |
-| AAC in MP4 | **no** — priming/padding kept (symphonia ignores `elst`) | T `codec_gapless::aac_in_mp4_is_not_gapless_yet` |
-| ALAC, AIFF, CAF | not tested | — |
+Each encoded from a sound whose formula is known, and compared with it:
+T `formats::each_format_comes_out_whole_and_in_its_place`.
+
+| format | exact start and length |
+|---|---|
+| WAV, AIFF, FLAC, ALAC (bare, Ogg, MP4, CAF, Matroska) | yes |
+| MP3 with a LAME tag | yes |
+| AAC in MP4 with an edit list or an iTunes tag, in CAF | yes |
+| Vorbis in Ogg and WebM | yes |
+| Opus in Ogg, WebM and MP4, up to 7.1 | yes |
+| MP3 without a tag, MP2, ADTS AAC, fragmented MP4 without an edit list | what the encoder added at the start stays: nothing in the file says how much |
+| HE-AAC, HE-AAC v2 | R: full band, rate, channels and length on conformance streams |
+
+| on all of them | evidence |
+|---|---|
+| a seek gives what playing up to there would | T `formats::going_somewhere_gives_what_playing_up_to_there_does`: to the sample; Opus within −90 dBFS; lossy formats in Matroska within the millisecond its clock has |
+| remote files are opened and entered with small reads | T `formats::little_is_read_of_a_remote_file` |
+| a damaged packet costs its own length | T `formats::a_damaged_packet_costs_no_more_than_itself` |
+| no damage panics, hangs or gives NaN | T `formats::no_damage_stops_the_player`; R > 900 000 damaged files |
+| files joined together, chained Ogg, format changes on the way | T `formats::files_joined_end_to_end_…`, `engine_local::a_media_that_changes_its_format_…` |
 
 ## Processor, desktop players, other platforms
 
@@ -81,5 +94,10 @@ local HTTP server, not a real device or network.
 * `MultichannelMode::Passthrough` disables EQ, loudness, balance, mono.
 * Pump threads stuck in a stalled socket outlive cancellation until the
   body timeout (ranged) or the OS (live).
-* AAC-in-MP4 gapless needs edit-list support in symphonia.
+* A remote MP3 or ADTS stream of varying bitrate without an index is
+  entered at about the place asked for (≤ 0.35 s off in tests).
+* Files joined together: over HTTP, the length is that of the first when
+  less than 256 KiB follow it. Everything plays.
+* HE-AAC streams that need six patches of the upper band where the standard
+  allows five play that part without its upper half.
 * HLS/DASH need a host adapter.

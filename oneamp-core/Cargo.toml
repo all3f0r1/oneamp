@@ -30,7 +30,7 @@ rustdoc-args = ["--enable-index-page", "-Z", "unstable-options"]
 [features]
 default = ["desktop", "system-output"]
 desktop = ["player", "http", "skins", "tags"]
-player = ["dep:symphonia", "dep:rubato", "dep:ebur128", "dep:crossbeam-channel", "dep:arc-swap", "dep:rustfft", "dep:ringbuf"]
+player = ["dep:symphonia", "dep:aac-decoder-symphonia", "dep:symphonia-opus", "dep:rubato", "dep:ebur128", "dep:crossbeam-channel", "dep:arc-swap", "dep:rustfft", "dep:ringbuf"]
 system-output = ["player", "dep:cpal", "dep:pulseaudio", "dep:audio_thread_priority"]
 http = ["player", "dep:ureq"]
 skins = ["dep:zip", "dep:image"]
@@ -42,6 +42,8 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 
 symphonia = { workspace = true, optional = true }
+aac-decoder-symphonia = { workspace = true, optional = true }
+symphonia-opus = { workspace = true, optional = true }
 cpal = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
 ebur128 = { workspace = true, optional = true }
@@ -89,7 +91,7 @@ name = "threads"
 required-features = ["player", "http"]
 
 [[test]]
-name = "codec_gapless"
+name = "formats"
 required-features = ["player"]
 
 [[test]]

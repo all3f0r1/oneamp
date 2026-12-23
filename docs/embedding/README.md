@@ -66,7 +66,9 @@ What the host owns, and the library never re-models:
 
 Segmented delivery (HLS, DASH) is not a byte stream and is refused by the
 HTTP transport (`ErrorCategory::Unsupported`); a host that needs it
-supplies an adapter as `MediaLocation::Custom(SourceFactory)`.
+supplies an adapter as `MediaLocation::Custom(SourceFactory)`. A factory
+whose bytes cost nothing to read (a file, a descriptor) says so in
+`is_local`: some lengths and places can only be found by reading it all.
 
 ## Describing media
 
@@ -233,9 +235,8 @@ seconds" clamp any more.
   applies to the media after it.
 * **Gapless**: same pipeline format → the output is untouched and the
   next media's first sample follows the last one (tested sample-exact,
-  local and remote). Formats with exact gapless data: WAV/AIFF/FLAC/ALAC
-  by construction, MP3 (LAME/Xing), Ogg Vorbis — tested. AAC in MP4 is
-  *not*: symphonia ignores the `elst` edit list (a test pins this).
+  local and remote). What an encoder added is cut in every format that
+  says how much it is: see "Formats" in [`matrix.md`](matrix.md).
 * **Output policy**: `NativePerMedia` (desktop default) opens the output
   at each media's rate; a format change reopens it without host action
   (short gap). `Fixed { rate, channels }` converts every media (sinc

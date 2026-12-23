@@ -109,19 +109,28 @@ impl FormatHint {
     }
 }
 
+/// The files that can be played, by extension.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "mp2", "flac", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "alac", "wav", "aif",
+    "aiff", "aifc", "caf", "mka", "webm",
+];
+
 /// Map a MIME type to the extension symphonia's probe keys on. `None`
 /// for unknown types — the probe then sniffs the content.
 pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
     let primary = mime.split(';').next()?.trim().to_ascii_lowercase();
     Some(match primary.as_str() {
-        "audio/mpeg" | "audio/mp3" => "mp3",
-        "audio/aac" | "audio/aacp" => "aac",
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/mpeg" | "audio/mp3" | "audio/x-mp3" | "audio/mp2" => "mp3",
+        "audio/aac" | "audio/aacp" | "audio/x-aac" => "aac",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/x-m4b" => "m4a",
         "audio/flac" | "audio/x-flac" => "flac",
-        "audio/ogg" | "application/ogg" | "audio/opus" => "ogg",
-        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
-        "audio/x-matroska" | "audio/webm" => "mka",
-        "audio/aiff" | "audio/x-aiff" => "aiff",
+        "audio/opus" | "audio/x-opus+ogg" => "opus",
+        "audio/ogg" | "application/ogg" | "audio/x-vorbis+ogg" | "audio/x-flac+ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav",
+        "audio/x-matroska" | "audio/matroska" => "mka",
+        "audio/webm" => "webm",
+        "audio/aiff" | "audio/x-aiff" | "audio/x-aifc" => "aiff",
+        "audio/x-caf" => "caf",
         _ => return None,
     })
 }
@@ -171,6 +180,12 @@ pub trait SourceFactory: Send + Sync + std::fmt::Debug {
         &self,
         cancel: &CancelToken,
     ) -> Result<Box<dyn symphonia::core::io::MediaSource>, PlayerError>;
+
+    /// Whether reading all of it takes no time, as from a disk. A file that
+    /// doesn't state its length is read through to know it then.
+    fn is_local(&self) -> bool {
+        false
+    }
 }
 
 /// Where the bytes come from.

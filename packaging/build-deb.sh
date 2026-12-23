@@ -102,7 +102,8 @@ Description: $DESCRIPTION
  no "smart" anything. It's a music player. It plays music.
  .
  Features:
-  - Decodes MP3, FLAC, OGG Vorbis, WAV, AAC, M4A/MP4, ALAC (Symphonia)
+  - Plays MP3, AAC and HE-AAC, Opus, Vorbis, FLAC, ALAC, WAV and AIFF,
+    also in M4A, Ogg, Matroska / WebM and CAF
   - Native pixel-perfect rendering of Winamp 2.x .wsz skins, hot-swappable
   - 10-band RBJ-biquad equalizer (ISO 266 octave centres, +/-20 dB,
     constant-Q with coefficient ramping, .eqf preset import/export)
