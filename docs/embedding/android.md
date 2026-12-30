@@ -17,6 +17,14 @@ cargo build -p oneamp-android --release --target aarch64-linux-android
 # → target/aarch64-linux-android/release/liboneamp_android.so (jniLibs/arm64-v8a)
 ```
 
+An app that has a player already needs `OneAmpProcessor` only. Add
+`--no-default-features`: the decoders, the network and the engine stay out,
+and the library goes from 5.8 MB to 0.5 MB on `aarch64` (0.35 MB on
+`armv7`, which many TV sticks still run). Copy `OneAmpProcessor.kt` alone
+then.
+
+Every build loads on devices with pages of 16 KB, whatever the NDK.
+
 The library needs only `libc`, `libm`, `libdl`; no cpal, no OpenSSL
 (rustls). Keep the `org.oneamp` classes out of obfuscation
 (`-keep class org.oneamp.** { native <methods>; *; }`).
@@ -196,8 +204,8 @@ class OneAmpAudioProcessor(private val paramsJson: () -> String) : BaseAudioProc
 
 ## What is verified
 
-See [matrix.md](matrix.md): the bridge is compiled for `aarch64` and
-`x86_64` Android in CI, and executed on a desktop JVM (HotSpot) against
+See [matrix.md](matrix.md): the bridge is compiled for `aarch64`,
+`armv7` and `x86_64` Android in CI, and executed on a desktop JVM (HotSpot) against
 a host build — processor, player, local file and HTTP through
 `AccessCallback`. It has **not** been run on ART, an emulator or a
 device in this work (no KVM on the development machine).

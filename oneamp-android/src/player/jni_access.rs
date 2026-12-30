@@ -1,7 +1,7 @@
 //! `AccessProvider` backed by a Kotlin `org.oneamp.AccessCallback`.
 //! Called on decode workers, which attach to the JVM for the call.
 
-use crate::wire::parse_access;
+use super::wire::parse_access;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use oneamp_core::access::{Access, AccessProvider, RenewReason};

@@ -10,6 +10,8 @@ import org.oneamp.OneAmpProcessor
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -30,6 +32,26 @@ fun processorDemo() {
         check(t == p.latencyFrames * 2) { "tail $t" }
         println("processor: latency ${p.latencyFrames} frames, output ${p.outputChannels} ch, last block peak ${block.maxOf { abs(it) }}")
     }
+}
+
+/** 5.1 as a film player hands it over, in a direct buffer, folded to stereo in place. */
+fun filmDemo() {
+    fun loudest(mode: String): Float = OneAmpProcessor(sampleRate = 48_000, channels = 6, maxFrames = 1024).use { p ->
+        p.setParams("""{"film": "$mode"}""")
+        val block = ByteBuffer.allocateDirect(1024 * 6 * 4).order(ByteOrder.nativeOrder())
+        val floats = block.asFloatBuffer()
+        var peak = 0f
+        repeat(100) { n ->
+            for (i in 0 until 1024 * 6) floats.put(i, 0.5f * sin(2 * PI * 440 * (n * 1024 + i / 6) / 48_000).toFloat())
+            val out = p.process(block, 1024)
+            check(out == 1024 * 2) { "processed $out samples" }
+            if (n >= 50) for (i in 0 until out) peak = maxOf(peak, abs(floats.get(i)))
+        }
+        peak
+    }
+    val (original, night) = loudest("Original") to loudest("Night")
+    check(night < 0.6f * original) { "night $night, original $original" }
+    println("film: a blast at $original is at $night by night")
 }
 
 /** Stands in for the app's token service: a short-lived URL per media. */
@@ -81,8 +103,12 @@ fun playerDemo(source: String) {
 }
 
 fun main(args: Array<String>) {
-    println("OneAmp protocol v${OneAmpPlayer.protocolVersion}")
     processorDemo()
-    if (args.isNotEmpty()) playerDemo(args[0])
+    filmDemo()
+    // The library may have been built without the player.
+    if (args.isNotEmpty()) {
+        println("OneAmp protocol v${OneAmpPlayer.protocolVersion}")
+        playerDemo(args[0])
+    }
     println("ok")
 }

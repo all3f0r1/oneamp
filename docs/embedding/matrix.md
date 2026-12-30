@@ -88,7 +88,7 @@ T `formats::each_format_comes_out_whole_and_in_its_place`.
 | desktop app | C + T (its unit tests); R in a nested X server: playback, equalizer, playlist, skins, mini mode, a profile of 1.4.2 taken over | file dialogs and Windows / macOS not run by hand |
 | CLI (no skins/tags/desktop deps) | C; R `remote_playback` example (same engine) | CLI itself not run against a device |
 | WebAssembly module | C `embedding` (wasm32 build, zero imports); T `test-worklet.mjs` in Node; T `browser-test/test-browser.mjs` in Chromium + Firefox (`OfflineAudioContext`) | not run in Safari/WebKit or on a live `AudioContext`; `setParams` allocates in wasm |
-| Android bridge | C `embedding` (aarch64 + x86_64 Android, JNI export count); T `wire` unit tests; R+CI Kotlin example on a desktop JVM (processor, player, file, HTTP via `AccessCallback`) | **not run on ART, emulator or device** |
+| Android bridge | C `embedding` (aarch64 + armv7 + x86_64 Android, with and without the player, JNI export count, 16 KB pages); T `wire` unit tests; R+CI Kotlin example on a desktop JVM (processor, player, file, HTTP via `AccessCallback`) | **not run on ART, emulator or device** |
 | macOS / Windows | C `cross-platform-check` (`cargo check --all --all-targets`, lib tests) | engine integration tests run on Linux only |
 
 ## Known limits

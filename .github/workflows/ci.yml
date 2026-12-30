@@ -173,7 +173,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown, aarch64-linux-android, x86_64-linux-android
+          targets: wasm32-unknown-unknown, aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
 
       - name: Install system dependencies
         run: |
@@ -210,20 +210,31 @@ jobs:
           npx playwright-core install --with-deps chromium firefox
           node test-browser.mjs ../../target/wasm32-unknown-unknown/release/oneamp_wasm.wasm
 
-      - name: Android cross-compilation (aarch64, x86_64)
+      - name: Android cross-compilation (aarch64, armv7, x86_64)
         run: |
           TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$TC/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TC/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android24-clang"
+          export CC_armv7_linux_androideabi="$TC/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TC/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TC/armv7a-linux-androideabi24-clang"
           export CC_x86_64_linux_android="$TC/x86_64-linux-android24-clang"
           export AR_x86_64_linux_android="$TC/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TC/x86_64-linux-android24-clang"
-          cargo build -p oneamp-android --release --target aarch64-linux-android
-          cargo build -p oneamp-android --release --target x86_64-linux-android
-          for t in aarch64-linux-android x86_64-linux-android; do
-            n=$("$TC/llvm-nm" -D --defined-only "target/$t/release/liboneamp_android.so" | grep -c Java_org_oneamp)
-            echo "$t: $n JNI exports"; test "$n" -ge 20
+          # Whole, then without the player: the functions each has to offer,
+          # and segments that load on pages of 16 KB.
+          for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+            for want in "20" "11 --no-default-features"; do
+              set -- $want
+              cargo build -p oneamp-android --release --target "$t" ${2:-}
+              so="target/$t/release/liboneamp_android.so"
+              n=$("$TC/llvm-nm" -D --defined-only "$so" | grep -c Java_org_oneamp)
+              align=$("$TC/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }' | sort -u)
+              echo "$t ${2:-}: $n JNI exports, aligned on $align, $(stat -c %s "$so") bytes"
+              test "$n" -eq "$1"
+              test "$align" = 0x4000
+            done
           done
 
       - name: Install Java and Kotlin
@@ -241,6 +252,8 @@ jobs:
           java -Djava.library.path=target/debug -jar target/oneamp-example.jar oneamp-core/tests/fixtures/a.flac
           (cd oneamp-core/tests/fixtures && python3 -m http.server 8765 --bind 127.0.0.1 &) && sleep 1
           java -Djava.library.path=target/debug -jar target/oneamp-example.jar http://127.0.0.1:8765/a.mp3
+          cargo build -p oneamp-android --no-default-features
+          java -Djava.library.path=target/debug -jar target/oneamp-example.jar
 
   audit:
     name: Security Audit

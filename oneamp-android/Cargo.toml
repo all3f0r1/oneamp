@@ -10,10 +10,16 @@ description = "Kotlin/JNI bridge to OneAmp's player and PCM processing chain"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["player"]
+# `OneAmpPlayer`: decoders, network and engine. Without it, only
+# `OneAmpProcessor` is left, for an app that has a player already.
+player = ["oneamp-core/player", "oneamp-core/http"]
+
 [dependencies]
-# Player + HTTP; output is pulled by the host (AudioTrack/AAudio), so no
-# cpal, no skins, no tag editing.
-oneamp-core = { path = "../oneamp-core", default-features = false, features = ["player", "http"] }
+# Output is pulled by the host (AudioTrack/AAudio), so no cpal, no skins, no
+# tag editing.
+oneamp-core = { path = "../oneamp-core", default-features = false }
 jni = "0.21"
 serde.workspace = true
 serde_json.workspace = true
