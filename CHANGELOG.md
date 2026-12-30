@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Clear voices and night, for films** (`DspParams::film`). Clear voices
+  brings speech in front of the music and the effects. Night raises
+  whispers and holds back explosions and bass. Both work in stereo and in
+  5.1, on every channel. For hosts that embed the processing chain: the
+  player itself has no control for them yet.
+
+### Changed
+
+- A 5.1 or 7.1 track played in stereo is as loud as its front channels
+  were: it was up to 7.7 dB quieter. The limiter catches the peaks that go
+  over full scale.
+
 ## [2.0.0] — 2026-12-23
 
 Every part of the player has been gone over, from the decoders to the title

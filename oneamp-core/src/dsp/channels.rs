@@ -45,8 +45,7 @@ impl Speaker {
         }
     }
 
-    /// (left, right) weight of this speaker in a stereo fold-down,
-    /// before normalisation. ITU-R BS.775: centre and surrounds at
+    /// (left, right) weight of this speaker in a stereo fold-down. ITU-R BS.775: centre and surrounds at
     /// -3 dB; LFE is left out, as the recommendation does.
     fn stereo_weights(self) -> (f32, f32) {
         const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -182,10 +181,10 @@ impl ChannelLayout {
     }
 }
 
-/// Precomputed stereo fold-down matrix for one layout. Rows are
-/// normalised together so a full-scale signal on every input channel
-/// cannot exceed full scale on either output — the "level management"
-/// half of a downmix; without it a 5.1 fold-down clips at +7.7 dB.
+/// Precomputed stereo fold-down matrix for one layout. The front channels
+/// keep their level, so a mix is as loud in stereo as it is in 5.1. Every
+/// channel at full scale at once would come out at +7.7 dB: what follows has
+/// to limit, as the chain does.
 #[derive(Debug, Clone, Copy)]
 pub struct StereoDownmix {
     channels: usize,
@@ -200,18 +199,8 @@ impl StereoDownmix {
         for (i, s) in layout.speakers().iter().enumerate() {
             (left[i], right[i]) = s.stereo_weights();
         }
-        let n = layout.speakers().len();
-        let peak = left[..n]
-            .iter()
-            .sum::<f32>()
-            .max(right[..n].iter().sum::<f32>());
-        if peak > 1.0 {
-            for w in left.iter_mut().chain(right.iter_mut()) {
-                *w /= peak;
-            }
-        }
         Self {
-            channels: n,
+            channels: layout.speakers().len(),
             left,
             right,
         }
@@ -271,21 +260,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn five_one_folds_down_without_clipping_or_losing_channels() {
+    fn five_one_folds_down_as_loud_as_it_was_without_losing_channels() {
         let layout = ChannelLayout::default_for(6).unwrap();
         assert_eq!(layout.label(), "5.1");
         let dm = StereoDownmix::new(&layout);
-        // Full scale on every channel: the fold must stay within ±1.
-        let mut buf = vec![1.0_f32; 6 * 4];
+        // The front channels stay as they are.
+        let mut buf = [0.5, -0.25, 0.0, 0.0, 0.0, 0.0].repeat(4);
         let n = dm.apply_in_place(&mut buf);
-        assert_eq!(n, 8);
-        for &s in &buf[..n] {
-            assert!(s <= 1.0 + 1e-6 && s > 0.9, "{s}");
-        }
-        // Centre only: equal on both sides, and present (not dropped).
+        assert_eq!(buf[..n], [0.5, -0.25].repeat(4));
+        // The centre has the same power on two speakers as on its own.
         let mut buf = vec![0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
         dm.apply_in_place(&mut buf);
-        assert!(buf[0] > 0.1 && (buf[0] - buf[1]).abs() < 1e-6);
+        assert!((buf[0].powi(2) + buf[1].powi(2) - 0.25).abs() < 1e-6 && buf[0] == buf[1]);
         // Rear left only lands on the left.
         let mut buf = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
         dm.apply_in_place(&mut buf);

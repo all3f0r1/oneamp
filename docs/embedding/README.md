@@ -282,13 +282,35 @@ when present else track). `Off` by default. `replaygain_prevent_clipping`
 (on by default) caps the gain by the media's peak, so that raising a quiet
 media never brings the limiter in.
 
+## The sound of a film
+
+`DspParams::film` helps to follow a film at home. It is `Original` by
+default, which changes nothing.
+
+- `ClearVoices` raises the voices, more so when they are quiet, and lowers
+  the rest while somebody speaks.
+- `Night` keeps the voices where they are, raises whispers, and lowers
+  explosions and bass.
+
+Both work on every channel of the source, before a fold-down, so give the
+chain the 5.1 track when there is one: the voices have a channel of their
+own there. On the two open films we measured, the clarity of the voices (0
+to 1, by the ANSI S3.5 band weights) went from 0.33-0.47 to 0.54-0.75 with
+`ClearVoices` and to 0.45-0.63 with `Night`. From the same mix in stereo,
+it gained 0.03 to 0.05 only. `Night` took 6 to 12 dB off the loudest
+moments of the 5.1 mixes and 7 to 12 dB off their bass. The voices then
+moved by 2 dB at most.
+
+`cargo run --example film_sound` plays a file through it.
+
 ## Channels and outputs
 
 `dsp::channels::ChannelLayout` represents speaker positions (from
 symphonia's mask). Wider-than-stereo sources are folded to stereo with
-ITU-R BS.775 weights, normalised so the fold cannot clip, unless
-`MultichannelMode::Passthrough` keeps every channel (then only gains and
-the limiter apply, and the snapshot shows the stereo stages inactive).
+ITU-R BS.775 weights, unless `MultichannelMode::Passthrough` keeps every
+channel (then only the film sound, the gains and the limiter apply, and the
+snapshot shows the stereo stages inactive). The front channels keep their
+level in the fold, and the limiter catches what goes over full scale.
 Nothing is silently dropped any more.
 
 An `output::OutputBackend` opens an `Output`: `system` (desktop: the

@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use oneamp_core::dsp::film::FilmSound;
 use oneamp_core::dsp::{DspParams, MediaGain, Processor, ProcessorConfig};
 use oneamp_core::output::pull::{PullConfig, pull_output};
 use oneamp_core::{
@@ -71,6 +72,11 @@ fn params(step: usize) -> DspParams {
         mono: step.is_multiple_of(3),
         loudness: step.is_multiple_of(2),
         loudness_volume: wave(6),
+        film: [
+            FilmSound::Original,
+            FilmSound::ClearVoices,
+            FilmSound::Night,
+        ][step % 3],
         ..DspParams::default()
     }
 }

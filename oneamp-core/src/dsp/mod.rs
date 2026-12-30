@@ -12,21 +12,23 @@
 //! [`TrackGain`] per decoded stream (so two crossfading tracks keep their
 //! own normalisation) mixed into one [`Chain`].
 //!
-//! Order: per-track gain → fold-down (wider than stereo) → 10-band EQ →
+//! Order: per-track gain → film sound → fold-down (wider than stereo) → 10-band EQ →
 //! loudness → mono → preamp + volume → balance → lookahead limiter.
 //!
 //! Accepted layouts: mono and stereo get every stage. Wider layouts are
 //! folded to stereo ([`MultichannelMode::FoldToStereo`], the default) or
 //! kept at full width ([`MultichannelMode::Passthrough`]), where only
-//! the gain stages and the limiter apply — EQ, loudness, balance and
+//! the film sound, the gain stages and the limiter apply — EQ, loudness, balance and
 //! mono are stereo-only and [`ActiveProcessing`] reports them inactive.
 
 pub(crate) mod biquad;
 pub mod channels;
+pub mod film;
 pub mod stages;
 
 use crate::equalizer::{EQ_MAX_DB, EqBands, Equalizer};
 use channels::{ChannelLayout, MAX_CHANNELS, StereoDownmix};
+use film::{Film, FilmSound};
 use stages::{Balance, GainRamp, Limiter, Loudness, mono_downmix};
 
 /// Highest master volume: 1.5 = 150 % (+3.5 dB). It is applied ahead of the
@@ -109,11 +111,12 @@ impl ReplayGainMode {
 /// What a fold-down does with sources wider than stereo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum MultichannelMode {
-    /// Fold to stereo (ITU-R BS.775 weights, normalised so the fold
-    /// cannot clip) and run the whole chain.
+    /// Fold to stereo (ITU-R BS.775 weights; the limiter catches what goes
+    /// over full scale) and run the whole chain.
     #[default]
     FoldToStereo,
-    /// Keep every channel; only the gain stages and the limiter run.
+    /// Keep every channel; only the film sound, the gain stages and the
+    /// limiter run.
     Passthrough,
 }
 
@@ -146,6 +149,7 @@ pub struct DspParams {
     /// `volume` because a host may attenuate elsewhere.
     pub loudness_volume: f32,
     pub multichannel: MultichannelMode,
+    pub film: FilmSound,
 }
 
 impl Default for DspParams {
@@ -163,6 +167,7 @@ impl Default for DspParams {
             loudness: false,
             loudness_volume: 1.0,
             multichannel: MultichannelMode::FoldToStereo,
+            film: FilmSound::Original,
         }
     }
 }
@@ -260,6 +265,7 @@ pub struct ActiveProcessing {
     /// Preamp plus in-chain volume, in dB.
     pub gain_db: f32,
     pub replaygain_db: f32,
+    pub film: FilmSound,
     /// The limiter attenuated something in the last block.
     pub limiter_engaged: bool,
     /// Input layout label when it was folded to stereo ("5.1", …).
@@ -284,6 +290,7 @@ impl ActiveProcessing {
             mono: stereo && params.mono,
             balance: if stereo { params.balance } else { 0.0 },
             gain_db: 20.0 * Chain::gain(params).max(1e-9).log10(),
+            film: params.film,
             ..Self::default()
         }
     }
@@ -319,6 +326,7 @@ pub struct Chain {
     sample_rate: u32,
     layout: ChannelLayout,
     mode: MultichannelMode,
+    film: Film,
     /// Set when the input is folded to stereo.
     fold: Option<StereoDownmix>,
     eq: Equalizer,
@@ -344,6 +352,7 @@ impl Chain {
             sample_rate,
             layout,
             mode: params.multichannel,
+            film: Film::new(rate, &layout),
             fold: None,
             eq: Equalizer::new(rate, params.eq_bands),
             loudness: Loudness::new(rate),
@@ -354,6 +363,7 @@ impl Chain {
         };
         c.apply_layout();
         c.apply(&params, true);
+        c.film.reset();
         c.eq.reset();
         Ok(c)
     }
@@ -396,6 +406,8 @@ impl Chain {
         self.loudness.set_sample_rate(rate);
         self.gain.set_sample_rate(rate);
         self.balance.set_sample_rate(rate);
+        self.film = Film::new(rate, &layout);
+        self.film.set(self.params.film);
         self.apply_layout();
         self.reset();
         Ok(())
@@ -417,6 +429,7 @@ impl Chain {
     #[cfg(feature = "player")]
     pub(crate) fn jump_to(&mut self, params: &DspParams) {
         self.apply(&params.sanitized(), true);
+        self.film.reset();
         self.eq.reset();
         self.loudness.reset();
     }
@@ -431,6 +444,7 @@ impl Chain {
     }
 
     fn apply(&mut self, p: &DspParams, snap: bool) {
+        self.film.set(p.film);
         self.eq.set(p.eq_enabled, p.eq_bands, &p.eq_gains_db);
         self.loudness.configure(p.loudness, p.loudness_volume);
         let gain = Self::gain(p);
@@ -453,6 +467,7 @@ impl Chain {
     /// Drop all filter history and the limiter's delay line (seek, new
     /// media). Ramps jump to their targets.
     pub fn reset(&mut self) {
+        self.film.reset();
         self.eq.reset();
         self.loudness.reset();
         self.limiter.reset();
@@ -468,6 +483,7 @@ impl Chain {
     /// Every stage idle: only the limiter's fixed delay remains.
     pub fn is_bypassed(&self) -> bool {
         self.fold.is_none()
+            && self.film.is_transparent()
             && self.eq.is_transparent()
             && self.loudness.is_transparent()
             && !(self.params.mono && self.layout.channels() == 2)
@@ -496,6 +512,7 @@ impl Chain {
     pub fn process(&mut self, buf: &mut [f32]) -> usize {
         let in_ch = usize::from(self.layout.channels());
         let usable = buf.len() - buf.len() % in_ch;
+        self.film.process(&mut buf[..usable]);
         let n = match &self.fold {
             Some(fold) => fold.apply_in_place(&mut buf[..usable]),
             None => usable,
