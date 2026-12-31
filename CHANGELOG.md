@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whispers and holds back explosions and bass. Both work in stereo and in
   5.1, on every channel. For hosts that embed the processing chain: the
   player itself has no control for them yet.
+- **Android bridge without the player.** An app that has a player already
+  can embed the processing chain alone, 0.5 MB instead of 5.8. Every build
+  now loads on devices with memory pages of 16 KB, as Google Play asks.
 
 ### Changed
 

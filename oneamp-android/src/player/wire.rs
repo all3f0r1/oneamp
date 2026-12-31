@@ -116,7 +116,7 @@ impl WireMedia {
             d
         } else {
             let fd = self.fd.expect("checked");
-            MediaDescriptor::custom(id, crate::fd::FdFactory::adopt(fd)?)
+            MediaDescriptor::custom(id, super::fd::FdFactory::adopt(fd)?)
         };
         d = d.with_delivery(match self.delivery.as_deref() {
             Some("live") => Delivery::Live,
