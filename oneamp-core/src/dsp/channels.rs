@@ -183,8 +183,8 @@ impl ChannelLayout {
 
 /// Precomputed stereo fold-down matrix for one layout. The front channels
 /// keep their level, so a mix is as loud in stereo as it is in 5.1. Every
-/// channel at full scale at once would come out at +7.7 dB: what follows has
-/// to limit, as the chain does.
+/// channel at full scale at once would come out at +7.7 dB from 5.1 and +9.9 dB
+/// from 7.1: what follows has to limit, as the chain does.
 #[derive(Debug, Clone, Copy)]
 pub struct StereoDownmix {
     channels: usize,
