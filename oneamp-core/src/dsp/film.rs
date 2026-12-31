@@ -72,9 +72,9 @@ const PRESENCE_OCTAVES: f64 = 1.5;
 const RUMBLE_HZ: f64 = 130.0;
 const BASS_HZ: f64 = 100.0;
 
-/// Voices and the rest move half as far without a centre channel: what the
-/// front channels share holds music too, and the width of the image is what
-/// they don't share.
+/// Voices move half as far without a centre channel: what the front channels
+/// share holds music too. What they don't share holds no voice, and moves as
+/// far as the rest does in surround sound.
 const WITHOUT_CENTER: f32 = 0.5;
 
 impl Recipe {

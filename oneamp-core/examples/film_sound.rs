@@ -1,8 +1,8 @@
 //! Hear what a film becomes: raw samples in, raw samples out.
 //!
 //! ```text
-//! ffmpeg -i film.mkv -f f32le -ac 6 -ar 48000 - \\
-//!   | cargo run -rp oneamp-core --no-default-features --example film_sound -- night 6 \\
+//! ffmpeg -i film.mkv -f f32le -ac 6 -ar 48000 - \
+//!   | cargo run -rp oneamp-core --no-default-features --example film_sound -- night 6 \
 //!   | ffplay -f f32le -ch_layout stereo -sample_rate 48000 -
 //! ```
 //!
@@ -24,9 +24,9 @@ fn main() -> std::io::Result<()> {
     let channels: u16 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(2);
     let params = DspParams {
         film,
-        multichannel: match args.get(2) {
-            Some(_) => MultichannelMode::Passthrough,
-            None => MultichannelMode::FoldToStereo,
+        multichannel: match args.get(2).map(String::as_str) {
+            Some("wide") => MultichannelMode::Passthrough,
+            _ => MultichannelMode::FoldToStereo,
         },
         ..DspParams::default()
     };
@@ -34,27 +34,30 @@ fn main() -> std::io::Result<()> {
     let mut processor = Processor::new(config, &params).expect("48 kHz is supported");
 
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
-    let mut bytes = vec![0; 4 * usize::from(channels) * 1_024];
+    let mut write = |samples: &[f32]| {
+        samples
+            .iter()
+            .try_for_each(|s| output.write_all(&s.to_le_bytes()))
+    };
+    let mut bytes = Vec::new();
     loop {
-        let mut held = 0;
-        while held < bytes.len() {
-            match input.read(&mut bytes[held..])? {
-                0 => break,
-                n => held += n,
-            }
+        bytes.clear();
+        let block = 4 * u64::from(channels) * 1_024;
+        if input.by_ref().take(block).read_to_end(&mut bytes)? == 0 {
+            break;
         }
-        if held == 0 {
-            return output.flush();
-        }
-        let mut block: Vec<f32> = bytes[..held]
+        let mut block: Vec<f32> = bytes
             .as_chunks()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         let n = processor.process(&mut block);
-        for s in &block[..n] {
-            output.write_all(&s.to_le_bytes())?;
-        }
+        write(&block[..n])?;
     }
+    // What the limiter still holds.
+    let mut end = vec![0.0; processor.latency_frames() * usize::from(channels)];
+    let n = processor.flush(&mut end);
+    write(&end[..n])?;
+    output.flush()
 }
