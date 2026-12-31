@@ -52,7 +52,7 @@ class OneAmpPlayer(configJson: String = "{}", accessCallback: AccessCallback? = 
             }
         }
         // Nothing was written when the player was busy or closing.
-        if (played == 0) buffer.fill(0f)
+        if (played == 0 && frames > 0) buffer.fill(0f)
         return played
     }
 

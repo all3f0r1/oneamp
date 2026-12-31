@@ -52,7 +52,8 @@ impl SourceFactory for FdFactory {
         }
         // The system may let us read a file that it does not let us open.
         let dup = self.fd.try_clone().map_err(|e| PlayerError::from_io(&e))?;
-        Ok(Box::new(SharedFile::new(dup.into())))
+        let file = SharedFile::new(dup.into()).map_err(|e| PlayerError::from_io(&e))?;
+        Ok(Box::new(file))
     }
 
     #[cfg(not(unix))]
@@ -75,8 +76,10 @@ struct SharedFile {
 
 #[cfg(unix)]
 impl SharedFile {
-    fn new(file: std::fs::File) -> Self {
-        Self { file, at: 0 }
+    /// Refuses what has no places at all, such as a pipe.
+    fn new(mut file: std::fs::File) -> std::io::Result<Self> {
+        std::io::Seek::stream_position(&mut file)?;
+        Ok(Self { file, at: 0 })
     }
 }
 
@@ -129,15 +132,22 @@ mod tests {
             .unwrap();
         let file = std::fs::File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let mut first = SharedFile::new(file.try_clone().unwrap());
+        let mut first = SharedFile::new(file.try_clone().unwrap()).unwrap();
         let mut two = [0; 2];
         first.read_exact(&mut two).unwrap();
-        let mut second = SharedFile::new(file);
+        let mut second = SharedFile::new(file).unwrap();
         assert_eq!(second.seek(SeekFrom::End(-2)).unwrap(), 8);
         second.read_exact(&mut two).unwrap();
         assert_eq!(&two, b"89");
         first.read_exact(&mut two).unwrap();
         assert_eq!(&two, b"23");
         assert!(first.seek(SeekFrom::Current(-5)).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_without_places_is_refused_at_once() {
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(socket));
+        assert!(SharedFile::new(file).is_err());
     }
 }
