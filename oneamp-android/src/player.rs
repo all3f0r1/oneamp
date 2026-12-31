@@ -86,7 +86,13 @@ pub extern "system" fn Java_org_oneamp_OneAmpPlayer_nativeCreate(
     let access = if access_callback.is_null() {
         None
     } else {
-        env.new_global_ref(&access_callback).ok()
+        match env.new_global_ref(&access_callback) {
+            Ok(callback) => Some(callback),
+            Err(e) => {
+                throw(&mut env, "java/lang/IllegalStateException", &e.to_string());
+                return 0;
+            }
+        }
     };
     // The host's audio track runs at one format: everything is
     // converted to it, so transitions never need a new track.

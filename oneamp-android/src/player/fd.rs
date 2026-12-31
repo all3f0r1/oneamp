@@ -10,7 +10,7 @@ pub struct FdFactory {
 }
 
 impl FdFactory {
-    /// Take ownership of `fd`; it is closed when the media is dropped.
+    /// Take ownership of `fd`; it is closed with the factory.
     #[cfg(unix)]
     pub fn adopt(fd: i32) -> Result<Self, PlayerError> {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -42,23 +42,17 @@ impl SourceFactory for FdFactory {
         &self,
         _cancel: &CancelToken,
     ) -> Result<Box<dyn oneamp_core::symphonia_player::MediaSource>, PlayerError> {
-        use std::io::{Seek, SeekFrom};
         use std::os::fd::AsRawFd;
         // Each reader (current media, its repeat, a resume) needs its own
         // file offset: reopen the descriptor through /proc (Linux and
         // Android) instead of dup(), whose copies share one offset.
         let path = format!("/proc/self/fd/{}", self.fd.as_raw_fd());
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(_) => {
-                let dup = self.fd.try_clone().map_err(|e| PlayerError::from_io(&e))?;
-                let mut f = std::fs::File::from(dup);
-                f.seek(SeekFrom::Start(0))
-                    .map_err(|e| PlayerError::from_io(&e))?;
-                f
-            }
-        };
-        Ok(Box::new(file))
+        if let Ok(file) = std::fs::File::open(&path) {
+            return Ok(Box::new(file));
+        }
+        // The system may let us read a file that it does not let us open.
+        let dup = self.fd.try_clone().map_err(|e| PlayerError::from_io(&e))?;
+        Ok(Box::new(SharedFile::new(dup.into())))
     }
 
     #[cfg(not(unix))]
@@ -69,5 +63,81 @@ impl SourceFactory for FdFactory {
         Err(PlayerError::unsupported(
             "file descriptors need a unix host",
         ))
+    }
+}
+
+/// A reader with a place of its own in a file that others read too.
+#[cfg(unix)]
+struct SharedFile {
+    file: std::fs::File,
+    at: u64,
+}
+
+#[cfg(unix)]
+impl SharedFile {
+    fn new(file: std::fs::File) -> Self {
+        Self { file, at: 0 }
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for SharedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = std::os::unix::fs::FileExt::read_at(&self.file, buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Seek for SharedFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom;
+        let (from, by) = match to {
+            SeekFrom::Start(at) => (at, 0),
+            SeekFrom::Current(by) => (self.at, by),
+            SeekFrom::End(by) => (self.file.metadata()?.len(), by),
+        };
+        self.at = from
+            .checked_add_signed(by)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+#[cfg(unix)]
+impl oneamp_core::symphonia_player::MediaSource for SharedFile {
+    fn is_seekable(&self) -> bool {
+        self.file.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.file.byte_len()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::SharedFile;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[test]
+    fn two_readers_of_one_descriptor_keep_their_places() {
+        let path = std::env::temp_dir().join(format!("oneamp-fd-{}", std::process::id()));
+        std::fs::File::create(&path)
+            .and_then(|mut f| f.write_all(b"0123456789"))
+            .unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut first = SharedFile::new(file.try_clone().unwrap());
+        let mut two = [0; 2];
+        first.read_exact(&mut two).unwrap();
+        let mut second = SharedFile::new(file);
+        assert_eq!(second.seek(SeekFrom::End(-2)).unwrap(), 8);
+        second.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"89");
+        first.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"23");
+        assert!(first.seek(SeekFrom::Current(-5)).is_err());
     }
 }

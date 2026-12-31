@@ -123,11 +123,11 @@ impl WireMedia {
             Some("onDemand") => Delivery::OnDemand,
             _ => Delivery::Auto,
         });
-        if self.mime_type.is_some() || self.extension.is_some() {
+        if self.mime_type.is_some() {
             d.format.mime_type = self.mime_type;
-            if self.extension.is_some() {
-                d.format.extension = self.extension;
-            }
+        }
+        if self.extension.is_some() {
+            d.format.extension = self.extension;
         }
         let m = self.metadata;
         d.metadata = MediaMetadata {
