@@ -38,5 +38,14 @@ ignore = [
     # Informational, no patched release; revisit with egui/notify-rust.
     "RUSTSEC-2026-0370", # zvariant unmaintained
     "RUSTSEC-2026-0371", # zbus_names unmaintained
+
+    # zbus 4 and zvariant 4 (triaged 2026-12-31): a malformed D-Bus message
+    # can disconnect the program or use up its memory. notify-rust's zbus 5
+    # is patched in Cargo.lock; these old copies have no fix and come with
+    # the egui 0.30 fork's accesskit. They only talk to the local session
+    # bus, whose peers already run as the user. Drop once egui moves.
+    "RUSTSEC-2026-0724", # zbus unknown header field
+    "RUSTSEC-2026-0740", # zbus message that disconnects or fills memory
+    "RUSTSEC-2026-0741", # zvariant untrusted data
     "RUSTSEC-2026-0372", # zvariant_derive unmaintained
 ]
