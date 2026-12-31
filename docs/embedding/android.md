@@ -81,6 +81,7 @@ for each independent reader.
 and, after a 401, `renew(mediaId, reason, rejectedGeneration)` on its
 decode threads. Both return `{"url":…, "headers":{…}, "expiresAtMs":…}`
 or `{"error":{"category":"AccessExpired"|"AccessDenied","message":…}}`.
+The `url` and `headers` of the media are not used then: those of the answer are.
 
 Events (`pollEvent(timeoutMs)`), each with a `type`: `commandCompleted`
 (`id`, `instance`, `ok`, `error`), `trackLoaded` (`instance`, `track`),

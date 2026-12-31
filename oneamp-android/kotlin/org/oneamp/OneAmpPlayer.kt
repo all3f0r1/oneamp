@@ -40,15 +40,20 @@ class OneAmpPlayer(configJson: String = "{}", accessCallback: AccessCallback? = 
 
     /**
      * Fill [buffer] with [frames] interleaved frames; returns the frames
-     * carrying audio. Never blocks; returns 0 (silence) while closing.
+     * carrying audio, the rest is silence. Never blocks; returns 0 while closing.
      */
     fun render(buffer: FloatArray, frames: Int): Int {
-        if (!lock.readLock().tryLock()) return 0
-        try {
-            return if (handle == 0L) 0 else nativeRender(handle, buffer, frames)
-        } finally {
-            lock.readLock().unlock()
+        var played = 0
+        if (lock.readLock().tryLock()) {
+            try {
+                if (handle != 0L) played = nativeRender(handle, buffer, frames)
+            } finally {
+                lock.readLock().unlock()
+            }
         }
+        // Nothing was written when the player was busy or closing.
+        if (played == 0 && frames > 0) buffer.fill(0f)
+        return played
     }
 
     /** Output latency measured by the host (AudioTrack timestamps), for the audible position. */
