@@ -277,6 +277,7 @@ impl AudioSettings {
             // Nothing is heard while muted: the curve stays as it was.
             loudness_volume: self.volume.min(1.0),
             multichannel: self.multichannel,
+            ..DspParams::default()
         }
     }
 }
